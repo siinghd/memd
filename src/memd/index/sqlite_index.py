@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from memd.core import cjk
 from memd.core.schema import MemoryRecord, Scope, Source, now_ms
 from memd.metrics import METRICS
 
@@ -60,7 +61,8 @@ def _hard_deleted_keep_max(default: int) -> int:
         return default
 
 
-SCHEMA_VERSION = 2
+# 3: records.cjk and the fts column over it (CJK bigrams, see _FTS_SCHEMA)
+SCHEMA_VERSION = 3
 
 # Vectors are stored as float16. A 384-dim float32 vector costs 1536 bytes on
 # disk (2053 B/record measured, including row + index overhead) and was the
@@ -84,6 +86,47 @@ def _vec_from_blob(blob: bytes, dim: int) -> "np.ndarray":
     """Decode one stored vector, tolerating pre-v2 float32 blobs."""
     dtype = VEC_DTYPE if dim and len(blob) == dim * 2 else np.float32
     return np.frombuffer(blob, dtype=dtype).astype(np.float32)
+
+
+# The fts table and the triggers that keep it in sync with `records`.
+#
+# EXTERNAL-CONTENT fts5: the index reads content from `records` instead of
+# storing its own copy. The previous plain fts5 kept a second full copy of
+# every record's text - measured at 10.27MB beside records.content's 10.27MB
+# on a 10K x 800B corpus, i.e. one third of all durable bytes spent
+# duplicating content that already exists two feet away. Triggers keep it in
+# sync, which also deletes the manual fts maintenance the write path carried.
+#
+# The `cjk` column makes CJK text findable. The `ascii` tokenizer keeps every
+# non-ASCII character in a token, so it indexes an unspaced CJK run
+# ("東京タワーに行きました。") as ONE token, which only that exact run finds.
+# Python's sqlite3 cannot register an FTS5 tokenizer, so the bigrams
+# (memd.core.cjk) are computed by the write path into records.cjk - NULL for
+# a record without CJK, so other text pays nothing (no bytes, no tokens: its
+# bm25 is exactly what it was) - and fts indexes that column beside content,
+# both columns external, in one table: one bm25 over both, as tantivy scores
+# its one field. It is a derived copy of the text that lives IN the record
+# row, so everything that erases the row erases it: a hard delete or a
+# compaction deletes the row (the trigger takes its terms out of fts), and a
+# purge's scrub merges fts and vacuums the freed pages - the path content's
+# terms already take. Index snapshots copy the whole file. The query side
+# segments the same way (_fts_escape).
+_FTS_SCHEMA = """
+CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
+  content, cjk, content='records', content_rowid='rowid',
+  tokenize='porter ascii'
+);
+CREATE TRIGGER IF NOT EXISTS records_ai AFTER INSERT ON records BEGIN
+  INSERT INTO fts(rowid, content, cjk) VALUES (new.rowid, new.content, new.cjk);
+END;
+CREATE TRIGGER IF NOT EXISTS records_ad AFTER DELETE ON records BEGIN
+  INSERT INTO fts(fts, rowid, content, cjk) VALUES('delete', old.rowid, old.content, old.cjk);
+END;
+CREATE TRIGGER IF NOT EXISTS records_au AFTER UPDATE ON records BEGIN
+  INSERT INTO fts(fts, rowid, content, cjk) VALUES('delete', old.rowid, old.content, old.cjk);
+  INSERT INTO fts(rowid, content, cjk) VALUES (new.rowid, new.content, new.cjk);
+END;
+"""
 
 
 class ImageAborted(RuntimeError):
@@ -252,6 +295,8 @@ class NamespaceIndex:
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+            -- cjk is derived: the CJK terms of content, NULL without CJK
+            -- (see _FTS_SCHEMA)
             CREATE TABLE IF NOT EXISTS records(
               id TEXT PRIMARY KEY,
               kind TEXT NOT NULL,
@@ -270,7 +315,8 @@ class NamespaceIndex:
               embedding_version TEXT,
               meta TEXT NOT NULL DEFAULT '{}',
               quarantined INTEGER NOT NULL DEFAULT 0,
-              deleted INTEGER NOT NULL DEFAULT 0
+              deleted INTEGER NOT NULL DEFAULT 0,
+              cjk TEXT
             );
             CREATE INDEX IF NOT EXISTS ix_rec_kind ON records(kind);
             CREATE INDEX IF NOT EXISTS ix_rec_tevent ON records(t_event);
@@ -313,65 +359,43 @@ class NamespaceIndex:
             -- hard-deleted is recognised, not written again (known_ids)
             CREATE TABLE IF NOT EXISTS hard_deleted(id TEXT PRIMARY KEY, at INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS ix_hard_deleted_at ON hard_deleted(at);
-            -- EXTERNAL-CONTENT fts5: the index reads content from `records`
-            -- instead of storing its own copy. The previous plain fts5 kept a
-            -- second full copy of every record's text - measured at 10.27MB
-            -- beside records.content's 10.27MB on a 10K x 800B corpus, i.e.
-            -- one third of all durable bytes spent duplicating content that
-            -- already exists two feet away. Triggers keep it in sync, which
-            -- also deletes the manual fts maintenance the write path carried.
-            CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
-              content, content='records', content_rowid='rowid',
-              tokenize='porter ascii'
-            );
-            CREATE TRIGGER IF NOT EXISTS records_ai AFTER INSERT ON records BEGIN
-              INSERT INTO fts(rowid, content) VALUES (new.rowid, new.content);
-            END;
-            CREATE TRIGGER IF NOT EXISTS records_ad AFTER DELETE ON records BEGIN
-              INSERT INTO fts(fts, rowid, content) VALUES('delete', old.rowid, old.content);
-            END;
-            CREATE TRIGGER IF NOT EXISTS records_au AFTER UPDATE ON records BEGIN
-              INSERT INTO fts(fts, rowid, content) VALUES('delete', old.rowid, old.content);
-              INSERT INTO fts(rowid, content) VALUES (new.rowid, new.content);
-            END;
             """
+            + _FTS_SCHEMA
         )
         v = c.execute("SELECT v FROM meta WHERE k='schema_version'").fetchone()
         if v is not None and int(v[0]) < SCHEMA_VERSION:
             # v1 -> v2: the fts table changed shape (content-duplicating ->
-            # external-content). It is derived data, so rebuild rather than
-            # migrate: drop and repopulate from `records` in one statement.
+            # external-content); v2 -> v3: it gained the cjk column. It is
+            # derived data, so rebuild rather than migrate: drop it, fill
+            # records.cjk, and repopulate fts from `records` in one statement.
+            # Every step can run again: a crash before the version stamp below
+            # redoes the whole rebuild at the next open.
             c.executescript(
                 """
                 DROP TRIGGER IF EXISTS records_ai;
                 DROP TRIGGER IF EXISTS records_ad;
                 DROP TRIGGER IF EXISTS records_au;
                 DROP TABLE IF EXISTS fts;
-                CREATE VIRTUAL TABLE fts USING fts5(
-                  content, content='records', content_rowid='rowid',
-                  tokenize='porter ascii'
-                );
-                CREATE TRIGGER records_ai AFTER INSERT ON records BEGIN
-                  INSERT INTO fts(rowid, content) VALUES (new.rowid, new.content);
-                END;
-                CREATE TRIGGER records_ad AFTER DELETE ON records BEGIN
-                  INSERT INTO fts(fts, rowid, content) VALUES('delete', old.rowid, old.content);
-                END;
-                CREATE TRIGGER records_au AFTER UPDATE ON records BEGIN
-                  INSERT INTO fts(fts, rowid, content) VALUES('delete', old.rowid, old.content);
-                  INSERT INTO fts(rowid, content) VALUES (new.rowid, new.content);
-                END;
-                INSERT INTO fts(rowid, content) SELECT rowid, content FROM records;
                 """
             )
-            # v1 -> v2 also halves stored vectors. Convert in place rather than
-            # dropping them: a rebuild would be correct (they are derived) but
-            # would cost a full re-embed, which for a BYO-key deployment is
-            # real money.
-            for _id, _dim, _blob in c.execute("SELECT id, dim, vec FROM vectors").fetchall():
-                if _dim and len(_blob) == int(_dim) * 4:
-                    c.execute("UPDATE vectors SET vec=? WHERE id=?",
-                              (_vec_blob(np.frombuffer(_blob, dtype=np.float32)), _id))
+            if "cjk" not in {r[1] for r in c.execute("PRAGMA table_info(records)")}:
+                c.execute("ALTER TABLE records ADD COLUMN cjk TEXT")
+            # only rows with a non-ASCII character can hold CJK (GLOB filters
+            # in C), and the column is written with the triggers dropped
+            fill = [(cjk.fts_terms(content), rowid) for rowid, content in c.execute(
+                "SELECT rowid, content FROM records WHERE content GLOB ?", ("*[^\x01-\x7f]*",))]
+            c.executemany("UPDATE records SET cjk=? WHERE rowid=?", fill)
+            c.executescript(_FTS_SCHEMA + "INSERT INTO fts(rowid, content, cjk) "
+                                          "SELECT rowid, content, cjk FROM records;")
+            if int(v[0]) < 2:
+                # v1 -> v2 also halves stored vectors. Convert in place rather
+                # than dropping them: a rebuild would be correct (they are
+                # derived) but would cost a full re-embed, which for a BYO-key
+                # deployment is real money.
+                for _id, _dim, _blob in c.execute("SELECT id, dim, vec FROM vectors").fetchall():
+                    if _dim and len(_blob) == int(_dim) * 4:
+                        c.execute("UPDATE vectors SET vec=? WHERE id=?",
+                                  (_vec_blob(np.frombuffer(_blob, dtype=np.float32)), _id))
             c.execute("UPDATE meta SET v=? WHERE k='schema_version'", (str(SCHEMA_VERSION),))
         if v is None:
             c.execute("INSERT INTO meta(k,v) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
@@ -526,8 +550,8 @@ class NamespaceIndex:
                     c.execute(
                         """INSERT INTO records(rowid,id,kind,content,scope_org,scope_agent,scope_user,scope_session,
                              source,actor_id,prov_session,lineage,extractor,t_event,t_ingested,valid_from,
-                             invalidated_at,superseded_by,entity_keys,embedding_version,meta,quarantined,deleted)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                             invalidated_at,superseded_by,entity_keys,embedding_version,meta,quarantined,deleted,cjk)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                            ON CONFLICT(id) DO UPDATE SET
                              kind=excluded.kind, content=excluded.content,
                              scope_org=excluded.scope_org, scope_agent=excluded.scope_agent,
@@ -538,7 +562,7 @@ class NamespaceIndex:
                              valid_from=excluded.valid_from, invalidated_at=excluded.invalidated_at,
                              superseded_by=excluded.superseded_by, entity_keys=excluded.entity_keys,
                              embedding_version=excluded.embedding_version, meta=excluded.meta,
-                             quarantined=excluded.quarantined, deleted=excluded.deleted""",
+                             quarantined=excluded.quarantined, deleted=excluded.deleted, cjk=excluded.cjk""",
                         (
                             rowid, rec.id, rec.kind, rec.content,
                             rec.scope.org, rec.scope.agent, rec.scope.user, rec.scope.session,
@@ -549,6 +573,7 @@ class NamespaceIndex:
                             rec.time.invalidated_at, rec.time.superseded_by,
                             json.dumps(rec.entity_keys), rec.embedding_version,
                             json.dumps(rec.meta), int(quarantined.get(rec.id, False)), int(rec.deleted),
+                            cjk.fts_terms(rec.content),
                         ),
                     )
                     if rowid is not None:
@@ -1077,7 +1102,9 @@ class NamespaceIndex:
         """Row removals for a hard delete, no commit (shared by the single-id
         path and apply_ops_batch)."""
         # fts is external-content with triggers: deleting the record row
-        # removes its index entry, so touching fts here would double-delete
+        # removes its index entry (both columns: content and the derived
+        # cjk, which is part of the row), so touching fts here would
+        # double-delete
         c.execute("DELETE FROM vectors WHERE id=?", (record_id,))
         c.execute(
             "DELETE FROM entity_segments WHERE entity_key IN "
@@ -2350,14 +2377,23 @@ _FTS_STOPWORDS = frozenset(
 
 def _fts_escape(query: str) -> str:
     """Quoted-term FTS5 expression. Recall strategy lives in search_bm25:
-    this only produces clean terms (stopwords dropped, hostile chars stripped)."""
+    this only produces clean terms (stopwords dropped, hostile chars stripped).
+
+    A token with CJK in it is segmented as the index segments it
+    (memd.core.cjk.split): its CJK runs become their bigrams - which match
+    the fts `cjk` column, or a one- or two-character run that the content
+    column holds whole - and CJK punctuation separates, so 東京、大阪 never
+    makes the bigram 京大. A bigram holds only CJK letters: nothing in it
+    can reach FTS5 as syntax. Every other token is cleaned as before."""
     words = []
     seen: set[str] = set()
     for tok in query.replace('"', " ").split():
-        tok = "".join(ch for ch in tok.lower() if ch.isalnum() or ch in "_-")
-        if tok and tok not in _FTS_STOPWORDS and tok not in seen:
-            seen.add(tok)
-            words.append(tok)
+        for part in (cjk.split(tok) if cjk.has_cjk(tok) else (tok,)):
+            if not cjk.is_term(part):
+                part = "".join(ch for ch in part.lower() if ch.isalnum() or ch in "_-")
+            if part and part not in _FTS_STOPWORDS and part not in seen:
+                seen.add(part)
+                words.append(part)
     return " ".join(words)
 
 

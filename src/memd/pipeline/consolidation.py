@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from memd.core import cjk
 from memd.core.schema import MemoryRecord, Source, now_ms
 from memd.pipeline.extractor import ExtractedFact
 
@@ -23,7 +24,10 @@ _WORD = re.compile(r"[a-z0-9]+")
 
 
 def _tokens(s: str) -> set[str]:
-    return set(_WORD.findall(s.lower()))
+    """The words of `s`, and the bigrams of its CJK runs: without them CJK
+    text had no token at all, so two CJK facts that shared one Latin word
+    ("我在Google工作", "我在Google实习") were near-duplicates."""
+    return set(_WORD.findall(s.lower())) | set(cjk.terms(s))
 
 
 def near_duplicate(a: str, b: str, threshold: float = 0.85) -> bool:
@@ -151,10 +155,12 @@ class QuarantinePolicy:
                 continue
             if int(r.provenance.source) > 2:  # USER/AGENT exempt from dup heuristic
                 continue
+            # a CJK bigram is kept although it has two characters: without
+            # it, all CJK writes shared one (empty) bucket
             toks = [
                 t.rstrip("0123456789")
                 for t in _tokens(r.content)
-                if len(t.rstrip("0123456789")) > 2
+                if len(t.rstrip("0123456789")) > 2 or cjk.is_term(t)
             ]
             key_tokens = "|".join(sorted(toks)[:12])
             bucket = self._content_events.get(key_tokens)

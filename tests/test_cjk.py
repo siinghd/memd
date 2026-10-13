@@ -204,6 +204,8 @@ def _cjk_corpus(n=240, seed=5):
         if rng.random() < 0.3:
             words.insert(rng.randrange(len(words) + 1), rng.choice(LATIN))
         docs.append(f"{sep.join(words)}。{i}")
+    # decomposed kana (NFD: a kana and a combining voiced mark), full-width forms
+    docs += ["\u304b\u3099\u3063\u3053\u3046\u3067\u52c9\u5f37", "東京（とうきょう）：映画！", "ｶﾀｶﾅの映画"]
     return docs
 
 
@@ -216,7 +218,8 @@ def _cjk_queries(seed=9, n=30):
         if rng.random() < 0.3:
             q += " " + rng.choice(LATIN)
         out.append(q)
-    return out + ["京", "駅", "タ", "Google工作", "東京、映画"]
+    return out + ["京", "駅", "タ", "Google工作", "東京、映画", "\u304b\u3099\u3063\u3053\u3046", "勉強",
+                  "ｶﾀｶﾅ", "とうきょう"]
 
 
 @TANTIVY

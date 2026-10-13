@@ -36,6 +36,8 @@ from abc import ABC, abstractmethod
 
 import numpy as np
 
+from memd.core import cjk
+
 _log = logging.getLogger(__name__)
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _hash_fallback_noted = False  # the hash-fallback warning is said once per process
@@ -96,7 +98,16 @@ class HashEmbedder(Embedder):
     strong_match_cosine 0.35: under feature hashing, strings that share no
     content n-gram score ~0 (random-sign bucket collisions only: over an
     18-string mixed-topic sample, unrelated pairs had median 0.00 and max
-    0.21), so 0.35 means a real share of the weighted n-grams overlaps."""
+    0.21), so 0.35 means a real share of the weighted n-grams overlaps.
+
+    CJK text gives its character bigrams (v3). Measured on 24 short CJK
+    sentences in 8 topics (Chinese, Japanese, Korean): pairs on the same
+    topic had median 0.42 (min 0.00, max 0.80); pairs on different topics
+    median 0.00, p95 0.11, max 0.50. The pairs above 0.35 on different
+    topics share a grammatical ending, not a topic (東京タワーに行きました /
+    寿司を食べに行きました: 0.50, "went to ..."). 0.35 stays: such a pair
+    also shares bigrams in the bm25 lane, which grounds a sweep match
+    lexically anyway, so a higher bar here would not keep it out."""
 
     kind = "hash"
     strong_match_cosine = 0.35
@@ -105,7 +116,9 @@ class HashEmbedder(Embedder):
     # vector-health check -> reembed()) whatever carries another version.
     # v2: the synthetic-generator words are no longer stopwords; vectors
     # stored as plain "hash-ngram-384" were hashed from different features.
-    VERSION = "v2"
+    # v3: CJK bigrams are features (v2 gave CJK text no feature: a zero
+    # vector). English features are unchanged.
+    VERSION = "v3"
 
     def __init__(self, dim: int = 384):
         self.dim = dim
@@ -115,6 +128,9 @@ class HashEmbedder(Embedder):
         words = [w for w in _WORD_RE.findall(text.lower()) if w not in _STOPWORDS]
         feats = list(words)
         feats += [f"{a}_{b}" for a, b in zip(words, words[1:])]
+        # CJK has no spaces between words: its runs give their character
+        # bigrams (memd.core.cjk), the terms the lexical lanes index
+        feats += cjk.terms(text)
         return feats
 
     def embed(self, texts: list[str]) -> np.ndarray:
