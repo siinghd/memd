@@ -233,7 +233,10 @@ def test_distinct_cjk_entity_keys_never_supersede_each_other(monkeypatch, tmp_pa
             facts = _facts_by_content(m)
             assert facts["用户住在北京"].time.superseded_by == facts["用户住在上海"].id, "the same key supersedes"
             assert facts["用户叫小明"].time.superseded_by is None, "another key does not"
-            assert facts["标点一"].time.superseded_by is None, "a punctuation-only key supersedes nothing"
+            # a punctuation-only key is no key: the fact is keyless (the
+            # extraction path files a keyless fact under fact.general)
+            assert facts["标点一"].entity_keys == ["fact.general"]
+            assert facts["标点二"].entity_keys == ["fact.general"]
         finally:
             m.close()
     finally:

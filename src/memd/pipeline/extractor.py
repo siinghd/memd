@@ -24,6 +24,7 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
+from memd.core import textnorm
 from memd.core.schema import ExtractorInfo, MemoryRecord, Source
 
 PROMPT_VERSION = "v2"
@@ -72,10 +73,18 @@ class ExtractionError(Exception):
 
 
 def normalize_entity_key(key: str) -> str:
-    k = key.strip().lower()
-    k = re.sub(r"[^a-z0-9._-]+", "_", k)
+    """A cluster key: folded (NFKC, casefold), letters (of any script),
+    digits, ".", "_" and "-" kept, every other run of characters one "_".
+    All-ASCII keys come out exactly as before ("User.Employer" ->
+    "user.employer"). Non-ASCII letters used to become "_" and be stripped,
+    so two different CJK keys ("用户.城市", "用户.名字") were both "." and a
+    new fact on one superseded the other. A key with no letter or digit is
+    "": the callers drop it, so it is in no cluster."""
+    k = textnorm.fold(key.strip())
+    k = re.sub(r"[^\w.-]+", "_", k)
     k = re.sub(r"_+", "_", k).strip("_")
-    return k[:120]
+    k = k[:120]
+    return k if any(ch.isalnum() for ch in k) else ""
 
 
 def slug(s: str, max_len: int = 40) -> str:
@@ -157,8 +166,9 @@ class HeuristicExtractor(Extractor):
                     continue
                 if key is None:
                     key = self._dynamic_key(pat, groups)
-                ekeys = [normalize_entity_key(key)] if key else []
-                content = self._third_person(normalize_entity_key(key), subject, groups)
+                nkey = normalize_entity_key(key) if key else ""
+                ekeys = [nkey] if nkey else []
+                content = self._third_person(nkey, subject, groups)
                 facts.append(
                     ExtractedFact(content=content, entity_keys=ekeys, lineage=[rec.id])
                 )
@@ -457,7 +467,7 @@ prompt_version={PROMPT_VERSION}"""
             if not isinstance(content, str) or not content.strip() or ekeys is None or lin is None:
                 malformed += 1
                 continue
-            ekeys = [normalize_entity_key(k) for k in ekeys if k.strip()]
+            ekeys = [k for k in (normalize_entity_key(k) for k in ekeys) if k]
             lin = [ids[x] for x in lin if x in ids]
             out.append(ExtractedFact(content=content.strip(), entity_keys=ekeys, lineage=lin or default_lineage))
         if malformed:

@@ -36,7 +36,7 @@ from abc import ABC, abstractmethod
 
 import numpy as np
 
-from memd.core import cjk
+from memd.core import textnorm
 
 _log = logging.getLogger(__name__)
 _WORD_RE = re.compile(r"[a-z0-9]+")
@@ -116,8 +116,9 @@ class HashEmbedder(Embedder):
     # vector-health check -> reembed()) whatever carries another version.
     # v2: the synthetic-generator words are no longer stopwords; vectors
     # stored as plain "hash-ngram-384" were hashed from different features.
-    # v3: CJK bigrams are features (v2 gave CJK text no feature: a zero
-    # vector). English features are unchanged.
+    # v3: text is folded (NFKC, casefold: Ｇｏｏｇｌｅ is google, ｶﾀｶﾅ is
+    # カタカナ) and CJK bigrams are features (v2 gave CJK text no feature: a
+    # zero vector). Features of all-ASCII text are unchanged.
     VERSION = "v3"
 
     def __init__(self, dim: int = 384):
@@ -125,12 +126,13 @@ class HashEmbedder(Embedder):
         self.name = f"hash-ngram-{dim}-{self.VERSION}"
 
     def _feats(self, text: str) -> list[str]:
-        words = [w for w in _WORD_RE.findall(text.lower()) if w not in _STOPWORDS]
+        low = textnorm.fold(text)  # all-ASCII text: lower()
+        words = [w for w in _WORD_RE.findall(low) if w not in _STOPWORDS]
         feats = list(words)
         feats += [f"{a}_{b}" for a, b in zip(words, words[1:])]
         # CJK has no spaces between words: its runs give their character
-        # bigrams (memd.core.cjk), the terms the lexical lanes index
-        feats += cjk.terms(text)
+        # bigrams (memd.core.textnorm), the terms the lexical lanes index
+        feats += textnorm.cjk_terms(low)
         return feats
 
     def embed(self, texts: list[str]) -> np.ndarray:

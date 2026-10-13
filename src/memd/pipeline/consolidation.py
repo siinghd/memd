@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from memd.core import cjk
+from memd.core import textnorm
 from memd.core.schema import MemoryRecord, Source, now_ms
 from memd.pipeline.extractor import ExtractedFact
 
@@ -24,10 +24,20 @@ _WORD = re.compile(r"[a-z0-9]+")
 
 
 def _tokens(s: str) -> set[str]:
-    """The words of `s`, and the bigrams of its CJK runs: without them CJK
-    text had no token at all, so two CJK facts that shared one Latin word
-    ("我在Google工作", "我在Google实习") were near-duplicates."""
-    return set(_WORD.findall(s.lower())) | set(cjk.terms(s))
+    """The words of `s` folded (textnorm.fold; all-ASCII text: lower()), and
+    the bigrams of its CJK runs: without them CJK text had no token at all,
+    so two CJK facts that shared one Latin word ("我在Google工作",
+    "我在Google实习") were near-duplicates."""
+    low = textnorm.fold(s)
+    return set(_WORD.findall(low)) | set(textnorm.cjk_terms(low))
+
+
+def _real_keys(rec: MemoryRecord) -> set[str]:
+    """The entity keys of `rec` that hold a letter or a digit. An empty or
+    punctuation-only key (a CJK key that an older normalize_entity_key
+    reduced to ".", or an explicit "。") is in no cluster: it must never
+    make two unrelated facts supersede each other."""
+    return {k for k in rec.entity_keys if any(ch.isalnum() for ch in k)}
 
 
 def near_duplicate(a: str, b: str, threshold: float = 0.85) -> bool:
@@ -68,7 +78,7 @@ def consolidate_facts(
         for old in existing_cluster:
             if old.id == rec.id or old.deleted:
                 continue
-            if not (set(old.entity_keys) & set(rec.entity_keys)):
+            if not (_real_keys(old) & _real_keys(rec)):
                 continue
             if near_duplicate(old.content, rec.content):
                 res.dropped_dupes += 1
@@ -160,7 +170,7 @@ class QuarantinePolicy:
             toks = [
                 t.rstrip("0123456789")
                 for t in _tokens(r.content)
-                if len(t.rstrip("0123456789")) > 2 or cjk.is_term(t)
+                if len(t.rstrip("0123456789")) > 2 or textnorm.is_cjk_term(t)
             ]
             key_tokens = "|".join(sorted(toks)[:12])
             bucket = self._content_events.get(key_tokens)

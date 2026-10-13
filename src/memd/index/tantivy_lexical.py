@@ -85,7 +85,7 @@ import time
 import uuid
 from typing import TYPE_CHECKING, Any
 
-from memd.core import cjk
+from memd.core import textnorm
 from memd.metrics import METRICS
 from memd.query.fusion import content_sha
 
@@ -99,8 +99,9 @@ STATE_FILE = "memd-lexical.json"
 # 2: the memd_text tokenizer (no 40-byte token cut), stored t_event and
 # content hash, and never-reused rowids. An index of an older version is
 # rebuilt ("foreign"): it may also miss rows a reused rowid hid from it.
-# 3: CJK runs indexed as their bigrams (_document), as FTS5 indexes them; a
-# v2 index holds a whole CJK run as one token, which no query term matches.
+# 3: text folded (NFKC, casefold) and CJK runs indexed as their bigrams
+# (_document), as FTS5 indexes them; a v2 index holds a whole CJK run as one
+# token, which no query term matches.
 STATE_VERSION = 3
 TOKENIZER = "memd_text"
 DEFAULT_COMMIT_MS = 500
@@ -178,8 +179,8 @@ def _analyzer() -> Any:
     dropped every token of 40+ bytes - a SHA-1 or SHA-256 hex digest, a long
     id, an unspaced CJK sentence - so such records could not be found by
     the very term FTS5 finds them by. Tokens up to tantivy's own term limit
-    are indexed; longer query terms go to FTS5 (LONG_TERM_BYTES). CJK text
-    reaches it already segmented into bigrams (_document)."""
+    are indexed; longer query terms go to FTS5 (LONG_TERM_BYTES). Non-ASCII
+    text reaches it already folded and segmented (_document)."""
     import tantivy
 
     return (tantivy.TextAnalyzerBuilder(tantivy.Tokenizer.simple())
@@ -215,9 +216,10 @@ def _document(row: Any) -> Any:
 
     d = tantivy.Document()
     d.add_text("id", row["id"])
-    # CJK runs pre-segmented into bigrams (the simple tokenizer would keep a
-    # run as one token): the terms FTS5 indexes and _fts_escape queries
-    d.add_text("content", cjk.lexical_text(row["content"] or ""))
+    # folded (Ｇｏｏｇｌｅ -> google, Straße -> strasse) and CJK runs
+    # pre-segmented into bigrams (the simple tokenizer would keep a run as
+    # one token): the terms FTS5 indexes and _fts_escape queries
+    d.add_text("content", textnorm.tantivy_text(row["content"] or ""))
     d.add_unsigned("csha", _content_key(row["content"] or ""))
     for field, col in (("org", "scope_org"), ("agent", "scope_agent"),
                        ("user", "scope_user"), ("session", "scope_session")):

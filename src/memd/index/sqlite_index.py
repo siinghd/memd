@@ -32,12 +32,13 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from memd.core import cjk
+from memd.core import textnorm
 from memd.core.schema import MemoryRecord, Scope, Source, now_ms
 from memd.metrics import METRICS
 
-# entity segments are dot-parts of normalize_entity_key output: [a-z0-9_-]+
-_SEG_CHARS = re.compile(r"[^a-z0-9_-]")
+# entity segments are dot-parts of normalize_entity_key output: folded
+# letters and digits, _ and - (all-ASCII text: [a-z0-9_-]+)
+_SEG_CHARS = re.compile(r"[^\w-]")
 
 _log = logging.getLogger(__name__)
 
@@ -61,7 +62,8 @@ def _hard_deleted_keep_max(default: int) -> int:
         return default
 
 
-# 3: records.cjk and the fts column over it (CJK bigrams, see _FTS_SCHEMA)
+# 3: records.folded and the fts column over it (folded terms and CJK
+# bigrams, see _FTS_SCHEMA)
 SCHEMA_VERSION = 3
 
 # Vectors are stored as float16. A 384-dim float32 vector costs 1536 bytes on
@@ -97,34 +99,36 @@ def _vec_from_blob(blob: bytes, dim: int) -> "np.ndarray":
 # duplicating content that already exists two feet away. Triggers keep it in
 # sync, which also deletes the manual fts maintenance the write path carried.
 #
-# The `cjk` column makes CJK text findable. The `ascii` tokenizer keeps every
-# non-ASCII character in a token, so it indexes an unspaced CJK run
-# ("東京タワーに行きました。") as ONE token, which only that exact run finds.
-# Python's sqlite3 cannot register an FTS5 tokenizer, so the bigrams
-# (memd.core.cjk) are computed by the write path into records.cjk - NULL for
-# a record without CJK, so other text pays nothing (no bytes, no tokens: its
-# bm25 is exactly what it was) - and fts indexes that column beside content,
-# both columns external, in one table: one bm25 over both, as tantivy scores
-# its one field. It is a derived copy of the text that lives IN the record
-# row, so everything that erases the row erases it: a hard delete or a
-# compaction deletes the row (the trigger takes its terms out of fts), and a
-# purge's scrub merges fts and vacuums the freed pages - the path content's
-# terms already take. Index snapshots copy the whole file. The query side
-# segments the same way (_fts_escape).
+# The `folded` column makes non-ASCII text findable. The `ascii` tokenizer
+# keeps every non-ASCII character in a token and lowercases only ASCII, so it
+# indexes an unspaced CJK run ("東京タワーに行きました。") as ONE token, which
+# only that exact run finds, and keeps "Москва" or "Ｇｏｏｇｌｅ" as written,
+# which no query term (always folded) matches. Python's sqlite3 cannot
+# register an FTS5 tokenizer, so the write path computes the missing terms -
+# NFKC-casefolded words and CJK bigrams (memd.core.textnorm.fts_folded) -
+# into records.folded, NULL for a record that has none, so all-ASCII text
+# pays nothing (no bytes, no tokens: its bm25 is exactly what it was). fts
+# indexes that column beside content, both columns external, in one table:
+# one bm25 over both, as tantivy scores its one field. It is a derived copy of
+# the text that lives IN the record row, so everything that erases the row
+# erases it: a hard delete or a compaction deletes the row (the trigger takes
+# its terms out of fts), and a purge's scrub merges fts and vacuums the freed
+# pages - the path content's terms already take. Index snapshots copy the
+# whole file. The query side folds and segments the same way (_fts_escape).
 _FTS_SCHEMA = """
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
-  content, cjk, content='records', content_rowid='rowid',
+  content, folded, content='records', content_rowid='rowid',
   tokenize='porter ascii'
 );
 CREATE TRIGGER IF NOT EXISTS records_ai AFTER INSERT ON records BEGIN
-  INSERT INTO fts(rowid, content, cjk) VALUES (new.rowid, new.content, new.cjk);
+  INSERT INTO fts(rowid, content, folded) VALUES (new.rowid, new.content, new.folded);
 END;
 CREATE TRIGGER IF NOT EXISTS records_ad AFTER DELETE ON records BEGIN
-  INSERT INTO fts(fts, rowid, content, cjk) VALUES('delete', old.rowid, old.content, old.cjk);
+  INSERT INTO fts(fts, rowid, content, folded) VALUES('delete', old.rowid, old.content, old.folded);
 END;
 CREATE TRIGGER IF NOT EXISTS records_au AFTER UPDATE ON records BEGIN
-  INSERT INTO fts(fts, rowid, content, cjk) VALUES('delete', old.rowid, old.content, old.cjk);
-  INSERT INTO fts(rowid, content, cjk) VALUES (new.rowid, new.content, new.cjk);
+  INSERT INTO fts(fts, rowid, content, folded) VALUES('delete', old.rowid, old.content, old.folded);
+  INSERT INTO fts(rowid, content, folded) VALUES (new.rowid, new.content, new.folded);
 END;
 """
 
@@ -295,8 +299,8 @@ class NamespaceIndex:
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
-            -- cjk is derived: the CJK terms of content, NULL without CJK
-            -- (see _FTS_SCHEMA)
+            -- folded is derived: the folded terms and CJK bigrams of
+            -- content, NULL when it has none (see _FTS_SCHEMA)
             CREATE TABLE IF NOT EXISTS records(
               id TEXT PRIMARY KEY,
               kind TEXT NOT NULL,
@@ -316,7 +320,7 @@ class NamespaceIndex:
               meta TEXT NOT NULL DEFAULT '{}',
               quarantined INTEGER NOT NULL DEFAULT 0,
               deleted INTEGER NOT NULL DEFAULT 0,
-              cjk TEXT
+              folded TEXT
             );
             CREATE INDEX IF NOT EXISTS ix_rec_kind ON records(kind);
             CREATE INDEX IF NOT EXISTS ix_rec_tevent ON records(t_event);
@@ -365,9 +369,9 @@ class NamespaceIndex:
         v = c.execute("SELECT v FROM meta WHERE k='schema_version'").fetchone()
         if v is not None and int(v[0]) < SCHEMA_VERSION:
             # v1 -> v2: the fts table changed shape (content-duplicating ->
-            # external-content); v2 -> v3: it gained the cjk column. It is
+            # external-content); v2 -> v3: it gained the folded column. It is
             # derived data, so rebuild rather than migrate: drop it, fill
-            # records.cjk, and repopulate fts from `records` in one statement.
+            # records.folded, and repopulate fts from `records` in one statement.
             # Every step can run again: a crash before the version stamp below
             # redoes the whole rebuild at the next open.
             c.executescript(
@@ -378,15 +382,15 @@ class NamespaceIndex:
                 DROP TABLE IF EXISTS fts;
                 """
             )
-            if "cjk" not in {r[1] for r in c.execute("PRAGMA table_info(records)")}:
-                c.execute("ALTER TABLE records ADD COLUMN cjk TEXT")
-            # only rows with a non-ASCII character can hold CJK (GLOB filters
-            # in C), and the column is written with the triggers dropped
-            fill = [(cjk.fts_terms(content), rowid) for rowid, content in c.execute(
+            if "folded" not in {r[1] for r in c.execute("PRAGMA table_info(records)")}:
+                c.execute("ALTER TABLE records ADD COLUMN folded TEXT")
+            # only rows with a non-ASCII character can need folded terms (GLOB
+            # filters in C), and the column is written with the triggers dropped
+            fill = [(textnorm.fts_folded(content), rowid) for rowid, content in c.execute(
                 "SELECT rowid, content FROM records WHERE content GLOB ?", ("*[^\x01-\x7f]*",))]
-            c.executemany("UPDATE records SET cjk=? WHERE rowid=?", fill)
-            c.executescript(_FTS_SCHEMA + "INSERT INTO fts(rowid, content, cjk) "
-                                          "SELECT rowid, content, cjk FROM records;")
+            c.executemany("UPDATE records SET folded=? WHERE rowid=?", fill)
+            c.executescript(_FTS_SCHEMA + "INSERT INTO fts(rowid, content, folded) "
+                                          "SELECT rowid, content, folded FROM records;")
             if int(v[0]) < 2:
                 # v1 -> v2 also halves stored vectors. Convert in place rather
                 # than dropping them: a rebuild would be correct (they are
@@ -550,7 +554,7 @@ class NamespaceIndex:
                     c.execute(
                         """INSERT INTO records(rowid,id,kind,content,scope_org,scope_agent,scope_user,scope_session,
                              source,actor_id,prov_session,lineage,extractor,t_event,t_ingested,valid_from,
-                             invalidated_at,superseded_by,entity_keys,embedding_version,meta,quarantined,deleted,cjk)
+                             invalidated_at,superseded_by,entity_keys,embedding_version,meta,quarantined,deleted,folded)
                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                            ON CONFLICT(id) DO UPDATE SET
                              kind=excluded.kind, content=excluded.content,
@@ -562,7 +566,7 @@ class NamespaceIndex:
                              valid_from=excluded.valid_from, invalidated_at=excluded.invalidated_at,
                              superseded_by=excluded.superseded_by, entity_keys=excluded.entity_keys,
                              embedding_version=excluded.embedding_version, meta=excluded.meta,
-                             quarantined=excluded.quarantined, deleted=excluded.deleted, cjk=excluded.cjk""",
+                             quarantined=excluded.quarantined, deleted=excluded.deleted, folded=excluded.folded""",
                         (
                             rowid, rec.id, rec.kind, rec.content,
                             rec.scope.org, rec.scope.agent, rec.scope.user, rec.scope.session,
@@ -573,7 +577,7 @@ class NamespaceIndex:
                             rec.time.invalidated_at, rec.time.superseded_by,
                             json.dumps(rec.entity_keys), rec.embedding_version,
                             json.dumps(rec.meta), int(quarantined.get(rec.id, False)), int(rec.deleted),
-                            cjk.fts_terms(rec.content),
+                            textnorm.fts_folded(rec.content),
                         ),
                     )
                     if rowid is not None:
@@ -1103,7 +1107,7 @@ class NamespaceIndex:
         path and apply_ops_batch)."""
         # fts is external-content with triggers: deleting the record row
         # removes its index entry (both columns: content and the derived
-        # cjk, which is part of the row), so touching fts here would
+        # folded, which is part of the row), so touching fts here would
         # double-delete
         c.execute("DELETE FROM vectors WHERE id=?", (record_id,))
         c.execute(
@@ -2179,8 +2183,9 @@ class NamespaceIndex:
         """Entity lane: records whose entity-key segments match query tokens.
         Exact btree lookups on the segments table - O(tokens x log E + matches).
 
-        Tokens are normalized to the SEGMENT alphabet ([a-z0-9_-], matching
-        normalize_entity_key + dot-splitting). Raw whitespace-splits carry
+        Tokens are normalized to the SEGMENT alphabet (folded letters and
+        digits, _ and -, matching normalize_entity_key + dot-splitting: "Москва"
+        finds the segment москва). Raw whitespace-splits carry
         punctuation ("acme?", "editor,") that matched no segment and silently
         zeroed the whole lane on most real queries - masked by BM25/vector
         still finding the record."""
@@ -2189,7 +2194,7 @@ class NamespaceIndex:
         toks: list[str] = []
         seen_toks: set[str] = set()
         for t in tokens[:8]:
-            t = _SEG_CHARS.sub("", t.strip().lower())
+            t = _SEG_CHARS.sub("", textnorm.fold(t.strip()))
             if len(t) >= 3 and t not in seen_toks:
                 seen_toks.add(t)
                 toks.append(t)
@@ -2379,17 +2384,21 @@ def _fts_escape(query: str) -> str:
     """Quoted-term FTS5 expression. Recall strategy lives in search_bm25:
     this only produces clean terms (stopwords dropped, hostile chars stripped).
 
-    A token with CJK in it is segmented as the index segments it
-    (memd.core.cjk.split): its CJK runs become their bigrams - which match
-    the fts `cjk` column, or a one- or two-character run that the content
-    column holds whole - and CJK punctuation separates, so 東京、大阪 never
-    makes the bigram 京大. A bigram holds only CJK letters: nothing in it
-    can reach FTS5 as syntax. Every other token is cleaned as before."""
+    A token with a non-ASCII letter or digit, or CJK punctuation, is folded
+    and segmented as the index does it (textnorm.split(textnorm.fold(tok))):
+    Ｇｏｏｇｌｅ is google, Москва is москва, and a CJK run becomes its
+    bigrams - which match the fts `folded` column, or a term the content
+    column already holds whole - while CJK punctuation separates, so
+    東京、大阪 never makes the bigram 京大. Folding comes before the cleaning
+    below, so a full-width ＂ that NFKC makes a quote is stripped too, and
+    a bigram holds only CJK letters: nothing can reach FTS5 as syntax.
+    Every other token (all ASCII text) is cleaned as before."""
     words = []
     seen: set[str] = set()
     for tok in query.replace('"', " ").split():
-        for part in (cjk.split(tok) if cjk.has_cjk(tok) else (tok,)):
-            if not cjk.is_term(part):
+        parts = textnorm.split(textnorm.fold(tok)) if textnorm.needs_fold(tok) else (tok,)
+        for part in parts:
+            if not textnorm.is_cjk_term(part):
                 part = "".join(ch for ch in part.lower() if ch.isalnum() or ch in "_-")
             if part and part not in _FTS_STOPWORDS and part not in seen:
                 seen.add(part)
