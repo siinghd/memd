@@ -4,8 +4,9 @@ Rule: **an optimization ships only if it changes a number here.** The harness is
 the authority for the quality and cost targets of memd.
 
 ## Principles (enforced by code, not convention)
-- **Everything is frozen**: the answer and judge models, the prompts, the
-  retrieval configs and the dataset revisions are pinned and version-locked.
+- **Nothing changes between runs**: the harness pins and version-locks the
+  answer and judge models, the prompts, the retrieval configs and the dataset
+  revisions.
   Every result contains `HARNESS_VERSION`, a content hash of every `*.py` file
   in this directory and its subdirectories. Other files, for example this
   README, do not change it. A result without a hash is not a valid result.

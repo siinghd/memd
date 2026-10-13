@@ -32,8 +32,8 @@ recall works (`scripts/ten_minute_test.sh` proves it from a fresh directory).
 
 ### 1. Embedded (a library, no server)
 Nothing to start. `Memory("./my-data")` opens the directory; see the snippet
-above. Other processes may open it too: each namespace is written by one of
-them at a time (see "Several processes on one data root" below).
+above. Other processes can open it too, but only one of them at a time writes
+each namespace (see "Several processes on one data root" below).
 
 ### 2. REST server
 ```bash
@@ -73,11 +73,11 @@ variant: `docker build --build-arg MEMD_BILLING=1 -t memd/memd:hosted .`
 the `aws-kms` key provider, add `--build-arg MEMD_S3=1` (boto3).
 The image runs as **uid 10001**, so a *named volume* (above) works. A
 **bind mount does not** work, unless you either pass `--user "$(id -u):$(id -g)"` or
-`chown 10001` the host directory. Both are verified; pick one deliberately.
+`chown 10001` the host directory. Both work (verified). Pick one deliberately.
 
 ## Several processes on one data root
 
-A namespace has **one writer at a time**: the process holding its lock file
+A namespace has **one writer at a time**: the holder of its lock file
 (a local data root) or its lease (an `s3://` root, below). Two writers on one
 namespace silently destroyed acked data (measured: 8 of 150 writes lost),
 which is why the lock exists. A second process that opens a namespace
@@ -142,7 +142,7 @@ mem.add("we ship on Fridays", user_id="u1")  mem.add("...", user_id="u1")  # run
   Then it raises `ForwardingError` (a `NamespaceBusyError`; the holder
   applied nothing), or `ForwardTimeoutError` if the holder possibly applied
   the write. One send of a call waits for its answer at most `forward_timeout_s` (300
-  s). On S3, it stops waiting when the holder's lease goes stale (memd
+  s). On S3, it stops the wait when the holder's lease goes stale (memd
   fences a frozen holder when it resumes). The REST server sends
   `ForwardingError` as `503 forward_unavailable` with `Retry-After: 1`,
   `ForwardAuthError` as `503 forward_refused` with no retry hint, and
@@ -166,8 +166,8 @@ mem.add("we ship on Fridays", user_id="u1")  mem.add("...", user_id="u1")  # run
 - **Off.** `Memory(path, forwarding="off")` (config `forwarding`,
   `MEMD_FORWARDING=off`) keeps the old behaviour: a busy namespace raises
   `NamespaceBusyError`. A holder with forwarding off - or an older memd -
-  advertises no endpoint, and a process finding a namespace held by it gets
-  `ForwardingError` at once. Cluster nodes (`--node-id`) and hosted servers
+  advertises no endpoint. If a process finds such a holder on a namespace, it
+  gets `ForwardingError` at once. Cluster nodes (`--node-id`) and hosted servers
   run with forwarding off. The cluster router routes between nodes, and a
   hosted session close settles its quota through a callback that cannot run
   in another process.
@@ -179,7 +179,7 @@ at a time writes each namespace, and the others forward to it. (A test ran
 three uvicorn workers and each request got an answer. With forwarding off,
 all workers but the first fail to start.) Forwarding adds a hop, not write
 capacity. To scale writes, spread *namespaces* across processes:
-[multi-node serving](#multi-node) does this on an `s3://` data root.
+[a multi-node cluster](#multi-node) does this on an `s3://` data root.
 Processes in different network namespaces (two containers on one volume,
 two hosts on one bucket) cannot reach the loopback of the other process.
 For them, bind `forward_host` (`MEMD_FORWARD_HOST`) to an interface that
@@ -187,7 +187,7 @@ they can reach, and set `forward_advertise` to the `host:port` that the
 others connect to. If the holder is on another host behind a loopback-only
 endpoint, the call gets `ForwardingError` at once.
 `MEMD_ALLOW_MULTI_PROCESS=1` turns off the lock (and forwarding), and the
-data loss can occur again. It is for recovery tools, not for serving.
+data loss can occur again. It is for recovery tools, not for normal service.
 
 A record deleted between a write and the retry of that write stays deleted.
 The holder runs the write only if the namespace never had a record with one
@@ -204,8 +204,8 @@ The index keeps at most the newest 100,000 hard-deleted ids
 (`MEMD_HARD_DELETED_KEEP_MAX`). It removes the older ids at most once a
 minute, when a hard delete occurs. A bulk hard delete thus cannot make the
 table grow without a limit. A retry of an id that this limit removed is the
-same as a retry after the day. The id is not known, and the retry writes
-the record again.
+same as a retry after the day. memd does not know the id, and the retry
+writes the record again.
 
 The exactly-once rule does not cover these calls. The first holder can stop after it runs a session close, a
 destroy or a compaction. If a caller then retries the call on a NEW holder,
@@ -343,7 +343,7 @@ or, with forwarding off, it gets `NamespaceBusyError`. When a lease is older tha
 the TTL (`MEMD_LEASE_TTL_S`, default 60 s), a node can claim it again by
 compare-and-swap on its ETag. Exactly one of several claimers wins.
 Thus a crashed node cannot block a namespace forever. A holder that cannot
-renew for 2/3 of the TTL stops writing (self-fencing).
+renew for 2/3 of the TTL stops its writes (self-fencing).
 
 ### Key custody: local, AWS KMS or Vault transit
 
@@ -355,7 +355,7 @@ renew for 2/3 of the TTL stops writing (self-fencing).
 
 The same settings work as `Memory(config={"key_provider": "aws-kms",
 "kms_key_id": ...})`. memd binds every data key to its namespace (KMS
-encryption context / transit associated data). Moving an existing store:
+encryption context / transit associated data). To move a store that already has data:
 
 ```bash
 memd keys status  --data s3://bucket/memd            # MEMD_LOCAL_DIR = the node holding the keys
@@ -363,10 +363,10 @@ memd keys migrate --data s3://bucket/memd --to aws-kms   # stop the server first
 memd keys rotate  --data s3://bucket/memd            # re-wrap under the current key version
 ```
 
-`migrate` never re-encrypts data: the data key does not change, only its
-wrapping moves. It is idempotent and crash-safe (rerun it). It removes the
+`migrate` never re-encrypts data: the data key does not change, and memd
+only wraps it again under the new provider. It is idempotent and crash-safe (rerun it). It removes the
 local key files only after every namespace verified under the new provider.
-A node still set to `local` then refuses the store instead of minting keys.
+A node still set to `local` then refuses the store and does not mint keys.
 SECURITY.md tells what crypto-shred means with a shared CMK.
 
 ## Multi-node
@@ -386,7 +386,7 @@ memd serve --http --node-id n2 --host 10.0.0.2 --port 8700
 
 Point clients (or a plain load balancer) at ANY node:
 
-- **Routing.** The node holding a namespace's lease serves it. Another node
+- **Routing.** The node that holds the lease of a namespace serves it. Another node
   that receives the request **proxies** it there (one base URL for clients).
   During a handoff, the node retries the request for up to `MEMD_ROUTE_RETRY_S`
   (default 3 s), and then answers `503 namespace_unavailable` with `Retry-After`. A
@@ -400,12 +400,12 @@ Point clients (or a plain load balancer) at ANY node:
   its leases - peers take over at once. A crash: its leases go stale after
   `MEMD_LEASE_TTL_S` and a live node serves the next request for each namespace (and
   claims the lease again). memd fences a frozen node (GC pause, VM freeze)
-  when it resumes: its writes fail instead of landing in the new
-  owner's log.
+  when it resumes. Its writes fail and do not go into the log of
+  the new owner.
 - **Hosted billing** works through the router: the node that executes a request
   authenticates and meters it, once. The admin database is SQLite in
-  `MEMD_STATE_DIR`, so a hosted fleet runs on one host (or a volume with
-  working POSIX locks). memd has no networked admin store for hosted mode
+  `MEMD_STATE_DIR`, so a hosted fleet runs on one host (or a volume where
+  POSIX locks work). memd has no networked admin store for hosted mode
   on several hosts.
 
 To try it on one machine, use `docker-compose.yml`. It runs an S3 server (RustFS),
@@ -428,7 +428,7 @@ mode with several writers in one namespace.
 
 ### Read replicas (eventual reads)
 
-Reads are **strong by default**: the node holding the namespace's lease
+Reads are **strong by default**: the node that holds the lease of the namespace
 serves them, as above. A search or a get may opt into **eventual
 consistency**. Then a **read replica** serves it, on whichever node
 received it, with no hop. Thus a load balancer in front spreads a hot
@@ -466,19 +466,19 @@ mem.search("how do we deploy?"); mem.last_read   # {"served_by": "replica", "app
   continues in the background, and reads go to the writer until it is
   complete. (An embedded `read_only` Memory has no writer to go to, so it
   waits for the open.) If a replica failed to open, reads do not
-  open it again for 5 s (doubling to 60 s while it keeps failing).
+  open it again for 5 s. While the open continues to fail, this time doubles, up to 60 s.
   They go to the writer at once. A replica's bucket and KMS calls have short timeouts of their own
   (below). The writer's data client has a 10 s connect timeout and
   botocore's 60 s read timeout. Every search and get answers
   `X-Memd-Served-By: leader|replica` (a replica adds `X-Memd-Replica-Seq`
-  and `X-Memd-Replica-Age-Ms`, the age of the state the read was served
-  from).
+  and `X-Memd-Replica-Age-Ms`, the age of the state that the read
+  used).
 - **Read-your-writes** holds for strong reads only. An eventual read may
   miss a write acknowledged less than the bound ago. It may also still serve a
-  record deleted that recently. Every replica stops serving a hard-deleted
-  record within the bound. The replica scrubs the record from its files when
+  record deleted that recently. Within the bound, a hard-deleted record
+  disappears from every replica. The replica scrubs the record from its files when
   it applies the delete. It also does this when it builds the files from
-  durable data that still holds the record, with its purge pending (SECURITY.md). A replica never serves a
+  durable data that still holds the record, before its purge runs (SECURITY.md). A replica never serves a
   state older than a state that it served. A rebuilt replica serves
   nothing until the refresh that rebuilt it also applied the log tail. A
   read waits for that for at most `MEMD_REPLICA_REFRESH_WAIT_MS`, and then
@@ -486,13 +486,13 @@ mem.search("how do we deploy?"); mem.last_read   # {"served_by": "replica", "app
 - Served by replicas: `search` and `get` (`GET .../memories/{id}`). Always
   the writer: every write, `export`, `find_ids` / `forget` and `stats`. The
   namespace's ledger audits an export, and only the writer appends to it.
-  For a forget, a preview must match what the confirm deletes. The serving
-  node audits a replica-served search in its own ledger (`memd-node.<id>`, `replica_search`).
+  For a forget, a preview must match what the confirm deletes. The node that
+  serves a search from a replica audits it in its own ledger (`memd-node.<id>`, `replica_search`).
 - A replica needs the namespace's data key like a writer (provider access
   for `aws-kms` / `vault-transit`). It never mints one. If it cannot use the
   key, it refuses the read (over the router, the read then goes to the writer).
 - Embedded: `Memory(path, read_only=True)` opens every namespace as a
-  replica. Every mutating call raises `ReadOnlyError`, and memd writes nothing
+  replica. Every call that changes data raises `ReadOnlyError`, and memd writes nothing
   to the store or the keys directory. Reads follow the writer (another
   process) within the bound. There is no writer to go to, so a read that
   the replica refuses raises `ReplicaUnavailableError` to the caller. This
@@ -527,7 +527,7 @@ extra term that matches nothing, so every search is a cache miss. This
 measures the search itself. The hit rate is the `/metrics` count of each
 run:
 
-| query mix | serving nodes | searches/s | p50 | p99 | cache hits |
+| query mix | nodes that serve | searches/s | p50 | p99 | cache hits |
 |---|---|---|---|---|---|
 | repeat | 1 (the writer) | 155.8 | 71.4 ms | 250.9 ms | 99.4% |
 | repeat | 2 (writer + 1 replica) | 333.1 | 34.0 ms | 89.0 ms | 99.8% |
@@ -536,14 +536,14 @@ run:
 | unique | 2 (writer + 1 replica) | 94.0 | 125.6 ms | 252.2 ms | 0.0% |
 | unique | 3 (writer + 2 replicas) | 170.3 | 67.6 ms | 147.3 ms | 0.0% |
 
-Each serving node took an equal share. The cache-miss mix measures the
+Each node that served took an equal share. The cache-miss mix measures the
 read capacity that replicas add. Here it scales better than linearly, but
 only because one node with all 12 clients is far past saturation. Each node
 gives 35 searches/s with 12 clients, 47 with 6 and 57 with 4. At a load
 that one node can serve, expect about linear. The benchmark also measured the writer's own latency with replicas
 attached (300 writes and strong searches). Write p50 / p99 was 16.5 / 32.3 ms
 with no replica open, and 16.4 / 27.9 ms with two attached. It was 17.4 / 43.8 ms with
-two serving a read load (shared CPU). A refresh with nothing new is 4
+two that served a read load (shared CPU). A refresh with nothing new is 4
 object-store requests (2 manifest GETs, a LIST of each log). That is ~2 requests/s
 per open replica at the default interval, which is why idle replicas close.
 
@@ -566,12 +566,12 @@ writer in ~20 ms.
 | setting | default | |
 |---|---|---|
 | `--node-id` / `MEMD_NODE_ID` | - | turns cluster mode on |
-| `MEMD_CLUSTER_SECRET` | - | must be set, >= 16 chars, signs proxied requests |
-| `--advertise` / `MEMD_ADVERTISE_URL` | `http://HOST:PORT` | must be set when you bind 0.0.0.0 |
+| `MEMD_CLUSTER_SECRET` | - | you must set it, >= 16 chars, signs proxied requests |
+| `--advertise` / `MEMD_ADVERTISE_URL` | `http://HOST:PORT` | you must set it when you bind 0.0.0.0 |
 | `MEMD_LEASE_TTL_S` | 60 | failover bound; keep clock skew under TTL/3 |
 | `MEMD_ROUTE_RETRY_S` | 3 | how long an entry node absorbs a handoff |
-| `MEMD_STATE_DIR` | - | must be set: keys.toml.json / hosted admin db |
-| `MEMD_KEY_PROVIDER` | - | must be set: `aws-kms` or `vault-transit` (a `local` key file cannot be shared) |
+| `MEMD_STATE_DIR` | - | you must set it: keys.toml.json / hosted admin db |
+| `MEMD_KEY_PROVIDER` | - | you must set it: `aws-kms` or `vault-transit` (nodes cannot share a `local` key file) |
 | `MEMD_LOCAL_DIR` | `.memd-local` | node-local cache, under `<dir>/node-<id>` |
 | `MEMD_CACHE_SWEEP_S` | 300 | how often a node drops its local copies of namespaces another node took over (also at startup; `0` = never) |
 | `MEMD_REPLICA_REFRESH_S` | 2 | how often a read replica follows its writer (the staleness bound's base; `replica_refresh_s` in `Memory(config=...)`) |
@@ -587,7 +587,7 @@ writer in ~20 ms.
 
 **Off by default.** Embedded memd and a plain `memd serve --http` behave exactly
 as described above and never import `stripe`. Hosted mode adds tenancy, usage
-metering, plan entitlements and Stripe billing for running memd as a service:
+metering, plan entitlements and Stripe billing, to run memd as a service:
 
 ```bash
 pip install "memd-engine[billing]"                      # the Stripe SDK, imported lazily
@@ -611,7 +611,7 @@ explicitly (`--scopes memory,override`):
 | operator key (`MEMD_ADMIN_KEY`) | every namespace, every metric series; no org, never metered |
 
 Namespace names follow the engine's grammar, matched in full
-(`[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, no trailing newline); memd reserves
+(`[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, no newline at the end); memd reserves
 `_`-prefixed names.
 Keys keep the `memd_<ns>_<kid>_<secret>` format; memd stores only a SHA-256 hash of the
 secret. The state lives in an admin SQLite database at
@@ -620,7 +620,7 @@ tenant namespace. Thus a tenant export does not include it, and a tenant
 crypto-shred does not destroy it. `MEMD_ADMIN_KEY` stays the operator key: it spans namespaces, has no
 org, and memd never meters it. Hosted mode does not honour self-hosted keys
 (`keys.toml.json`); adopt them into an org with
-`memd key migrate --hosted --org org_...` (the key strings keep working).
+`memd key migrate --hosted --org org_...` (the key strings continue to work).
 
 **Plans** (the defaults are config, not code - override any value with a JSON
 file at `MEMD_PLANS_PATH`):
@@ -643,7 +643,7 @@ IMMEDIATE` transaction, against the rollup and all the reservations in
 progress. The usage commit releases the reservation in the same
 transaction, and a failed operation also releases it. A reservation does
 not expire while its request continues (for all the time that it takes).
-A reservation of a crashed process stops counting after 10 minutes. 50
+After 10 minutes, a reservation of a crashed process no longer counts. 50
 concurrent requests at a cap of 20 admit exactly 20.
 memd never records more than the reserved quantity. Quota periods are calendar
 months (UTC). **A spent `reranked_searches` quota never refuses a search**.
@@ -652,7 +652,7 @@ and meters only `searches`. Only the `searches` cap limits
 searches. A session close is a write: at the memories cap it answers 402. While
 its extractor runs, it holds room for one memory only, so writes alongside it
 do not starve. After the extraction, it reserves exactly
-min(facts extracted, remaining headroom). memd does not write the facts beyond that
+min(facts extracted, headroom left). memd does not write the facts beyond that
 (`facts_capped` in the response). **Extraction runs on our key when the
 server's environment has `MEMD_EXTRACTION_API_KEY`**. A hosted server
 builds its engine from the environment, never from a client. Then memd meters every
@@ -664,27 +664,27 @@ so memd meters its turns too: a `malformed`, `empty`, `truncated` or
 `oversize` reply. If the call got no reply (`http_status`, `transport`,
 `timeout`), memd does not meter its turns.
 Under a hard cap (the free plan's 10K a month), memd extracts the raw
-records of the session up to the allowance that is left. The other records
+records of the session up to the rest of the allowance. The other records
 stay raw-only: you can search them, but memd does not extract them
 (`raw_skipped`). With no allowance left, the close answers 402 (the pattern
 extractor does not take over). Without the
 key, extraction runs locally, memd never meters it, and it never refuses. After
 `invoice.payment_failed`, the org has a 7-day grace period
-(`MEMD_BILLING_GRACE_DAYS`). After it, the org is **read-only**: writes and
-session extraction answer `402 {"code": "payment_required"}`, searches, reads
-and exports keep working. **Deletes (`DELETE /memories/{id}`, `forget`,
+(`MEMD_BILLING_GRACE_DAYS`). After it, the org is **read-only**. Writes and
+session extraction answer `402 {"code": "payment_required"}`, but searches, reads
+and exports continue to work. **Deletes (`DELETE /memories/{id}`, `forget`,
 namespace crypto-shred) always work**, whatever the plan or payment
-state, and no data is ever dropped for non-payment.
+state, and memd never drops data for non-payment.
 
 **How metering works.** Each metered request writes a usage event (a UUID,
 the org, the namespace, the meter, the quantity) to an append-only ledger in
 the admin store. The same transaction writes the period rollup that quota
 checks read. It commits with `synchronous=FULL` *after* the operation
-succeeded and *before* the response is sent. Thus memd bills every acknowledged
+succeeded and *before* memd sends the response. Thus memd bills every acknowledged
 operation, and does not bill an operation that the client never saw
 acknowledged (a crash between the two). Each hour
-(`MEMD_BILLING_PUSH_INTERVAL_S`), a background job puts the rows that are
-not pushed into batches (for each org, meter and hour). It stores the id of
+(`MEMD_BILLING_PUSH_INTERVAL_S`), a background job puts the rows that it
+did not push yet into batches (for each org, meter and hour). It stores the id of
 each batch (a UUIDv5 of the UUIDs of its events). Then it sends the batch as a
 [Stripe Billing Meter Event](https://docs.stripe.com/api/billing/meter-event/create)
 with that id as both `identifier` and idempotency key. After a crash at any
@@ -697,15 +697,15 @@ automatically. The job abandons a batch that waited that long, and does not send
 again. After an outage, a second send could bill a batch that Stripe has
 already. Those events become `needs_reconcile`. Each job tick compares them
 with the Stripe meter event summary for their quota period (up to their
-last hour). The verified missing quantity is what Stripe must hold (all
+last hour). The verified difference is what Stripe must hold (all
 settled batches in that window, plus these events) minus what Stripe
 reports. Zero means that the earlier sends landed, and the job sends
-nothing. The job pushes a missing quantity of up to the events' own units once, under a fresh idempotency
+nothing. The job pushes a difference of up to the events' own units once, under a fresh idempotency
 key recorded before the send. The job does not guess in the other cases: Stripe holds more than the
 ledger, or lacks more than these events. Then it raises a drift alert and
-sends nothing, and the events stay `needs_reconcile` for a human. The job retries a window with a
-batch still pending or sent within the last hour (`MEMD_BILLING_SETTLE_S`;
-summaries lag) on a later tick. memd takes a snapshot of the gauges
+sends nothing, and the events stay `needs_reconcile` for a human. Summaries lag, so the job retries some windows on a
+later tick. These are windows with a batch that it did not send yet, or sent
+within the last hour (`MEMD_BILLING_SETTLE_S`). memd takes a snapshot of the gauges
 (`memories_stored`, `stored_gb`) once per UTC day. It sends `stored_gb`
 in milli-GB, so it does not round small tenants up to a whole GB. Price
 that meter per 1/1000 GB, and give it the `last` aggregation. A daily
@@ -769,7 +769,7 @@ Handled:
 | variable | meaning |
 |---|---|
 | `MEMD_HOSTED` | `1` turns on hosted mode (same as `serve --hosted`) |
-| `MEMD_STRIPE_SECRET_KEY` | Stripe secret key. `sk_live_`/`rk_live_` keys are **refused** unless `MEMD_ALLOW_LIVE_BILLING=1` (exactly `1`); a key or webhook secret containing whitespace is refused |
+| `MEMD_STRIPE_SECRET_KEY` | Stripe secret key. memd **refuses** `sk_live_`/`rk_live_` keys unless `MEMD_ALLOW_LIVE_BILLING=1` (exactly `1`). It also refuses a key or webhook secret that contains whitespace |
 | `MEMD_STRIPE_WEBHOOK_SECRET` | the webhook endpoint's signing secret (`whsec_...`) |
 | `MEMD_STRIPE_PRICE_DEV_MONTHLY`, `..._DEV_YEARLY` | flat subscription prices (`MEMD_STRIPE_PRICE_<PLAN>_MONTHLY/_YEARLY`) |
 | `MEMD_STRIPE_PRICE_<PLAN>_<METER>` | metered prices, e.g. `MEMD_STRIPE_PRICE_DEV_EXTRACTIONS_OUR_KEY`, `MEMD_STRIPE_PRICE_SCALE_STORED_GB`; every metered meter of a plan needs one |
@@ -831,7 +831,7 @@ turns the LLM extracted. memd never bills the local pattern extractor.
   below. memd does not fuse the hash embedder's vector lane (`fuse_vector`,
   below).
 - **Extraction**: async, batched, re-runnable. BYO OpenAI-compatible
-  key for LLM extraction/embeddings; heuristic provider keeps facts working
+  key for LLM extraction/embeddings; heuristic provider makes facts work
   with zero keys; local ONNX embeddings with the optional fastembed extra.
 
 ## Keys & providers (add later, everything works now)
@@ -884,11 +884,11 @@ an env key off.
 | `extraction_base_url` / `MEMD_EXTRACTION_BASE_URL` | API base, e.g. `https://openrouter.ai/api/v1` | `https://api.openai.com/v1` |
 | `extraction_max_tokens` / `MEMD_EXTRACTION_MAX_TOKENS` | output-token cap per call, sent as `max_tokens`; `0` sends none | 4096 |
 | `extraction_timeout_s` / `MEMD_EXTRACTION_TIMEOUT_S` | seconds one call may take, start to finish | 120 |
-| `extraction_max_response_bytes` / `MEMD_EXTRACTION_MAX_RESPONSE_BYTES` | a larger reply is refused, read no further | 4194304 (4 MiB) |
+| `extraction_max_response_bytes` / `MEMD_EXTRACTION_MAX_RESPONSE_BYTES` | memd refuses a larger reply and reads no further | 4194304 (4 MiB) |
 | `extraction_request_options` / `MEMD_EXTRACTION_REQUEST_OPTIONS` | a dict (env: a JSON object) merged into every request body last; a `null` value removes a field | none |
 
 - **What the model sees.** A session's raw turns, in chunks of at most 40
-  turns / 24,000 characters (counting each whole line), one line per turn:
+  turns / 24,000 characters (each whole line counts), one line per turn:
   `[<turn id>] <time, UTC> <speaker>: text`. The speaker is `user`,
   `assistant`, `agent`, `system` or `tool` (from the writer's `role`). memd
   writes a line break in the text of a turn as `\n`, so a turn cannot
@@ -909,7 +909,7 @@ an env key off.
   per-read timeout restarts with every byte.) The call runs on its own
   thread and connection. At the deadline, the session close continues and
   memd closes the connection. The abandoned thread stops at its next read,
-  or, for a provider that stopped sending, after `extraction_timeout_s`
+  or, if the provider sends nothing more, after `extraction_timeout_s`
   more.
 - **Request options** pass the provider its own settings: OpenRouter
   routing (`{"provider": {"order": ["deepinfra"], "allow_fallbacks":
@@ -948,7 +948,7 @@ an env key off.
 
 | key / env | values | default |
 |---|---|---|
-| `reranker` / `MEMD_RERANKER` | `auto` \| `none` \| `jev` \| `local` | `auto`: Jev when a TypeSafe key is set (`TYPESAFE_API_KEY`, or config `typesafe_api_key`) and `typesafe-sdk` is installed (`pip install "memd-engine[jev]"`), else none |
+| `reranker` / `MEMD_RERANKER` | `auto` \| `none` \| `jev` \| `local` | `auto`: Jev when you set a TypeSafe key (`TYPESAFE_API_KEY`, or config `typesafe_api_key`) and install `typesafe-sdk` (`pip install "memd-engine[jev]"`), else none |
 | `jev_model`, `rerank_timeout_s`, `rerank_k` | model pin, deadline, shortlist | `jev-latest`, 1.5s (5s local), 30 |
 | `local_rerank_model` | fastembed cross-encoder | `BAAI/bge-reranker-base` |
 | `packing` / `MEMD_PACKING` | `sessions` \| `flat` (any case). Per call: `search(packing=...)`, REST `"packing"`, MCP `packing` | `sessions` |
@@ -957,9 +957,9 @@ an env key off.
 | `rerank_gate` | gated-packing threshold (opt-in mode) | 0.5 |
 | `fuse_vector` / `MEMD_FUSE_VECTOR` | `auto` \| `true` \| `false` | `auto`: fuse unless the embedder is the hash embedder |
 | `lexical_backend` / `MEMD_LEXICAL_BACKEND` | `auto` \| `fts5` \| `tantivy` | `auto`: tantivy when installed (`pip install "memd-engine[fast]"`) |
-| `vector_index` / `MEMD_VECTOR_INDEX` | `auto` \| `flat` \| `usearch` | `auto`: the usearch sidecar (`pip install "memd-engine[ann]"`) for a namespace holding ≥ `ann_min_vectors` vectors, else the exact scan; an explicit `usearch` that cannot be honoured raises |
+| `vector_index` / `MEMD_VECTOR_INDEX` | `auto` \| `flat` \| `usearch` | `auto`: the usearch sidecar (`pip install "memd-engine[ann]"`) for a namespace with ≥ `ann_min_vectors` vectors, else the exact scan; an explicit `usearch` that memd cannot honour raises |
 | `ann_min_vectors`, `ann_overfetch`, `ann_exact_max`, `ann_dtype`, `ann_expansion_search` | auto threshold, candidate over-fetch, exact-answer cutoff, stored precision, HNSW search-depth floor | 20000, 4, 2000, `f16` (or `i8`), 128 (a search for k candidates explores at least k) |
-| `flat_max_vectors` | while the sidecar is loading or rebuilding, a namespace with more vectors than this never loads the exact scan's float32 matrix | 200000 |
+| `flat_max_vectors` | while the sidecar loads or rebuilds, a namespace with more vectors than this never loads the exact scan's float32 matrix | 200000 |
 
 - **Reranker.** A relevance judge reorders the top-30 of the bm25 lane (plus the vector lane with a real
   embedder). The rest follows in fused
@@ -985,9 +985,9 @@ an env key off.
 - **tantivy accelerator.** A derived index next to SQLite, fed in the
   background (every 500ms or 512 changes). FTS5 stays the synchronous source
   of truth, so the write ack does not change. FTS5 serves the writes that are
-  not yet in the index. memd rebuilds it in the background when it is missing,
-  corrupt or not closed cleanly. A search error sends that query to FTS5.
-  Only damage (I/O, missing or corrupt files) rebuilds it while it runs,
+  not yet in the index. memd rebuilds it in the background when it does not exist,
+  is corrupt or did not close cleanly. A search error sends that query to FTS5.
+  Only damage (I/O, lost or corrupt files) rebuilds it while it runs,
   with exponential backoff. A successful rebuild does not erase the
   failure history (it decays after 10 minutes without a failure).
   `stats()["lexical"]` shows `rebuilds`, `failures`, `failures_total` and
@@ -999,18 +999,19 @@ an env key off.
   two near-equal docs in a different order.
 
 - **usearch sidecar** (vector lane). A derived HNSW index (cosine,
-  connectivity 16, f16) beside SQLite, keyed by record rowid and holding the
-  live records' vectors. SQLite's vectors table stays the source of truth.
+  connectivity 16, f16) beside SQLite, keyed by record rowid. It holds the
+  vectors of the live records. SQLite's vectors table stays the source of truth.
   Vectors reach it as the embed worker applies them (queued under the index
   lock, applied right after it: the write ack never waits on it). Deletes,
   supersession, quarantine and hard deletes remove entries at once. A query
   takes usearch's top k × `ann_overfetch` (widened once), then the same SQL
   filter and post-check as every lane. It re-scores exactly from SQLite, and
-  orders ties like fusion. Answered exactly instead: filters admitting at most
-  `ann_exact_max` rows, sweeps (`find_ids`), a window still short after
-  widening, and a sidecar not ready yet. `stats()["vector_index"]` counts
+  orders ties like fusion. These get an exact answer instead: filters that admit at
+  most `ann_exact_max` rows, and sweeps (`find_ids`). memd also answers exactly
+  for a window that is still short after it widens, and for a sidecar that is
+  not ready yet. `stats()["vector_index"]` counts
   them in `fallback_exact_total`. memd uses its file only when it matches the
-  SQLite file's vector watermark exactly. It rebuilds missing, corrupt, foreign, stale or
+  SQLite file's vector watermark exactly. It rebuilds lost, corrupt, foreign, stale or
   pre-purge files in the background (temp file + fsync +
   rename; a kill never leaves a torn file in use). A hard-delete purge
   deletes its files and rebuilds it from SQLite (usearch removal only marks
@@ -1036,15 +1037,15 @@ an env key off.
   it. Every vector path admits only live rows, whatever
   `include_quarantined` / `include_invalid` ask, and sweeps beside the
   sidecar stream exactly from SQLite.
-- **While the sidecar is not serving** (loading at open, rebuilding, or
+- **While the sidecar does not serve** (it loads at open, it rebuilds, or it
   failed to attach), the exact scan serves up to `flat_max_vectors`. Above
   that, memd never loads its float32 matrix (1.5 GB at 1M × 384). Sweeps,
   and filters that admit at most `ann_exact_max` rows, get an exact answer,
   streamed from SQLite. Other queries skip the vector lane: bm25 and the
   other lanes serve them
   (`memd_vector_lane_skipped_total{reason="ann_rebuilding"}`,
-  `stats()["vector_index"]["skipped_total"]`), and such results are not
-  cached.
+  `stats()["vector_index"]["skipped_total"]`), and memd does not cache such
+  results.
 - **Sidecar save and load are off the request path.** The open of a
   namespace does not wait for its sidecar to load (a background thread
   loads it). The close gives the final save to a background thread (the
@@ -1079,7 +1080,7 @@ The `packing` setting selects one of two layouts. Set it in the config, in
 - A fact without a source turn (an explicit `remember`) gets its own line,
   under its own date.
 - Sessions show oldest first, each under its date. Turns show in session
-  order. `[...]` shows where turns are not included.
+  order. `[...]` shows where memd left out turns.
 - Each turn's line starts with its speaker: `user:`, `assistant:`,
   `tool:`, `web:` or `import:`.
 - Each record is one line. memd writes a line break in a record's text as
@@ -1216,7 +1217,7 @@ What the numbers do not show:
   one timestamp (for example, a session imported with one date). A
   20,000-turn session with one timestamp has a median
   default search of 21 ms. The first open of
-  an existing namespace builds this index (0.1 s for 50,000 records).
+  a namespace that already exists builds this index (0.1 s for 50,000 records).
 - The SLO bench has two retrieval targets. Retrieval with a 2K flat pack
   must have a median of 20 ms or less (measured: 18 ms on this host). A
   search with the defaults (12K session pack) must have a median of 40 ms

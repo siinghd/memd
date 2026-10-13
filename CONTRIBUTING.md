@@ -10,7 +10,7 @@ make gate          # eval gate: accuracy, cost bar, adversarial zero-regression
 make ten-min       # fresh dir -> cross-session recall, the ten-minute story
 ```
 
-All three must pass before a change is merged. CI (continuous integration)
+All three must pass before a maintainer merges a change. CI (continuous integration)
 runs exactly these on Python 3.11 and 3.12, against RustFS (an S3 server), so
 the S3 tests also run. CI also runs bandit, a clean-install smoke test, a
 container smoke test, the TypeScript SDK (software development kit) and the
@@ -32,12 +32,13 @@ the strict build shows the page that you must correct.
 **Reproduce before you fix.** Show the defect with a probe that you can run,
 *before* a line changes. Put the probe and its output in the pull request.
 "Looks wrong" is not a finding; a script that fails is a finding. This rule is
-necessary: it is the only difference between a fix and a guess. In this
-project, a reading of the code that seemed correct was wrong several times.
+necessary: it is the only difference between a fix and a guess. Several
+times in this project, code seemed correct when a person read it, but it was
+wrong.
 
 **Write the test so it would fail on the old code.** A test that passes both
 before and after the change protects nothing. This project found two such
-tests late. A lockout test used 25 attempts against a 30-failure threshold.
+tests late. A lockout test tried 25 times, but the threshold was 30 failures.
 An index test accepted *any* index, so it passed on the tree that had no index
 at all. If you are not sure, check out the parent commit. Then run your test
 against it.
@@ -87,7 +88,7 @@ changed.
 | `src/memd/query/` | Planner, RRF (reciprocal rank fusion), budget-aware packing |
 | `src/memd/pipeline/` | Extraction, embedding, consolidation (async, can run again) |
 | `src/memd/server/` | REST, MCP (Model Context Protocol), authentication |
-| `src/memd/harness/` | The eval gate: suites, adversarial probes, scoring |
+| `src/memd/harness/` | The eval gate: suites, adversarial probes, scores |
 | `bench/` | SLO (service level objective) and scale benchmarks (for information only, never a CI gate) |
 
 ## Invariants you should not break without a design discussion
@@ -104,9 +105,9 @@ changed.
   (acknowledgment) is an append with fsync, and nothing more.
 - **Per-write maintenance is O(entity cluster), never O(namespace).**
   Do namespace-scale work on the maintenance thread.
-- **Untrusted content is fenced in packed context**, and memd never renders
+- **memd fences untrusted content in packed context**, and never renders
   it in the instruction position.
-- **Durations are measured, named and bucketed in milliseconds** (`_ms`).
+- **Measure, name and bucket durations in milliseconds** (`_ms`).
   Mixed units previously made every latency quantile in the system wrong.
 
 ## Reporting a security issue

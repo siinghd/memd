@@ -12,7 +12,7 @@ The official TypeScript client for the [memd](https://github.com/siinghd/memd) R
 npm install memd-engine
 ```
 
-You need a running server and a key for your namespace. The server is in the Python package `memd-engine`. Install it with `pip install memd-engine`. Start the server with `memd serve --http`. Then make a key:
+You need a memd server and a key for your namespace. The server is in the Python package `memd-engine`. Install it with `pip install memd-engine`. Start the server with `memd serve --http`. Then make a key:
 
 ```bash
 memd key create --namespace acme     # prints {"key": "memd_acme_…"}: store it now
@@ -111,7 +111,7 @@ Runnable, type-checked examples in [`examples/ts`](../examples/README.md#typescr
 | [`03_search_options.ts`](../examples/ts/03_search_options.ts) | scope filters, namespaces, `kinds`, budgets, time, the server's reranker |
 | [`04_http_api.ts`](../examples/ts/04_http_api.ts) | a `node:http` API with memory per user (a namespace each), validation, error mapping |
 | [`05_nextjs_route.ts`](../examples/ts/05_nextjs_route.ts) | a Next.js route handler ([`route.ts`](../examples/ts/nextjs/app/api/memory/route.ts)) on standard `Request` / `Response` |
-| [`06_agent_loop.ts`](../examples/ts/06_agent_loop.ts) | a tool-calling agent loop with memd as its memory (a stub model, runs offline) |
+| [`06_agent_loop.ts`](../examples/ts/06_agent_loop.ts) | an agent loop that calls tools, with memd as its memory (a stub model, runs offline) |
 | [`07_eventual_reads.ts`](../examples/ts/07_eventual_reads.ts) | `consistency: "eventual"`, `maxStalenessMs`, `lastRead` and the staleness headers |
 | [`08_robust_client.ts`](../examples/ts/08_robust_client.ts) | retries and backoff, timeouts and deadlines, writes safe to retry, typed errors |
 | [`09_export_stream.ts`](../examples/ts/09_export_stream.ts) | `exportStream` to a JSONL file, `lastExportSkippedFrames` |
@@ -158,22 +158,22 @@ Request fields keep the server's names (`user_id`, `session_id`, `budget_tokens`
 
 For the old footprint, give `{ budget_tokens: 2000, packing: "flat" }`. With session packing, `items` also lists the turns around each hit (`lanes` `["neighbour"]` or `["source"]`). Each item carries the text as `packed_context` shows it: a long turn's item carries an excerpt. To get the full record, use `get(id)`.
 
-Reads are strong by default (served by the namespace's writer). `consistency: "eventual"` (with an optional `maxStalenessMs`), in the client options or per `search` / `pack` / `get` call, lets a read replica serve them; `client.lastRead` then says who served the last one: `{ servedBy: "leader" | "replica", appliedSeq, ageMs }` (the replica's applied seq and age, `null` for the leader).
+By default, reads are strong: the writer of the namespace serves them. To let a read replica serve them, set `consistency: "eventual"` (with an optional `maxStalenessMs`) in the client options or in a `search` / `pack` / `get` call. Then `client.lastRead` says who served the last read: `{ servedBy: "leader" | "replica", appliedSeq, ageMs }` (the replica's applied seq and age, `null` for the leader).
 
-An export is complete unless the server had to leave out a damaged WAL frame: it then exports everything it can read and says how many frames it left out in the `X-Memd-Export-Skipped-Frames` response header. After `export`, `exportJsonl` or `exportStream` (before its first record), `client.lastExportSkippedFrames` holds that count; `0` means complete.
+An export is complete unless the server had to leave out a damaged WAL frame. In that case, it exports everything it can read. The `X-Memd-Export-Skipped-Frames` response header then gives the number of frames that it left out. After `export`, `exportJsonl` or `exportStream` (before its first record), `client.lastExportSkippedFrames` holds that count; `0` means complete.
 
 ### pack / observe
 
-These take the same messages as the Python SDK: OpenAI-style `{ role, content }`. `content` may be a string or an array of parts, and text parts are used.
+These take the same messages as the Python SDK: OpenAI-style `{ role, content }`. `content` can be a string or an array of parts. The SDK uses the text parts.
 
-- `pack` searches with the last `user` message. When anything matches, it inserts one `{ role: "system", content: packed_context }` after your leading system messages. Otherwise it returns the messages unchanged. The input array is never mutated. A user message longer than the server's 10,000-character query cap is trimmed for the search.
+- `pack` searches with the last `user` message. When anything matches, it inserts one `{ role: "system", content: packed_context }` after the system messages at the start of the array. Otherwise it returns the messages unchanged. It never changes the input array. If a user message is longer than the server's 10,000-character query cap, `pack` trims it for the search.
 - `observe` stores every message that has text, plus `response` (a string or a message object) as `assistant`, in one durable batch.
 
 ### Deleting
 
-- `delete(id)` soft-deletes: the record disappears from every read at once, `history` included, and is physically purged at the next compaction (≤ 72 h). `delete(id, { hard: true })` purges it, and it also works on a record that is already soft-deleted.
+- `delete(id)` soft-deletes: the record disappears from every read at once, `history` included. memd physically purges it at the next compaction (≤ 72 h). `delete(id, { hard: true })` purges it, and it also works on a record that is already soft-deleted.
 - Only an admin key can read a deleted record, with `get(id, { include_deleted: true })`. A namespace key gets `PermissionDeniedError`.
-- `forget` works in two phases. The preview says what would be deleted. Pass that preview back as `confirm`, with the same query and filters, to delete exactly that set:
+- `forget` works in two phases. The preview shows what `forget` would delete. Pass that preview back as `confirm`, with the same query and filters, to delete exactly that set:
 
 ```ts
 const preview = await memd.forget("wifi password", { user_id: "u1", kinds: ["fact"] });
@@ -232,8 +232,8 @@ new MemdClient({
 ```
 
 - Retries happen on 429, 500, 502, 503 and 504, on timeouts, and on network errors. memd sends `Retry-After` with its 429s, and the client waits that long, up to 60 s. Otherwise it uses its backoff.
-- Only idempotent calls retry: `get`, `search`, `pack`, `findIds`, `forget` without `confirm`, the exports, `stats`, `status`, `health` and record `delete`. A retried `delete` whose first attempt landed returns `false`.
-- Writes never retry: `add`, `addEvents`, `remember`, `observe`, confirmed `forget`, `closeSession`, `compact`, `reembed` and `destroyNamespace`. The API has no idempotency key, so a retried write could store twice. Handle `RateLimitError` on writes yourself. memd rejects a request with 429 before running it, so retrying after a 429 is safe.
+- Only idempotent calls retry: `get`, `search`, `pack`, `findIds`, `forget` without `confirm`, the exports, `stats`, `status`, `health` and record `delete`. If the first request of a retried `delete` deleted the record, the call returns `false`.
+- Writes never retry: `add`, `addEvents`, `remember`, `observe`, confirmed `forget`, `closeSession`, `compact`, `reembed` and `destroyNamespace`. The API has no idempotency key, so a retried write could store twice. Handle `RateLimitError` on writes yourself. memd rejects a request with 429 before it runs the request. Thus, you can safely retry after a 429.
 - Pass `signal` to cancel. The client throws `RequestAbortedError` and never retries after an abort.
 
 ## Development

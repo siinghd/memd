@@ -203,8 +203,8 @@ gives the details and the measurements.
 
 - memd encrypts data at rest by default, with one data key for each
   namespace. A `local` key file, AWS KMS or Vault transit holds the root key.
-- Key custody fails closed. If a data key is missing or wrong, memd raises
-  `KeyCustodyError` and changes nothing. memd never reads such a namespace
+- Key custody fails closed. If memd cannot find a data key, or the key is
+  wrong, it raises `KeyCustodyError` and changes nothing. memd never reads such a namespace
   as empty.
 - `delete(id, hard=True)` purges the record from all files within a
   deadline (72 hours by default).

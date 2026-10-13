@@ -22,8 +22,8 @@ repository moves, or for a fork that publishes its own packages.
   workflow `release-pypi.yml`, environment `pypi`.
 - **The npm name** is `memd-engine`, without a scope. It is the same name
   as on PyPI.
-- **The GitHub owner and repository** are `github.com/siinghd/memd`. They
-  are set in `pyproject.toml` (`[project.urls]`), `sdk-ts/package.json`
+- **The GitHub owner and repository** are `github.com/siinghd/memd`. These
+  files set them: `pyproject.toml` (`[project.urls]`), `sdk-ts/package.json`
   (`repository`, `homepage`) and `mkdocs.yml` (`repo_url`, `repo_name`,
   `site_url`). npm provenance fails if `repository.url` in
   `sdk-ts/package.json` is not the repository that the workflow runs in. If
@@ -45,13 +45,13 @@ git push origin --tags
 ```
 
 GitHub creates no push events when you push more than three tags at once.
-Thus, this push does not publish the existing tags again.
+Thus, this push does not publish the old tags again.
 
 ### 2. PyPI: a trusted publisher
 
 On pypi.org, add a trusted publisher. For a project that does not exist
 yet, open *Your account → Publishing → Add a new pending publisher*. The
-first upload then creates the project. For an existing project, open the
+first upload then creates the project. If the project exists, open the
 *Publishing* settings of the project. Enter these values:
 
 | field | value |
@@ -62,22 +62,22 @@ first upload then creates the project. For an existing project, open the
 | Environment name | `pypi` |
 
 On GitHub, open *Settings → Environments → New environment* and make the
-environment `pypi`. To make each publish wait for an approval, add required
-reviewers.
+environment `pypi`. To make each publish wait for an approval, add *Required
+reviewers*.
 
 ### 3. npm: trusted publishing
 
-npm publishes `memd-engine` with trusted publishing (OIDC). No npm token
-is stored in the repository.
+npm publishes `memd-engine` with trusted publishing (OIDC). The repository
+holds no npm token.
 
 1. On npmjs.com, open the `memd-engine` package, then *Settings → Trusted
    publishing*.
 2. Add a GitHub Actions publisher: user `siinghd`, repository `memd`,
    workflow `release-npm.yml`, environment `npm`.
 
-npm cannot publish the first version of a package with OIDC. The first
-version (0.2.0) was published with a token, and that token was then
-revoked.
+npm cannot publish the first version of a package with OIDC. The owner
+published the first version (0.2.0) with a token, and then revoked that
+token.
 
 The package also uses npm staged publishing. A version that the workflow
 publishes does not go live at once. It waits on npmjs.com until the owner

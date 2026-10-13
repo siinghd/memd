@@ -23,7 +23,8 @@ also be not approved.
 
 What it does not read: fenced code blocks, inline code, URLs and link
 targets, HTML tags and comments, include markers ({% ... %}), headings
-(their anchors are links), and in CHANGELOG.md all the released entries
+(their anchors are links), quoted text ("...": a heading name, an error
+message or an example), and in CHANGELOG.md all the released entries
 (only [Unreleased] is read).
 
 Usage:
@@ -98,8 +99,13 @@ ING_NAMES = {
     "warning", "warnings", "ping", "listing", "staging", "tracing", "mapping", "mappings",
     "hosting", "sharding", "caching", "chunking", "streaming", "versioning", "rating", "ratings",
     "bring", "sing", "wing", "swing", "sling", "reasoning", "fencing", "hashing", "bookkeeping",
-    "tooling", "meaning", "sampling", "signing",
+    "tooling", "meaning", "sampling", "signing", "ranking", "finding", "findings", "binding",
 }
+# technical names and UI labels of more than one word (the "-ing" check
+# ignores them)
+ING_PHRASES = ("trusted publishing", "staged publishing", "publishing settings",
+               "your account → publishing", "pending publisher", "working directory")
+_ING_PHRASES = re.compile(r"\b(?:" + "|".join(re.escape(p) for p in ING_PHRASES) + r")\b", re.I)
 
 _BE = r"(?:am|is|are|was|were|be|been|being|isn't|aren't|wasn't|weren't)"
 _IRREGULAR = (
@@ -110,7 +116,7 @@ _IRREGULAR = (
     "withdrawn|mistaken|understood|withheld|split|set|put|run|read|cut|sent|spun|torn|worn|woken"
 )
 _PASSIVE = re.compile(r"\b" + _BE + r"\s+(?:not\s+|never\s+|also\s+|only\s+|\w+ly\s+)?"
-                      r"((?:\w+ed)|(?:" + _IRREGULAR + r"))\b", re.I)
+                      r"((?:\w+ed)|(?:" + _IRREGULAR + r"))\b(?!-)", re.I)   # not "read-only"
 # "-ed" words after "to be" that are adjectives here, not a passive
 _NOT_PASSIVE = {"need", "speed", "seed", "feed", "bed", "red", "shed", "proceed", "exceed", "succeed",
                 "embed", "indeed", "hundred", "naked", "wicked", "sacred", "kindred"}
@@ -174,6 +180,8 @@ def _clean_inline(text: str) -> str:
     # inline code can continue on the next line: keep its line breaks
     text = re.sub(r"(`+)(?:(?!\1).)+?\1", lambda m: "CODE" + "\n" * m.group(0).count("\n"), text,
                   flags=re.S)
+    # quoted text is not prose of the doc: keep its line breaks
+    text = re.sub(r'"[^"]*"|“[^”]*”', lambda m: "QUOTE" + "\n" * m.group(0).count("\n"), text)
     text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)            # images
     text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)          # links: keep the text
     text = re.sub(r"\[([^\]]*)\]\[[^\]]*\]", r"\1", text)
@@ -282,7 +290,7 @@ def check_file(path: str, rules: set[str]) -> list[Finding]:
                     if m.group(1).lower() not in _NOT_PASSIVE:
                         out.append(Finding(path, line, "passive", f"'{m.group(0)}'", flat))
             if "ing" in rules:
-                for w in re.findall(r"\b[A-Za-z][a-z]+ing\b", flat):
+                for w in re.findall(r"\b[A-Za-z][a-z]+ing\b", _ING_PHRASES.sub(" ", flat)):
                     if w.lower() not in ING_NAMES and len(w) > 5:
                         out.append(Finding(path, line, "ing", f"'{w}'", flat))
             if "word" in rules:
