@@ -14,18 +14,22 @@ wrong, how it showed, and the numbers before and after where it has them.
   both backends index a CJK run as its terms of two characters (bigrams), as
   Lucene's CJKAnalyzer does. A run of one character is one term. The query
   gets the same terms, and CJK punctuation separates them. Both backends
-  give the same result set for a CJK query. Other text gets the same terms
-  as before. In a store with no CJK text, the bm25 scores do not change, and
-  the eval gate gives the same results.
-  - FTS5 reads the bigrams from a new column of the record row,
-    `records.cjk`. The column is NULL when the text has no CJK. A hard
-    delete removes the column with the row, and the purge scrub removes its
-    terms from the file. On a synthetic corpus of 10,000 short CJK records,
+  give the same result set for a CJK query. Text that is all ASCII gets the
+  same terms as before. In a store of such text, the bm25 scores do not
+  change, and the eval gate gives the same results.
+  - Both backends and the hash embedder fold the width of text first
+    (NFKC): "Google" finds "Ｇｏｏｇｌｅ", and "カタカナ" finds "ｶﾀｶﾅ".
+  - FTS5 reads the bigrams and the folded words (see Fixed) from a new
+    column of the record row, `records.folded`. The column is NULL when the
+    text has no word to fold. A hard delete removes the column with the
+    row, and the purge scrub removes its terms from the file. On a synthetic corpus of 10,000 short CJK records,
     the index file grew from 12.8 MB to 18.6 MB. The column added 3.1 MB and
-    the fts index 2.8 MB. A store with no CJK text gets no larger.
+    the fts index 2.8 MB. On 10,000 synthetic Russian and German records,
+    it grew from 12.5 MB to 13.9 MB. A store of all-ASCII text gets no
+    larger.
   - The index schema is now version 3. The first open of an older store
-    fills the column and rebuilds the fts table. This took 0.3 s for 10,000
-    CJK records, 1.8 s for 50,000 CJK records and 0.4 s for 50,000 English
+    fills the column and rebuilds the fts table. This took 0.4 s for 10,000
+    CJK records, 1.9 s for 50,000 CJK records and 0.4 s for 50,000 English
     records. memd rebuilds a tantivy index of an older version in the
     background.
   - The hash embedder is now `hash-ngram-384-v3`. CJK bigrams are now
@@ -40,6 +44,20 @@ wrong, how it showed, and the numbers before and after where it has them.
     ("猫" finds "猫、犬", but not "猫が好き").
 
 ### Fixed
+- **FTS5 finds a word with a capital letter that is not ASCII.** The
+  `ascii` tokenizer lowercases only ASCII letters, but the query side
+  lowercases all letters. Thus FTS5 did not find "Москва", "Αθήνα" or
+  "Ärger" (tantivy found them). Now the record and the query fold the case
+  the same way (casefold: "Straße" is "strasse"). Both backends give the
+  same result set.
+- **Two different CJK entity keys no longer supersede each other.**
+  `normalize_entity_key` changed each character that is not ASCII to "_"
+  and then removed it. Thus "用户.城市" and "用户.名字" both became ".", and
+  a new fact on one key superseded the fact on the other key. Now a key
+  keeps its letters of all scripts, folded with NFKC and casefold. An ASCII
+  key does not change. A key with no letter or digit (such as "。") is no
+  key. It supersedes nothing, also when you give it to `remember()`. The
+  entity lane also finds a key segment that is not ASCII.
 - **The date resolver leaves a title at a sentence start alone.** With
   `pack_resolve_dates` on, "Yesterday by the Beatles is my favourite song"
   and "Next Friday is a movie" got a date. Now the resolver does not

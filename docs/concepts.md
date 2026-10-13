@@ -118,7 +118,8 @@ The bm25 lane also finds **CJK text** (Chinese, Japanese, Korean). It
 splits a run of CJK characters into terms of two characters (bigrams), and
 it splits the query the same way. Thus "東京タワー" finds
 "東京タワーに行きました". A query of one CJK character finds only a run of
-one character.
+one character. The lane also folds the width and the case of text that is
+not ASCII: "москва" finds "Москва", and "Google" finds "Ｇｏｏｇｌｅ".
 
 An optional **reranker** reorders the top 30 of the bm25 lane (plus the
 vector lane with a real embedder). The reranker is Jev with a TypeSafe key,
