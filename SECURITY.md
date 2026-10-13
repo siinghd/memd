@@ -67,8 +67,8 @@ probe, the build fails.
     lease named. Thus, a caller does not talk to a process that now uses the
     port of a dead holder. After the handshake, every frame has an HMAC-SHA256
     over its direction and sequence number, under a key derived for the
-    connection from both nonces. If a frame is altered, replayed, reordered
-    or reflected, the connection closes, and no part of the frame runs
+    connection from both nonces. If an attacker alters, replays, reorders
+    or reflects a frame, the connection closes, and no part of the frame runs
     (`memd_forward_auth_failures_total`).
 
     What the endpoint does NOT give: **confidentiality**. Frames are plain
@@ -125,7 +125,7 @@ probe, the build fails.
     prefix is a torn tail.
 
     Under the proven key, reads skip a damaged segment, but memd keeps it on
-    disk. The deletes that a compaction could not apply to it stay pending
+    disk. The deletes that a compaction could not apply to it wait
     until it reads again. A damaged log frame refuses the open: refer to
     "Recovering from an unreadable log frame" below. In a namespace that is
     already open, a damaged log frame refuses every fold, and only that.
@@ -146,7 +146,7 @@ probe, the build fails.
   When a lease is older than the TTL (time to live), a node can claim it
   again by compare-and-swap (only one node wins). Thus, a node that crashed cannot
   block a namespace. A holder that cannot renew for 2/3 of the TTL stops
-  writing. A node that takes a stale lease fences the append logs of the
+  its writes. A node that takes a stale lease fences the append logs of the
   previous holder.
 
     memd uses compare-and-swap to write every object that it rewrites in
@@ -214,14 +214,14 @@ probe, the build fails.
 
     A remote provider resolves the key when the namespace opens. It refuses
     to mint a key for a namespace that already has a manifest. (Use
-    `MEMD_KEYS_ALLOW_MINT_EXISTING=1` only for a namespace that was never
+    `MEMD_KEYS_ALLOW_MINT_EXISTING=1` only for a namespace that memd never
     encrypted.) If a log frame is complete but does not read, memd never
     truncates it as a "torn tail". It refuses the open instead.
 
 - **Plaintext data keys are in node memory** while a namespace is open (this
   is necessary for encryption). An LRU (least recently used) cache holds
   them, with a limit of 1024 namespaces per process. Known limitation: a
-  process keeps the key of a namespace in that cache after it stops writing
+  process keeps the key of a namespace in that cache after it no longer writes
   the namespace (LRU eviction, a lost lease).
 
     Another process (another node) can destroy the namespace and create it
@@ -335,7 +335,7 @@ probe, the build fails.
 
 - **The derived indexes hold plaintext.** The SQLite index and, with
   `memd-engine[fast]`, the tantivy index (`<ns>.tantivy/` next to it) contain record
-  text that is not encrypted, with owner-only permissions. memd deletes both
+  text without encryption, with owner-only permissions. memd deletes both
   on crypto-shred, and can rebuild both from the (encrypted) log.
 
     In a multi-node deployment, each node keeps its own local copy of the
@@ -369,7 +369,7 @@ probe, the build fails.
     take a node out of service, remove its local cache directory
     (`local_dir`).
 
-    On the owning node, the scrub of the purge waits until no reader holds a
+    The scrub of the purge runs on the node that owns the namespace. It waits until no reader holds a
     snapshot of the index that is older than the scrub. A process outside
     memd can keep a read transaction open on the SQLite file (a backup tool,
     an ad-hoc `sqlite3` shell). Then the erased text stays in the WAL of the
@@ -395,8 +395,8 @@ probe, the build fails.
   deletes its directory. Each process holds an `flock` on its own.
 
     On a replica, the next refresh of the replica applies a hard delete that
-    the writer acknowledged. The replica stops serving the record within the
-    staleness bound (default 3 x `MEMD_REPLICA_REFRESH_S`, 6 s). memd does
+    the writer acknowledged. Within the staleness bound (default 3 x
+    `MEMD_REPLICA_REFRESH_S`, 6 s), the replica no longer serves the record. memd does
     not read a replica that is older than the bound. Then the replica
     scrubs its own files in the background (FTS (full-text search) merge,
     vacuum, WAL truncation, tantivy and ANN sidecar rebuilt). That is sooner
@@ -412,8 +412,8 @@ probe, the build fails.
 
     At its next refresh, the replica of a destroyed (crypto-shredded)
     namespace deletes its files and drops the data key that it held. The same
-    occurs if the namespace was destroyed and created again under its name
-    before that refresh. The rebuild resolves the key of the new incarnation
+    occurs if an operator destroyed the namespace and created it again under
+    its name before that refresh. The rebuild resolves the key of the new incarnation
     from its record (never from a cache). memd never keeps a key that fails
     verification.
 
@@ -422,14 +422,14 @@ probe, the build fails.
     it over a read-only view of the store and the keys, and every write path
     refuses on it. A replica never mints a data key. It needs the key of the
     namespace exactly like a writer (the same `keys/` directory with
-    `local`, provider access with `aws-kms` / `vault-transit`). A missing or
-    wrong key is a `KeyCustodyError`, never an empty replica (over the
-    router, the read goes to the writer).
+    `local`, provider access with `aws-kms` / `vault-transit`). If it cannot find
+    the key, or the key is wrong, the result is a `KeyCustodyError`, never
+    an empty replica. Over the router, the read then goes to the writer.
 
     Eventual reads are opt-in (`X-Memd-Read-Consistency: eventual`). An
     eventual read can miss a write. It can also still serve a record whose
-    delete memd acknowledged less than the bound ago. memd audits a search
-    that a replica serves in the ledger of the serving node
+    delete memd acknowledged less than the bound ago. memd audits each search
+    on a replica in the ledger of the node that served it
     (`memd-node.<id>`, action `replica_search`, with the name of the
     namespace). A replica cannot append to the ledger of the namespace. An
     embedded `read_only` Memory audits nothing.
@@ -457,8 +457,8 @@ probe, the build fails.
   - *memd enforces tenant isolation twice:* each key belongs to one
     namespace, and that namespace must belong to the org of the key. A
     namespace can never change org. memd reserves names with a `_` prefix,
-    and never binds them to a tenant. memd matches names in full, so it refuses a trailing
-    newline. Billing routes operate on the org of the key only; the request
+    and never binds them to a tenant. memd matches names in full, so it refuses a name that
+    ends with a newline. Billing routes operate on the org of the key only; the request
     body cannot name another org. Scopes are exact: `billing` gives the
     billing routes only; `memory` gives the data routes and the `/v1/status`,
     `/metrics` and `/v1/metrics/json` of the namespace. `override` gives no
@@ -496,7 +496,7 @@ it is. In all cases, memd changed nothing.
 - *"a complete WAL frame (at byte N of ns/<namespace>/wal) is unreadable
   although the data key in hand is the right one: the frame is damaged"*
   (or an `ops` frame; with encryption off, *"(it does not parse)"*): the log
-  is damaged on disk (bit rot, a bad copy, a manual edit). memd does not cut
+  on disk has damage (bit rot, a bad copy, a manual edit). memd does not cut
   off the frame, because it can hold acknowledged writes, and everything
   logged after it is behind it. To recover:
     1. Stop memd. Then make a backup of the data root (`store/` and `keys/`;
@@ -539,8 +539,8 @@ it is. In all cases, memd changed nothing.
 
 A namespace can stay open with a damaged frame. A warm open does not read
 every frame, so the damage can show only at the next rotate. In that case,
-the namespace continues to serve, and fails closed only where the frame would
-be lost:
+the namespace continues to serve, and fails closed only where memd would
+lose the frame:
 
 - *Rotate and compaction refuse*, with the message above, because each of
   them deletes the log that it read. Writes and deletes succeed all the
@@ -572,10 +572,10 @@ be lost:
     included.
 
 - *memd applies every acknowledged delete at once*, to the index and, for a
-  hard delete, to the purge schedule. Thus, `get()` and search stop serving
+  hard delete, to the purge schedule. Thus, `get()` and search no longer serve
   the record, whatever the rotate does.
 
-    Up to and including 0.3.0, the refused rotate ran first and skipped
+    In 0.3.0 and earlier, the refused rotate ran first and skipped
     both. The first compaction after recovery repairs a cache left in that
     state. It removes anything that the log deleted and that the index still
     serves. It also applies a supersede or quarantine that the index missed

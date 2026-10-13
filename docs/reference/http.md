@@ -34,7 +34,7 @@ the [TypeScript SDK](typescript.md).
 
 **The schema.** The docs build makes this reference from the OpenAPI schema of
 the server itself. You can download the schema as [openapi.json](openapi.json).
-A running server serves it at `/openapi.json` (and interactive docs at
+The server serves it at `/openapi.json` (and interactive docs at
 `/docs`) only with `MEMD_ENABLE_DOCS=1`. They are off by default, because
 they show every route of an API that otherwise needs authentication. Hosted
 mode adds the billing routes, which

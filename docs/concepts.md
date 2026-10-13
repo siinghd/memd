@@ -28,10 +28,10 @@ mem.add("...", namespace="globex")            # every method takes namespace=
 
 Names match `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`; memd reserves
 `_`-prefixed names. A namespace has **one writer at a time**: a file lock on a local
-root, a lease object on an `s3://` root. Another process using the namespace
+root, a lease object on an `s3://` root. Another process that uses the namespace
 forwards its writes to that writer ([several processes on one data
-root](operations.md#several-processes-on-one-data-root)). That is the scaling
-rule too: spread namespaces across processes, never processes across one
+root](operations.md#several-processes-on-one-data-root)). That is also the rule
+to scale: spread namespaces across processes, never processes across one
 namespace. See [multi-node](operations.md#multi-node): read replicas that
 follow the writer of a namespace can also serve its reads.
 
@@ -165,8 +165,8 @@ a delete always works, whatever a hosted plan's state.
 By default, memd encrypts data at rest with per-namespace data keys (envelope
 encryption). A **key provider** holds the root key that wraps them:
 `local` (a file under the local directory, the default), `aws-kms` or
-`vault-transit`. Custody **fails closed**: a namespace whose data key is
-missing or wrong raises `KeyCustodyError` and nothing changes. memd
-never reads it as empty and never compacts it away. Moving providers, rotating and
-what crypto-shred means with a shared KMS key:
+`vault-transit`. Custody **fails closed**: if memd cannot find the data key of a
+namespace, or the key is wrong, it raises `KeyCustodyError` and changes nothing. memd
+never reads such a namespace as empty and never compacts it away. How to move to a different
+provider, how to rotate keys, and what crypto-shred means with a shared KMS key:
 [Operations](operations.md#key-custody), [Security](security.md).
