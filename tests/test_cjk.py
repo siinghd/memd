@@ -142,8 +142,9 @@ def test_full_width_punctuation_separates(store):
 
 
 @pytest.mark.parametrize("q", ['"東京" OR NEAR(タワー', '東京" AND "x', "東京*", "タワー:content",
-                               "cjk:東京", "{content cjk}: 東京", "東京^タワー", "- 東京", "NOT 東京",
-                               "東京)(*", '"東京', "東京\"\"タワー", "東京 OR", "content:東京 AND"])
+                               "cjk:東京", "{content cjk}: 東京", "folded:東京", "{content folded}: 東京",
+                               "東京^タワー", "- 東京", "NOT 東京", "東京)(*", '"東京', "東京\"\"タワー",
+                               "東京 OR", "content:東京 AND", "＂東京＂ ＯＲ ｘ", "folded：東京"])
 def test_query_syntax_mixed_with_cjk_is_only_text(store, q):
     m, b = store
     got = _lane(m, b, q)     # must not raise (no FTS5 syntax reaches MATCH)
@@ -361,7 +362,7 @@ EN_QUERIES = ["staging cluster", "deploy notes standup", "team lunch", "build", 
 
 def _as_v2_store(path: str) -> None:
     """Rewrite an index file to the schema of the previous release (v2):
-    a one-column fts and no derived CJK column."""
+    a one-column fts and no derived (folded) column."""
     con = sqlite3.connect(path)
     try:
         con.executescript(_V2_FTS)
@@ -413,8 +414,8 @@ def test_a_v2_store_migrates_and_finds_cjk(tmp_path):
             assert got == en_before[q], q
         # the derived column is filled only where there is CJK
         with idx._read() as c:
-            n_cjk = c.execute("SELECT count(*) FROM records WHERE cjk IS NOT NULL").fetchone()[0]
-            n_en = c.execute("SELECT count(*) FROM records WHERE content IN (?, ?, ?) AND cjk IS NULL",
+            n_cjk = c.execute("SELECT count(*) FROM records WHERE folded IS NOT NULL").fetchone()[0]
+            n_en = c.execute("SELECT count(*) FROM records WHERE content IN (?, ?, ?) AND folded IS NULL",
                              tuple(EN)).fetchone()[0]
         assert n_en == len(EN)
         assert 0 < n_cjk < len(CORPUS)
@@ -444,7 +445,7 @@ def test_a_v2_english_store_ranks_exactly_as_before(tmp_path):
     idx = NamespaceIndex(path)
     try:
         with idx._read() as c:
-            assert c.execute("SELECT count(*) FROM records WHERE cjk IS NOT NULL").fetchone()[0] == 0
+            assert c.execute("SELECT count(*) FROM records WHERE folded IS NOT NULL").fetchone()[0] == 0
     finally:
         idx.close()
     for q in EN_QUERIES:
