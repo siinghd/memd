@@ -997,6 +997,19 @@ an env key off.
   BM25 statistics count deleted and superseded docs until their segments
   merge. Thus the same history, committed in a different rhythm, can put
   two near-equal docs in a different order.
+- **CJK text (Chinese, Japanese, Korean).** Both bm25 backends split a run
+  of CJK characters into terms of two characters (bigrams), as Lucene's
+  CJKAnalyzer does: "東京タワー" gives 東京, 京タ, タワ and ワー. A run of
+  one character is one term. The query gets the same terms. Thus
+  "東京タワー" finds "東京タワーに行きました", and "Google" finds
+  "我在Google工作". CJK punctuation (、。「」！ and the other full-width
+  forms) separates terms. Other text gets the same terms as before, so its
+  rank order does not change. FTS5 indexes the bigrams from a
+  column of the record row (`records.cjk`). This column is empty (NULL) when
+  the text has no CJK. A hard delete removes the column with the row, and
+  the purge removes its terms from the file. The hash embedder and the
+  dedup checks use the bigrams too. Limit: a query of one CJK character
+  finds only a run of one character ("猫" finds "猫、犬", not "猫が好き").
 
 - **usearch sidecar** (vector lane). A derived HNSW index (cosine,
   connectivity 16, f16) beside SQLite, keyed by record rowid and holding the

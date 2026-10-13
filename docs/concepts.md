@@ -114,6 +114,12 @@ over **lanes**, fused by reciprocal rank fusion:
 | **time** | the newest records | only for queries with recency intent ("latest", "yesterday") |
 | **vector** | embedding similarity | an exact scan by default; with `memd-engine[ann]`, a usearch HNSW sidecar from `ann_min_vectors` (20,000) vectors on. Not fused with the hash embedder (`fuse_vector`) |
 
+The bm25 lane also finds **CJK text** (Chinese, Japanese, Korean). It
+splits a run of CJK characters into terms of two characters (bigrams), and
+it splits the query the same way. Thus "東京タワー" finds
+"東京タワーに行きました". A query of one CJK character finds only a run of
+one character.
+
 An optional **reranker** reorders the top 30 of the bm25 lane (plus the
 vector lane with a real embedder). The reranker is Jev with a TypeSafe key,
 or a local cross-encoder. A failed or slow judgement keeps the fused order.

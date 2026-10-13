@@ -6,6 +6,39 @@ wrong, how it showed, and the numbers before and after where it has them.
 
 ## [Unreleased]
 
+### Added
+- **The bm25 lane finds CJK text.** FTS5 (`porter ascii`) and tantivy
+  indexed an unspaced run of Chinese, Japanese or Korean characters as one
+  token. Thus only that exact run found it: "東京タワー" did not find
+  "東京タワーに行きました", and "Google" did not find "我在Google工作". Now
+  both backends index a CJK run as its terms of two characters (bigrams), as
+  Lucene's CJKAnalyzer does. A run of one character is one term. The query
+  gets the same terms, and CJK punctuation separates them. Both backends
+  give the same result set for a CJK query. Other text gets the same terms
+  as before. In a store with no CJK text, the bm25 scores do not change, and
+  the eval gate gives the same results.
+  - FTS5 reads the bigrams from a new column of the record row,
+    `records.cjk`. The column is NULL when the text has no CJK. A hard
+    delete removes the column with the row, and the purge scrub removes its
+    terms from the file. On a synthetic corpus of 10,000 short CJK records,
+    the index file grew from 12.8 MB to 18.6 MB. The column added 3.1 MB and
+    the fts index 2.8 MB. A store with no CJK text gets no larger.
+  - The index schema is now version 3. The first open of an older store
+    fills the column and rebuilds the fts table. This took 0.3 s for 10,000
+    CJK records, 1.8 s for 50,000 CJK records and 0.4 s for 50,000 English
+    records. memd rebuilds a tantivy index of an older version in the
+    background.
+  - The hash embedder is now `hash-ngram-384-v3`. CJK bigrams are now
+    features: before, CJK text got no feature, and thus a zero vector.
+    memd embeds the stored hash vectors again when it opens a store.
+  - The near-duplicate check, the repeated-content quarantine and the
+    excerpt window also read the bigrams. Before, two CJK facts that had one
+    Latin word in common were near-duplicates. Also, all CJK writes of a
+    source with low trust went into the same bucket, so memd quarantined
+    the sixth one.
+  - Limit: a query of one CJK character finds only a run of one character
+    ("猫" finds "猫、犬", but not "猫が好き").
+
 ### Fixed
 - **The date resolver leaves a title at a sentence start alone.** With
   `pack_resolve_dates` on, "Yesterday by the Beatles is my favourite song"
