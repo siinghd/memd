@@ -28,6 +28,9 @@ from memd.core import textnorm
 from memd.core.schema import ExtractorInfo, MemoryRecord, Source
 
 PROMPT_VERSION = "v2"
+# the key of a fact that has no entity key: never a cluster (two keyless facts
+# are unrelated: see consolidation._cluster_keys)
+GENERIC_ENTITY_KEY = "fact.general"
 DEFAULT_MAX_TOKENS = 4096   # output tokens per extraction call
 DEFAULT_TIMEOUT_S = 120.0   # an extraction call is cut off after this (LLMExtractor._complete)
 DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024  # a reply larger than this is refused unread
@@ -240,7 +243,7 @@ class HeuristicExtractor(Extractor):
         if "always|never" in pats:
             head = slug(groups[0].split()[0] if groups[0].split() else "rule", 16)
             return f"policy.{head}"
-        return "fact.general"
+        return GENERIC_ENTITY_KEY
 
 
 class LLMExtractor(Extractor):

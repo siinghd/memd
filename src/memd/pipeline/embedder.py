@@ -30,7 +30,6 @@ import importlib.util
 import logging
 import math
 import os
-import re
 import threading
 from abc import ABC, abstractmethod
 
@@ -39,7 +38,6 @@ import numpy as np
 from memd.core import textnorm
 
 _log = logging.getLogger(__name__)
-_WORD_RE = re.compile(r"[a-z0-9]+")
 _hash_fallback_noted = False  # the hash-fallback warning is said once per process
 
 
@@ -117,8 +115,10 @@ class HashEmbedder(Embedder):
     # v2: the synthetic-generator words are no longer stopwords; vectors
     # stored as plain "hash-ngram-384" were hashed from different features.
     # v3: text is folded (NFKC, casefold: Ｇｏｏｇｌｅ is google, ｶﾀｶﾅ is
-    # カタカナ) and CJK bigrams are features (v2 gave CJK text no feature: a
-    # zero vector). Features of all-ASCII text are unchanged.
+    # カタカナ), words of every script are features (v2 read [a-z0-9]+ only:
+    # Cyrillic, Greek, Arabic... text got a zero vector) and so are CJK
+    # bigrams. All-ASCII text gives byte-identical vectors (tested against
+    # a copy of v2), but it is re-embedded once: the name changed.
     VERSION = "v3"
 
     def __init__(self, dim: int = 384):
@@ -127,7 +127,7 @@ class HashEmbedder(Embedder):
 
     def _feats(self, text: str) -> list[str]:
         low = textnorm.fold(text)  # all-ASCII text: lower()
-        words = [w for w in _WORD_RE.findall(low) if w not in _STOPWORDS]
+        words = [w for w in textnorm.words(low) if w not in _STOPWORDS]
         feats = list(words)
         feats += [f"{a}_{b}" for a, b in zip(words, words[1:])]
         # CJK has no spaces between words: its runs give their character

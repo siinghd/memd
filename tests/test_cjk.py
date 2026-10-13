@@ -488,8 +488,10 @@ def test_the_hash_embedder_features_of_english_are_unchanged():
         return words + [f"{a}_{b}" for a, b in zip(words, words[1:])]
 
     e = HashEmbedder()
-    for t in EN + [MIX2, "Café naïve über-cool 3.14 don't"]:
+    for t in EN + [MIX2, "snake_case kebab-case 3.14 don't"]:
         assert e._feats(t) == old(t), t
+    # text that is not all ASCII gives words of every script
+    assert e._feats("Café naïve")[:2] == ["café", "naïve"]
 
 
 # ------------------------------------------------------------ dedup

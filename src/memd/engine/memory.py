@@ -28,6 +28,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from memd.core import textnorm
 from memd.core.schema import ExtractorInfo, Kind, MemoryRecord, Scope, Source, now_ms, ulid_new
 from memd.engine import forward as _fw
 from memd.index.ann_usearch import requested_vector_index, resolve_vector_index, vector_index_config
@@ -41,7 +42,7 @@ from memd.index.tantivy_lexical import (
 from memd.metrics import METRICS, auto_dumper_from_env, preset_core
 from memd.pipeline.consolidation import ConsolidationResult, QuarantinePolicy, consolidate_facts
 from memd.pipeline.embedder import Embedder, requested_embedder, resolve_embedder
-from memd.pipeline.extractor import ExtractedFact, Extractor, resolve_extractor
+from memd.pipeline.extractor import GENERIC_ENTITY_KEY, ExtractedFact, Extractor, resolve_extractor
 from memd.query.fusion import FusedItem, rrf_fuse
 from memd.query.packing import (
     PackedContext,
@@ -1283,7 +1284,9 @@ class Memory:
                 src = Source(cap)
         org_id, agent_id = org_id or None, agent_id or None
         user_id, session_id = user_id or None, session_id or None
-        ekeys = [k.strip().lower() for k in (entity_keys or []) if k.strip()][:8]
+        # folded as extracted keys are (NFKC, casefold; all-ASCII keys: only
+        # lowercased, as before), so one key in two forms is one cluster
+        ekeys = [textnorm.fold(k.strip()) for k in (entity_keys or []) if k.strip()][:8]
         rec = MemoryRecord.create(
             namespace=ns.namespace,
             kind=kind,
@@ -2159,7 +2162,7 @@ class Memory:
         clusters: dict[Scope, dict[str, list[MemoryRecord]]] = {}
         for f in facts:
             by_key = clusters.setdefault(cluster_scope_of(f), {})
-            for ek in f.entity_keys or ["fact.general"]:
+            for ek in f.entity_keys or [GENERIC_ENTITY_KEY]:
                 by_key.setdefault(ek, [])
         for cscope, by_key in clusters.items():
             for ek in list(by_key):
@@ -2180,7 +2183,7 @@ class Memory:
                     f.content = self._swap_subject(f.content, sid, disp)
         results = []
         for f in facts:
-            keys = f.entity_keys or ["fact.general"]
+            keys = f.entity_keys or [GENERIC_ENTITY_KEY]
             by_key = clusters[cluster_scope_of(f)]
             cluster = []
             seen_ids: set[str] = set()

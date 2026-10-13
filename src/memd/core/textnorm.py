@@ -80,6 +80,10 @@ _SEG = re.compile(f"([{_LETTERS}]+)|[{_PUNCT}]")
 # a token that is folded and segmented: one with CJK punctuation or a
 # non-ASCII letter or digit (\w that is not ASCII)
 _NEEDS_FOLD = re.compile(rf"[{_PUNCT}]|(?![\x00-\x7f])\w")
+# a word of any script, for the hash embedder and dedup: letters and digits,
+# not _ and not a CJK letter (a CJK run gives its bigrams instead)
+_WORDS = re.compile(rf"(?:(?![{_LETTERS}])[^\W_])+")
+_ASCII_WORDS = re.compile(r"[a-z0-9]+")
 # what splits the text between CJK runs: anything but a letter, digit, _ or -
 _NONWORD = re.compile(r"[^\w-]+")
 # a token of FTS5's `ascii` tokenizer: it splits on every ASCII character but
@@ -102,6 +106,13 @@ def needs_fold(token: str) -> bool:
     or digit, or CJK punctuation. ASCII is answered without the regex (19 ns
     against microseconds): this runs on every write and every query term."""
     return not token.isascii() and _NEEDS_FOLD.search(token) is not None
+
+
+def words(text: str) -> list[str]:
+    """The words of `text` (fold it first), in every script: Москва, αθήνα,
+    القاهرة, דוד, दिल्ली (a combining mark NFKC cannot compose splits a word).
+    All-ASCII text gives exactly the [a-z0-9]+ words it always gave."""
+    return _ASCII_WORDS.findall(text) if text.isascii() else _WORDS.findall(text)
 
 
 def has_cjk(text: str) -> bool:
