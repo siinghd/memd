@@ -22,8 +22,9 @@ wrong, how it showed, and the numbers before and after where it has them.
   - FTS5 reads the bigrams and the folded words (see Fixed) from a new
     column of the record row, `records.folded`. The column is NULL when the
     text has no word to fold. A hard delete removes the column with the
-    row, and the purge scrub removes its terms from the file. On a synthetic corpus of 10,000 short CJK records,
-    the index file grew from 12.8 MB to 18.6 MB. The column added 3.1 MB and
+    row, and the purge scrub removes its terms from the file. On a synthetic
+    corpus of 10,000 short CJK records, the index file grew from 12.8 MB to
+    18.6 MB. The column added 3.1 MB and
     the fts index 2.8 MB. On 10,000 synthetic Russian and German records,
     it grew from 12.5 MB to 13.9 MB. A store of all-ASCII text gets no
     larger.
@@ -32,18 +33,29 @@ wrong, how it showed, and the numbers before and after where it has them.
     CJK records, 1.9 s for 50,000 CJK records and 0.4 s for 50,000 English
     records. memd rebuilds a tantivy index of an older version in the
     background.
-  - The hash embedder is now `hash-ngram-384-v3`. CJK bigrams are now
-    features: before, CJK text got no feature, and thus a zero vector.
-    memd embeds the stored hash vectors again when it opens a store.
-  - The near-duplicate check, the repeated-content quarantine and the
-    excerpt window also read the bigrams. Before, two CJK facts that had one
-    Latin word in common were near-duplicates. Also, all CJK writes of a
-    source with low trust went into the same bucket, so memd quarantined
+  - The hash embedder is now `hash-ngram-384-v3`. It reads the words of
+    all scripts and the CJK bigrams. Before, it read only the ASCII words
+    (`[a-z0-9]+`). Thus text in Cyrillic, Greek, Arabic, Hebrew, Devanagari
+    or CJK got a zero vector. For text that is all ASCII, the vectors are
+    the same as before, byte for byte. memd embeds the stored hash vectors
+    again when it opens a store, because the name changed.
+  - The near-duplicate check and the repeated-content quarantine also read
+    the words of all scripts and the bigrams. The excerpt window reads the
+    bigrams. Before, two CJK facts that had one Latin word in common were
+    near-duplicates. Also, all writes in a script that is not Latin, from a
+    source with low trust, went into the same bucket. Thus memd quarantined
     the sixth one.
   - Limit: a query of one CJK character finds only a run of one character
     ("猫" finds "猫、犬", but not "猫が好き").
 
 ### Fixed
+- **Facts without an entity key no longer supersede each other.** The
+  extraction path files a fact without a key under the key `fact.general`.
+  memd used this key as a cluster. Thus each new fact without a key
+  superseded the last old fact without a key, also when the two facts had
+  no relation. Now such a fact supersedes nothing, and no other fact
+  supersedes it. memd still drops an exact repeat as a duplicate. Search
+  and delete do not change.
 - **FTS5 finds a word with a capital letter that is not ASCII.** The
   `ascii` tokenizer lowercases only ASCII letters, but the query side
   lowercases all letters. Thus FTS5 did not find "Москва", "Αθήνα" or
@@ -56,8 +68,12 @@ wrong, how it showed, and the numbers before and after where it has them.
   a new fact on one key superseded the fact on the other key. Now a key
   keeps its letters of all scripts, folded with NFKC and casefold. An ASCII
   key does not change. A key with no letter or digit (such as "。") is no
-  key. It supersedes nothing, also when you give it to `remember()`. The
-  entity lane also finds a key segment that is not ASCII.
+  key. It supersedes nothing, also when you give it to `remember()`.
+  `remember()` now folds its keys with NFKC and casefold too, so one key in
+  two forms is one key. An ASCII key does not change. The entity lane also
+  finds a key segment that is not ASCII. memd does not change stored keys,
+  so an old key without its accented letters (`user.caf`) does not match
+  the new key (`user.café`).
 - **The date resolver leaves a title at a sentence start alone.** With
   `pack_resolve_dates` on, "Yesterday by the Beatles is my favourite song"
   and "Next Friday is a movie" got a date. Now the resolver does not

@@ -1013,8 +1013,8 @@ an env key off.
   and the bigrams from a column of the record row (`records.folded`). This
   column is empty (NULL) when the text has no word to fold. A hard delete
   removes the column with the row, and the purge removes its terms from the
-  file. The hash embedder and the dedup checks also fold the text and use
-  the bigrams. Limit: a query of one CJK character finds only a run of one
+  file. The hash embedder and the dedup checks also fold the text, and read
+  the words of all scripts and the bigrams. Limit: a query of one CJK character finds only a run of one
   character ("猫" finds "猫、犬", not "猫が好き").
 
 - **usearch sidecar** (vector lane). A derived HNSW index (cosine,

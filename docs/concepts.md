@@ -88,7 +88,8 @@ different statement supersedes the old one. memd invalidates the old version,
 but does not delete it. `get(id, history=True)` walks the chain, and
 `search(as_of=ms)` asks what was valid at a past time. A fact with
 `valid_from` holds from then on; one without holds from the start. Searches
-without `as_of` see only current facts.
+without `as_of` see only current facts. A fact without an entity key
+supersedes nothing, and no other fact supersedes it.
 
 ## Provenance and trust
 
