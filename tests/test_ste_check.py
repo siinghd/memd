@@ -46,6 +46,15 @@ def test_code_urls_includes_and_headings_are_not_read(check):
     assert check(text) == []
 
 
+def test_quoted_text_and_technical_names_are_not_read(check):
+    text = ('See "Recovering from a frame" below. It says *"the frame is damaged"*.\n\n'
+            "It uses trusted publishing from a working directory.\n\n"
+            "The org is read-only. The key binding is a finding.\n")
+    assert check(text) == []
+    # outside the name, the same word is still reported
+    assert check("It keeps working.\n", rules=("ing",)) == [(1, "ing", "'working'")]
+
+
 def test_a_sentence_split_keeps_abbreviations_and_numbers(check):
     text = "Use a value, e.g. 0.5 s, then stop. It works."
     assert check(text, rules=("length",)) == []
