@@ -13,26 +13,52 @@ wrong, how it showed, and the numbers before and after where it has them.
   "東京タワーに行きました", and "Google" did not find "我在Google工作". Now
   both backends index a CJK run as its terms of two characters (bigrams), as
   Lucene's CJKAnalyzer does. A run of one character is one term. The query
-  gets the same terms, and CJK punctuation separates them. Both backends
-  give the same result set for a CJK query. Text that is all ASCII gets the
-  same terms as before. In a store of such text, the bm25 scores do not
-  change, and the eval gate gives the same results.
+  gets the same terms, and CJK punctuation separates them. Text that is all
+  ASCII gets the same terms as before. In a store of such text, the bm25
+  scores do not change, and the eval gate gives the same results.
   - Both backends and the hash embedder fold the width of text first
-    (NFKC): "Google" finds "Ｇｏｏｇｌｅ", and "カタカナ" finds "ｶﾀｶﾅ".
+    (NFKC): "Google" finds "Ｇｏｏｇｌｅ", and "カタカナ" finds "ｶﾀｶﾅ". NFKC
+    also composes decomposed text: "café" finds "cafe" with U+0301.
+  - Both backends give the same result set for a query, with one exception.
+    A word can hold a character that is not ASCII and not a letter, a digit
+    or a mark (’, € or a byte order mark). tantivy splits the word
+    at that character, but FTS5 does not. Thus only tantivy finds "Alice’s"
+    for the query "alice". The bm25 scores of the two backends are not the
+    same.
   - FTS5 reads the bigrams and the folded words (see Fixed) from a new
     column of the record row, `records.folded`. The column is NULL when the
-    text has no word to fold. A hard delete removes the column with the
-    row, and the purge scrub removes its terms from the file. On a synthetic
-    corpus of 10,000 short CJK records, the index file grew from 12.8 MB to
-    18.6 MB. The column added 3.1 MB and
-    the fts index 2.8 MB. On 10,000 synthetic Russian and German records,
-    it grew from 12.5 MB to 13.9 MB. A store of all-ASCII text gets no
-    larger.
+    text has no word to fold. The column also holds the ASCII parts that
+    "-" or "_" joins to such a word. Thus FTS5 finds "COVID-19疫情" for the
+    query "COVID-19". A hard delete removes the column with the row, and the
+    purge scrub removes its terms from the file.
+  - The folded terms of a record are at most 4 times its size (NFKC can
+    expand one character to 18). On a synthetic corpus of 10,000 short CJK
+    records, the index file grew from 12.8 MB to 18.6 MB. The column added
+    3.1 MB and the fts index 2.8 MB. On 10,000 synthetic Russian and German
+    records, it grew from 12.5 MB to 13.9 MB. A store of all-ASCII text gets
+    no larger.
+  - bm25 in FTS5 counts the length of a record over the two columns. Thus,
+    in a store with folded text, the average length is larger and all
+    scores change a little. A record with CJK text is also longer than
+    before: a CJK run counts as its bigrams, as in tantivy. In a test
+    corpus, the record "deploy notes: 東京タワー rollout canary" fell from
+    rank 1 to rank 4 for the query "canary rollout".
+  - A query keeps at most 64 of the terms that it gets from folded words.
+    memd selects them evenly over the query. Before, a CJK query of 50,000
+    characters had 50,000 terms and took 26 s. Now it takes 58 ms on 10,000
+    records. A query keeps all of its ASCII terms, as before.
   - The index schema is now version 3. The first open of an older store
-    fills the column and rebuilds the fts table. This took 0.4 s for 10,000
-    CJK records, 1.9 s for 50,000 CJK records and 0.4 s for 50,000 English
-    records. memd rebuilds a tantivy index of an older version in the
-    background.
+    fills the column and rebuilds the fts table, in one write transaction.
+    This took 0.5 s for 10,000 CJK records, 2.5 s for 50,000 CJK records and
+    0.3 s for 50,000 English records. If two or more processes open the
+    same older file at the same time, one migrates it and the others wait.
+    memd rebuilds a tantivy index of an older version in the background.
+  - An older version of memd can open a version-3 index, and it writes NULL
+    into the column. At the next open, memd fills the column for the rows
+    that the older version added. If the older version changed a record
+    that was already there, the folded terms of that record can be out of
+    date. To correct this, call `rebuild_index()` on the namespace store.
+    The CLI has no command for this.
   - The hash embedder is now `hash-ngram-384-v3`. It reads the words of
     all scripts and the CJK bigrams. Before, it read only the ASCII words
     (`[a-z0-9]+`). Thus text in Cyrillic, Greek, Arabic, Hebrew, Devanagari
@@ -54,26 +80,37 @@ wrong, how it showed, and the numbers before and after where it has them.
   memd used this key as a cluster. Thus each new fact without a key
   superseded the last old fact without a key, also when the two facts had
   no relation. Now such a fact supersedes nothing, and no other fact
-  supersedes it. memd still drops an exact repeat as a duplicate. Search
-  and delete do not change.
+  supersedes it. memd still drops a near-duplicate (85% of the words in
+  common) as a duplicate. Search and delete do not change.
 - **FTS5 finds a word with a capital letter that is not ASCII.** The
   `ascii` tokenizer lowercases only ASCII letters, but the query side
   lowercases all letters. Thus FTS5 did not find "Москва", "Αθήνα" or
   "Ärger" (tantivy found them). Now the record and the query fold the case
-  the same way (casefold: "Straße" is "strasse"). Both backends give the
-  same result set.
+  the same way (casefold: "Straße" is "strasse"), and FTS5 finds them.
 - **Two different CJK entity keys no longer supersede each other.**
   `normalize_entity_key` changed each character that is not ASCII to "_"
   and then removed it. Thus "用户.城市" and "用户.名字" both became ".", and
   a new fact on one key superseded the fact on the other key. Now a key
   keeps its letters of all scripts, folded with NFKC and casefold. An ASCII
-  key does not change. A key with no letter or digit (such as "。") is no
-  key. It supersedes nothing, also when you give it to `remember()`.
-  `remember()` now folds its keys with NFKC and casefold too, so one key in
-  two forms is one key. An ASCII key does not change. The entity lane also
-  finds a key segment that is not ASCII. memd does not change stored keys,
-  so an old key without its accented letters (`user.caf`) does not match
-  the new key (`user.café`).
+  key does not change. The extractors drop a key with no letter or digit
+  (such as "。"). `remember()` stores such a key, but the key is in no
+  cluster, so it supersedes nothing. `remember()` now folds its keys with
+  NFKC and casefold too, so one key in two forms is one key. An ASCII key
+  does not change. The entity lane also finds a key segment that is not
+  ASCII. For this, the query must have the segment as a word between
+  spaces, with three or more characters. memd does not change stored keys, so an old
+  key without its accented letters (`user.caf`) does not match the new key
+  (`user.café`).
+- **The pattern extractor keeps the letters of all scripts in a key.** Its
+  key part kept only `[a-z0-9]`. Thus "I prefer чай" and "I prefer 寿司"
+  both got the key `user.pref.`, and each new preference superseded the
+  last one. Now they get `user.pref.чай` and `user.pref.寿司`. An ASCII key
+  does not change.
+- **A search with a lone surrogate in its query works.** A lone surrogate
+  (the JSON escape `\ud800` without its pair) is not valid Unicode.
+  `search()` raised `UnicodeEncodeError`, and the HTTP search returned a
+  400 error that named a codec. Now `search()` works, and the server reads
+  a lone surrogate in a JSON string as U+FFFD.
 - **The date resolver leaves a title at a sentence start alone.** With
   `pack_resolve_dates` on, "Yesterday by the Beatles is my favourite song"
   and "Next Friday is a movie" got a date. Now the resolver does not
