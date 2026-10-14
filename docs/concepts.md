@@ -88,7 +88,8 @@ different statement supersedes the old one. memd invalidates the old version,
 but does not delete it. `get(id, history=True)` walks the chain, and
 `search(as_of=ms)` asks what was valid at a past time. A fact with
 `valid_from` holds from then on; one without holds from the start. Searches
-without `as_of` see only current facts.
+without `as_of` see only current facts. A fact without an entity key
+supersedes nothing, and no other fact supersedes it.
 
 ## Provenance and trust
 
@@ -113,6 +114,13 @@ over **lanes**, fused by reciprocal rank fusion:
 | **entity** | records whose entity keys match terms of the query | |
 | **time** | the newest records | only for queries with recency intent ("latest", "yesterday") |
 | **vector** | embedding similarity | an exact scan by default; with `memd-engine[ann]`, a usearch HNSW sidecar from `ann_min_vectors` (20,000) vectors on. Not fused with the hash embedder (`fuse_vector`) |
+
+The bm25 lane also finds **CJK text** (Chinese, Japanese, Korean). It
+splits a run of CJK characters into terms of two characters (bigrams), and
+it splits the query the same way. Thus "東京タワー" finds
+"東京タワーに行きました". A query of one CJK character finds only a run of
+one character. The lane also folds the width and the case of text that is
+not ASCII: "москва" finds "Москва", and "Google" finds "Ｇｏｏｇｌｅ".
 
 An optional **reranker** reorders the top 30 of the bm25 lane (plus the
 vector lane with a real embedder). The reranker is Jev with a TypeSafe key,

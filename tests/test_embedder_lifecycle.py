@@ -37,7 +37,7 @@ def test_explicit_hash_is_reported_by_stats(tmp_path):
     m = Memory(str(tmp_path / "d"), config={"embedder": "hash"})
     try:
         st = m.stats()
-        assert st["embedder"] == "hash-ngram-384-v2"
+        assert st["embedder"] == "hash-ngram-384-v3"
         assert st["embedder_kind"] == "hash"
         assert st["embedder_ready"] is True
         assert st["embed_pending"] == 0
@@ -124,7 +124,7 @@ def test_open_logs_the_active_embedder_once(tmp_path, caplog):
              if r.name == "memd.engine.memory" and "embedder" in r.getMessage()
              and r.levelno == logging.INFO]
     assert len(lines) == 1, lines
-    assert "hash-ngram-384-v2" in lines[0] and "requested=hash" in lines[0]
+    assert "hash-ngram-384-v3" in lines[0] and "requested=hash" in lines[0]
 
 
 # ------------------------------------------------- strong-match thresholds
@@ -179,7 +179,7 @@ def test_vectors_from_the_pre_v2_hash_embedder_are_re_embedded_on_open(tmp_path)
     # flagged: with self-heal off the mismatch is visible and left alone
     m = Memory(root, config={"embedder": "hash", "vector_selfheal": False})
     try:
-        assert m.embedder.name == "hash-ngram-384-v2"
+        assert m.embedder.name == "hash-ngram-384-v3"
         assert _missing_gauge() == 6.0
         m.flush()
         assert _vector_models(m) == {"hash-ngram-384"}
@@ -190,8 +190,8 @@ def test_vectors_from_the_pre_v2_hash_embedder_are_re_embedded_on_open(tmp_path)
     m = Memory(root, config={"embedder": "hash"})
     try:
         m.flush()  # drains the maintenance worker
-        assert _vector_models(m) == {"hash-ngram-384-v2"}
-        assert m.stats()["embedding_model"] == "hash-ngram-384-v2"
+        assert _vector_models(m) == {"hash-ngram-384-v3"}
+        assert m.stats()["embedding_model"] == "hash-ngram-384-v3"
         assert _missing_gauge() == 0.0
         assert m.find_ids("kumquat orchards", user_id="u")
     finally:

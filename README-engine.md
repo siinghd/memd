@@ -997,6 +997,40 @@ an env key off.
   BM25 statistics count deleted and superseded docs until their segments
   merge. Thus the same history, committed in a different rhythm, can put
   two near-equal docs in a different order.
+- **Text that is not ASCII.** Both bm25 backends fold a word that has a
+  letter, a digit or a mark (such as an accent) that is not ASCII. The fold
+  is NFKC and casefold, on the record and on the query. Thus "москва" finds
+  "Москва", "strasse" finds "Straße", "Google" finds "Ｇｏｏｇｌｅ" and
+  "カタカナ" finds "ｶﾀｶﾅ". The fold does not remove accents: "arger" does
+  not find "Ärger". The folded terms of a record are at most 4 times its
+  size. A query keeps at most 64 of the terms that it gets from folded
+  words. memd selects them evenly over the query. A word can hold a
+  character that is not ASCII and not a letter, a digit or a mark (such as
+  ’ or €). tantivy splits the word at that character, but FTS5 does not.
+  Thus only tantivy finds "Alice’s" for the query "alice". Also, only
+  tantivy finds a phrase that crosses a plain word and a folded word
+  ("COVID 19疫情" for "covid-19").
+- **Text that is not valid Unicode.** memd refuses a lone surrogate (half
+  of a UTF-16 pair) in a stored string, before the durable append. The
+  `ValueError` (HTTP: 400) names the field and the index. In a query, memd
+  reads a lone surrogate as U+FFFD.
+- **CJK text (Chinese, Japanese, Korean).** Both bm25 backends split a run
+  of CJK characters into terms of two characters (bigrams), as Lucene's
+  CJKAnalyzer does: "東京タワー" gives 東京, 京タ, タワ and ワー. A run of
+  one character is one term. The query gets the same terms. Thus
+  "東京タワー" finds "東京タワーに行きました", and "Google" finds
+  "我在Google工作". CJK punctuation (、。「」！ and the other full-width
+  forms) separates terms. FTS5 indexes the folded words and the bigrams
+  from a column of the record row (`records.folded`). This column is empty
+  (NULL) when the text has no word to fold. A hard delete removes the
+  column with the row, and the purge removes its terms from the file. bm25
+  in FTS5 counts the length of a record over its two columns. Thus a store
+  of all-ASCII text has the same rank order as before. In a store with
+  folded text, the average length is larger, so all scores change a
+  little. The hash embedder and the dedup checks also fold the text, and
+  read the words of all scripts and the bigrams. Limit: a query of one CJK
+  character finds only a run of one character ("猫" finds "猫、犬", not
+  "猫が好き").
 
 - **usearch sidecar** (vector lane). A derived HNSW index (cosine,
   connectivity 16, f16) beside SQLite, keyed by record rowid. It holds the

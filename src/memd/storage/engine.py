@@ -38,6 +38,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 
+from memd.core import textnorm
 from memd.core.schema import (MemoryRecord, now_ms, records_from_jsonl, records_to_jsonl, ulid_new,
                               ulid_ts_ms)
 from memd.metrics import METRICS
@@ -209,6 +210,33 @@ class Manifest:
 
 def _frame_encode(payload: bytes) -> bytes:
     return len(payload).to_bytes(4, "big") + payload
+
+
+def _require_unicode_records(records: list[MemoryRecord]) -> None:
+    """Refuse a record with a lone surrogate in any stored string, BEFORE
+    its frame is written. The frame's JSON escapes it, so it reached the
+    WAL; the index cannot hold it (UTF-8), and every replay raised: the
+    namespace could not open again. Every write path ends here (the three
+    doors, extraction, imports, a forwarded write served for another
+    process), so this is the backstop of Memory's own check."""
+    for rec in records:
+        textnorm.require_unicode(rec.to_dict(), "")
+
+
+def _require_unicode_ops(ops: list[dict]) -> None:
+    for op in ops:
+        textnorm.require_unicode(op, "op")
+
+
+def _index_safe(rec: MemoryRecord) -> bool:
+    """Whether the index can hold `rec`: no lone surrogate in a string it
+    stores as written (the JSON columns escape one)."""
+    s = rec.scope
+    p = rec.provenance
+    parts = [rec.id, rec.kind, rec.content, s.org, s.agent, s.user, s.session, p.actor_id,
+             p.session_id, rec.time.superseded_by, rec.embedding_version, *rec.entity_keys,
+             str(rec.meta.get("link_type") or ""), str(rec.meta.get("target") or "")]
+    return textnorm.lone_surrogate("".join(x for x in parts if x)) < 0
 
 
 def _frame_iter(data: bytes):
@@ -3200,6 +3228,9 @@ class NamespaceStore:
         return plain
 
     def _apply_to_index(self, records: list[MemoryRecord], ops: list[dict], from_replay: bool = False) -> None:
+        if not all(_index_safe(r) for r in records) or any(
+                textnorm.lone_surrogate(json.dumps(op, ensure_ascii=False)) >= 0 for op in ops if op):
+            records, ops = self._skip_lone_surrogates(records, ops)
         items = [(r, None, "") for r in records]
         qflags = {r.id: bool(r.meta.get("quarantined")) for r in records}
         if items:
@@ -3231,6 +3262,26 @@ class NamespaceStore:
 
                 vec = np.frombuffer(bytes.fromhex(op["vec_hex"]), dtype=np.float32)
                 self.index.set_vector(op["id"], vec, op.get("model", ""))
+
+    def _skip_lone_surrogates(self, records: list[MemoryRecord], ops: list[dict]
+                              ) -> tuple[list[MemoryRecord], list[dict]]:
+        """The records and ops the index can hold. One with a lone surrogate
+        - in a log that a build without the append check wrote - is left
+        out of the index, logged and counted, never raised: a raise here
+        made every open of the namespace fail. The log keeps it (export
+        still holds it); every open skips it again."""
+        good = [r for r in records if _index_safe(r)]
+        good_ops = [op for op in ops if not op or textnorm.lone_surrogate(json.dumps(op, ensure_ascii=False)) < 0]
+        n = (len(records) - len(good)) + (len(ops) - len(good_ops))
+        if n:
+            METRICS.inc("memd_replay_records_skipped_total", n,
+                        help="logged records and ops left out of the index: a lone surrogate in a string",
+                        ns=self.namespace, reason="lone_surrogate")
+            bad = [ascii(r.id) for r in records if not _index_safe(r)] + [
+                ascii(op.get("id") or op.get("old")) for op in ops if op not in good_ops]
+            _log.error("namespace %s: %d logged record(s) or op(s) have a lone surrogate (not valid "
+                       "Unicode) and are left out of the index: %s", self.namespace, n, ", ".join(bad[:10]))
+        return good, good_ops
 
     def _persist_manifest(self, fence: bool = True) -> None:
         """The commit point, as a compare-and-swap on the version this
@@ -3304,6 +3355,7 @@ class NamespaceStore:
         self._refuse_if_read_only("an append")
         if not records:
             return self.manifest.wal_size
+        _require_unicode_records(records)
         payload = records_to_jsonl(records)
         with self._lock:
             self._ensure_open()
@@ -3455,6 +3507,7 @@ class NamespaceStore:
         self._refuse_if_read_only("appending an op")
         if not ops:
             return
+        _require_unicode_ops(ops)
         # hygiene: a self-supersede is inert everywhere - refuse to persist it
         ops = [op for op in ops if not (op.get("op") == "supersede" and op.get("old") == op.get("new"))]
         if not ops:

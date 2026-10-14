@@ -37,6 +37,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable
 
+from memd.core import textnorm
 from memd.core.schema import Kind, MemoryRecord, Source
 from memd.pipeline.extractor import LINE_BREAKS
 from memd.query.dates import WEEKDAY_ABBR, annotate, utc_date
@@ -355,7 +356,11 @@ def _excerpt(text: str, limit: int, focus: str = "") -> str:
     if len(text) <= limit:
         return text
     low = text.lower()
-    words = sorted(_WORD.findall(focus), key=len, reverse=True)
+    # the CJK bigrams of focus too (CJK has no spaces: _WORD finds no word in
+    # it), at most 64 of them spread over it: a 50,000-character focus is
+    # ~50,000 bigrams, each one a find() in the text
+    cjk = textnorm.spread(list(dict.fromkeys(textnorm.cjk_terms(focus))), 64)
+    words = sorted(_WORD.findall(focus) + cjk, key=len, reverse=True)
     at = next((i for i in (low.find(w.lower()) for w in words) if i >= 0), 0)
     s = max(0, min(at - limit // 2, len(text) - limit))
     return ("..." if s else "") + text[s:s + limit] + ("..." if s + limit < len(text) else "")

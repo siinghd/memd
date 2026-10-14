@@ -28,6 +28,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from memd.core import textnorm
 from memd.core.schema import ExtractorInfo, Kind, MemoryRecord, Scope, Source, now_ms, ulid_new
 from memd.engine import forward as _fw
 from memd.index.ann_usearch import requested_vector_index, resolve_vector_index, vector_index_config
@@ -41,7 +42,7 @@ from memd.index.tantivy_lexical import (
 from memd.metrics import METRICS, auto_dumper_from_env, preset_core
 from memd.pipeline.consolidation import ConsolidationResult, QuarantinePolicy, consolidate_facts
 from memd.pipeline.embedder import Embedder, requested_embedder, resolve_embedder
-from memd.pipeline.extractor import ExtractedFact, Extractor, resolve_extractor
+from memd.pipeline.extractor import GENERIC_ENTITY_KEY, ExtractedFact, Extractor, resolve_extractor
 from memd.query.fusion import FusedItem, rrf_fuse
 from memd.query.packing import (
     PackedContext,
@@ -291,7 +292,13 @@ def embed_order(batch: dict[str, str], max_chars: int) -> tuple[list[str], list[
     return [rid for rid, _ in items], [t for _, t in items]
 
 
-def _guard_input(content: str, meta: dict[str, Any] | None) -> None:
+def _guard_input(content: str, meta: dict[str, Any] | None, **fields: Any) -> None:
+    """Engine-boundary checks of a write, before anything is logged. Every
+    stored string - the content, the meta keys and values, and `fields`
+    (ids, scope, entity keys) - must be valid Unicode: a lone surrogate
+    made the WAL unreplayable (see storage.engine._require_unicode_records,
+    the backstop for the paths that do not come through here)."""
+    textnorm.require_unicode({"content": content, "meta": meta, **fields}, "")
     if len(content.encode("utf-8", errors="replace")) > MAX_CONTENT_BYTES:
         raise ValueError(f"content exceeds {MAX_CONTENT_BYTES} byte cap")
     if meta:
@@ -1113,7 +1120,9 @@ class Memory:
                             source=source, actor_id=actor_id, t_event=t_event,
                             meta=meta, namespace=namespace)
         self._writable("add")
-        _guard_input(content, meta)
+        _guard_input(content, meta, session_id=session_id, user_id=user_id, agent_id=agent_id,
+                     org_id=org_id, role=role, kind=kind, actor_id=actor_id,
+                     source=source if isinstance(source, str) else None)
         _guard_kind(kind)
         run = self._forward(namespace, "add", lambda: dict(
             content=content, session_id=session_id, user_id=user_id, agent_id=agent_id,
@@ -1177,6 +1186,8 @@ class Memory:
         self._writable("add_events")
         if len(events) > MAX_BATCH_EVENTS:
             raise ValueError(f"batch exceeds {MAX_BATCH_EVENTS} events; split the call")
+        for i, e in enumerate(events):
+            textnorm.require_unicode(e, f"events[{i}]")
         run = self._forward(namespace, "add_events", lambda: {"events": [
             dict(e, source=_source_name(e["source"])) if isinstance(e, dict) and "source" in e else e
             for e in events]}, n_ids=len(events))
@@ -1265,7 +1276,9 @@ class Memory:
                                  actor_id=actor_id, t_event=t_event,
                                  valid_from=valid_from, namespace=namespace)
         self._writable("remember")
-        _guard_input(content, None)
+        _guard_input(content, None, kind=kind, entity_keys=entity_keys, session_id=session_id,
+                     user_id=user_id, agent_id=agent_id, org_id=org_id, actor_id=actor_id,
+                     source=source if isinstance(source, str) else None)
         _guard_kind(kind)
         run = self._forward(namespace, "remember", lambda: dict(
             content=content, kind=kind, entity_keys=entity_keys, session_id=session_id,
@@ -1283,7 +1296,9 @@ class Memory:
                 src = Source(cap)
         org_id, agent_id = org_id or None, agent_id or None
         user_id, session_id = user_id or None, session_id or None
-        ekeys = [k.strip().lower() for k in (entity_keys or []) if k.strip()][:8]
+        # folded as extracted keys are (NFKC, casefold; all-ASCII keys: only
+        # lowercased, as before), so one key in two forms is one cluster
+        ekeys = [textnorm.fold(k.strip()) for k in (entity_keys or []) if k.strip()][:8]
         rec = MemoryRecord.create(
             namespace=ns.namespace,
             kind=kind,
@@ -1471,7 +1486,9 @@ class Memory:
             return query[:80]
         import hashlib
 
-        return "q:" + hashlib.sha256(query.encode()).hexdigest()[:12]
+        # surrogatepass: a lone surrogate (JSON lets "\ud800" through) is not
+        # UTF-8, and plain encode() made search() raise UnicodeEncodeError
+        return "q:" + hashlib.sha256(query.encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
     def search(
         self,
@@ -2159,7 +2176,7 @@ class Memory:
         clusters: dict[Scope, dict[str, list[MemoryRecord]]] = {}
         for f in facts:
             by_key = clusters.setdefault(cluster_scope_of(f), {})
-            for ek in f.entity_keys or ["fact.general"]:
+            for ek in f.entity_keys or [GENERIC_ENTITY_KEY]:
                 by_key.setdefault(ek, [])
         for cscope, by_key in clusters.items():
             for ek in list(by_key):
@@ -2180,7 +2197,7 @@ class Memory:
                     f.content = self._swap_subject(f.content, sid, disp)
         results = []
         for f in facts:
-            keys = f.entity_keys or ["fact.general"]
+            keys = f.entity_keys or [GENERIC_ENTITY_KEY]
             by_key = clusters[cluster_scope_of(f)]
             cluster = []
             seen_ids: set[str] = set()

@@ -1,9 +1,11 @@
 """REST server - the substrate; SDK and MCP are thin over it."""
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import time
 from contextlib import asynccontextmanager
@@ -13,10 +15,12 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
+from memd.core import textnorm
 from memd.core.schema import Kind
 from memd.engine.memory import (
     DEFAULT_BUDGET_TOKENS,
@@ -180,6 +184,42 @@ class ApiError(HTTPException):
         super().__init__(status_code, detail, headers)
         self.code = code
         self.extra = extra
+
+
+# a code point that UTF-8 cannot hold: JSON's "\ud800" escape without its pair
+# (a valid pair is one character after json.loads)
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+class _UnicodeSafeRequest(Request):
+    async def json(self) -> Any:
+        """The JSON body, checked for lone surrogates BEFORE the request
+        models see it: pydantic refused the string, and the error response
+        itself then failed to encode (a 400 that named a codec). In a query
+        (`query`: search, find_ids, forget) a lone surrogate reads as U+FFFD,
+        as a UTF-8 decoder reads it: a query is never stored. In any other
+        field - stored text, ids, keys - it is a 400 that names the field."""
+        if not hasattr(self, "_json"):
+            body = json.loads(await self.body())
+            if isinstance(body, dict) and isinstance(body.get("query"), str):
+                body["query"] = _LONE_SURROGATE.sub("\ufffd", body["query"])
+            try:
+                textnorm.require_unicode(body, "")
+            except ValueError as ex:
+                raise HTTPException(400, str(ex)) from None
+            self._json = body
+        return self._json
+
+
+class _UnicodeSafeRoute(APIRoute):
+    """Every route reads its JSON body through _UnicodeSafeRequest."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def route_handler(request: Request) -> Response:
+            return await handler(_UnicodeSafeRequest(request.scope, request.receive))
+        return route_handler
 
 
 def _error(status: int, detail: Any, code: str | None = None,
@@ -418,6 +458,7 @@ def create_app(
                   docs_url="/docs" if _docs else None,
                   redoc_url="/redoc" if _docs else None,
                   openapi_url="/openapi.json" if _docs else None)
+    app.router.route_class = _UnicodeSafeRoute  # before the routes below
     app.state.engine = engine
     app.state.keystore = keystore
     app.state.hosted = hosted_ctx

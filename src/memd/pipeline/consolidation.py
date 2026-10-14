@@ -13,17 +13,30 @@ expiry.
 """
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 
+from memd.core import textnorm
 from memd.core.schema import MemoryRecord, Source, now_ms
-from memd.pipeline.extractor import ExtractedFact
-
-_WORD = re.compile(r"[a-z0-9]+")
+from memd.pipeline.extractor import GENERIC_ENTITY_KEY, ExtractedFact
 
 
 def _tokens(s: str) -> set[str]:
-    return set(_WORD.findall(s.lower()))
+    """The words of `s` folded (textnorm.fold; all-ASCII text: lower()), in
+    every script, and the bigrams of its CJK runs. With [a-z0-9]+ words
+    only, text in another script had no token at all: no near-duplicate
+    was found in it, every low-trust write in it shared one repeated-content
+    bucket, and two CJK facts that shared one Latin word ("我在Google工作",
+    "我在Google实习") were near-duplicates."""
+    low = textnorm.fold(s)
+    return set(textnorm.words(low)) | set(textnorm.cjk_terms(low))
+
+
+def _cluster_keys(rec: MemoryRecord) -> set[str]:
+    """The entity keys of `rec` that make a cluster: not the generic key of
+    a keyless fact (two keyless facts are unrelated), and not a key with no
+    letter or digit (a CJK key that an older normalize_entity_key reduced
+    to ".", or an explicit "。"). Only a shared cluster key supersedes."""
+    return {k for k in rec.entity_keys if k != GENERIC_ENTITY_KEY and any(ch.isalnum() for ch in k)}
 
 
 def near_duplicate(a: str, b: str, threshold: float = 0.85) -> bool:
@@ -64,13 +77,19 @@ def consolidate_facts(
         for old in existing_cluster:
             if old.id == rec.id or old.deleted:
                 continue
-            if not (set(old.entity_keys) & set(rec.entity_keys)):
+            shared = _cluster_keys(old) & _cluster_keys(rec)
+            keyless = GENERIC_ENTITY_KEY in old.entity_keys and GENERIC_ENTITY_KEY in rec.entity_keys
+            if not shared and not keyless:
                 continue
             if near_duplicate(old.content, rec.content):
                 res.dropped_dupes += 1
                 supersede_target = None
                 rec = None  # duplicate of existing; drop entirely
                 break
+            if not shared:
+                # two keyless facts (fact.general): a repeat is a duplicate,
+                # but they are unrelated - one never supersedes the other
+                continue
             # different content, same entity key => newer wins (bitemporal supersedence)
             if supersede_target is None or old.time.t_event >= supersede_target.time.t_event:
                 supersede_target = old
@@ -151,10 +170,12 @@ class QuarantinePolicy:
                 continue
             if int(r.provenance.source) > 2:  # USER/AGENT exempt from dup heuristic
                 continue
+            # a CJK bigram is kept although it has two characters: without
+            # it, all CJK writes shared one (empty) bucket
             toks = [
                 t.rstrip("0123456789")
                 for t in _tokens(r.content)
-                if len(t.rstrip("0123456789")) > 2
+                if len(t.rstrip("0123456789")) > 2 or textnorm.is_cjk_term(t)
             ]
             key_tokens = "|".join(sorted(toks)[:12])
             bucket = self._content_events.get(key_tokens)

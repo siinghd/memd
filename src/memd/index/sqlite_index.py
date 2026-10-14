@@ -32,11 +32,13 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from memd.core import textnorm
 from memd.core.schema import MemoryRecord, Scope, Source, now_ms
 from memd.metrics import METRICS
 
-# entity segments are dot-parts of normalize_entity_key output: [a-z0-9_-]+
-_SEG_CHARS = re.compile(r"[^a-z0-9_-]")
+# entity segments are dot-parts of normalize_entity_key output: folded
+# letters and digits, _ and - (all-ASCII text: [a-z0-9_-]+)
+_SEG_CHARS = re.compile(r"[^\w-]")
 
 _log = logging.getLogger(__name__)
 
@@ -60,7 +62,9 @@ def _hard_deleted_keep_max(default: int) -> int:
         return default
 
 
-SCHEMA_VERSION = 2
+# 3: records.folded and the fts column over it (folded terms and CJK
+# bigrams, see _FTS_SCHEMA)
+SCHEMA_VERSION = 3
 
 # Vectors are stored as float16. A 384-dim float32 vector costs 1536 bytes on
 # disk (2053 B/record measured, including row + index overhead) and was the
@@ -84,6 +88,59 @@ def _vec_from_blob(blob: bytes, dim: int) -> "np.ndarray":
     """Decode one stored vector, tolerating pre-v2 float32 blobs."""
     dtype = VEC_DTYPE if dim and len(blob) == dim * 2 else np.float32
     return np.frombuffer(blob, dtype=dtype).astype(np.float32)
+
+
+# The fts table and the triggers that keep it in sync with `records`.
+#
+# EXTERNAL-CONTENT fts5: the index reads content from `records` instead of
+# storing its own copy. The previous plain fts5 kept a second full copy of
+# every record's text - measured at 10.27MB beside records.content's 10.27MB
+# on a 10K x 800B corpus, i.e. one third of all durable bytes spent
+# duplicating content that already exists two feet away. Triggers keep it in
+# sync, which also deletes the manual fts maintenance the write path carried.
+#
+# The `folded` column makes non-ASCII text findable. The `ascii` tokenizer
+# keeps every non-ASCII character in a token and lowercases only ASCII, so it
+# indexes an unspaced CJK run ("東京タワーに行きました。") as ONE token, which
+# only that exact run finds, and keeps "Москва" or "Ｇｏｏｇｌｅ" as written,
+# which no query term (always folded) matches. Python's sqlite3 cannot
+# register an FTS5 tokenizer, so the write path computes the missing terms -
+# NFKC-casefolded words and CJK bigrams (memd.core.textnorm.fts_folded) -
+# into records.folded, NULL for a record that has none, so all-ASCII text
+# pays no bytes. fts indexes that column beside content, both columns
+# external, in one table: one bm25 over both, as tantivy scores its one
+# field. bm25's document length is the sum of both columns, and its average
+# is over all rows. Thus a store of all-ASCII text ranks exactly as before;
+# in a store with folded rows the average length grows a little, so every
+# score shifts a little, and a folded row is a little longer than before (a
+# CJK run counts as its bigrams, as tantivy counts it, plus the run itself
+# in the content column). It is a derived copy of the text that lives IN the
+# record row, so everything that erases the row erases it: a hard delete or
+# a compaction deletes the row (the trigger takes its terms out of fts), and
+# a purge's scrub merges fts and vacuums the freed pages - the path content's
+# terms already take. Index snapshots copy the whole file. The query side
+# folds and segments the same way (_fts_escape).
+_FTS_DDL = (
+    """CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
+  content, folded, content='records', content_rowid='rowid',
+  tokenize='porter ascii'
+)""",
+    """CREATE TRIGGER IF NOT EXISTS records_ai AFTER INSERT ON records BEGIN
+  INSERT INTO fts(rowid, content, folded) VALUES (new.rowid, new.content, new.folded);
+END""",
+    """CREATE TRIGGER IF NOT EXISTS records_ad AFTER DELETE ON records BEGIN
+  INSERT INTO fts(fts, rowid, content, folded) VALUES('delete', old.rowid, old.content, old.folded);
+END""",
+    """CREATE TRIGGER IF NOT EXISTS records_au AFTER UPDATE ON records BEGIN
+  INSERT INTO fts(fts, rowid, content, folded) VALUES('delete', old.rowid, old.content, old.folded);
+  INSERT INTO fts(rowid, content, folded) VALUES (new.rowid, new.content, new.folded);
+END""",
+)
+_FTS_SCHEMA = "".join(f"{stmt};\n" for stmt in _FTS_DDL)
+# rows that may need folded terms: a non-ASCII character makes the byte length
+# differ from the character length, and so does a NUL (length() stops at the
+# first one, as GLOB does - the first fill used GLOB and missed such rows)
+_MAY_FOLD = "length(CAST(content AS BLOB)) != length(content)"
 
 
 class ImageAborted(RuntimeError):
@@ -249,9 +306,20 @@ class NamespaceIndex:
 
     def _migrate(self) -> None:
         c = self._con
+        # another process may be migrating this file: wait for it, not 5 s
+        c.execute(f"PRAGMA busy_timeout={int(self.MIGRATE_BUSY_MS)}")
+        try:
+            self._migrate_locked()
+        finally:
+            c.execute("PRAGMA busy_timeout=5000")
+
+    def _migrate_locked(self) -> None:
+        c = self._con
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+            -- folded is derived: the folded terms and CJK bigrams of
+            -- content, NULL when it has none (see _FTS_SCHEMA)
             CREATE TABLE IF NOT EXISTS records(
               id TEXT PRIMARY KEY,
               kind TEXT NOT NULL,
@@ -270,7 +338,8 @@ class NamespaceIndex:
               embedding_version TEXT,
               meta TEXT NOT NULL DEFAULT '{}',
               quarantined INTEGER NOT NULL DEFAULT 0,
-              deleted INTEGER NOT NULL DEFAULT 0
+              deleted INTEGER NOT NULL DEFAULT 0,
+              folded TEXT
             );
             CREATE INDEX IF NOT EXISTS ix_rec_kind ON records(kind);
             CREATE INDEX IF NOT EXISTS ix_rec_tevent ON records(t_event);
@@ -313,69 +382,106 @@ class NamespaceIndex:
             -- hard-deleted is recognised, not written again (known_ids)
             CREATE TABLE IF NOT EXISTS hard_deleted(id TEXT PRIMARY KEY, at INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS ix_hard_deleted_at ON hard_deleted(at);
-            -- EXTERNAL-CONTENT fts5: the index reads content from `records`
-            -- instead of storing its own copy. The previous plain fts5 kept a
-            -- second full copy of every record's text - measured at 10.27MB
-            -- beside records.content's 10.27MB on a 10K x 800B corpus, i.e.
-            -- one third of all durable bytes spent duplicating content that
-            -- already exists two feet away. Triggers keep it in sync, which
-            -- also deletes the manual fts maintenance the write path carried.
-            CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
-              content, content='records', content_rowid='rowid',
-              tokenize='porter ascii'
-            );
-            CREATE TRIGGER IF NOT EXISTS records_ai AFTER INSERT ON records BEGIN
-              INSERT INTO fts(rowid, content) VALUES (new.rowid, new.content);
-            END;
-            CREATE TRIGGER IF NOT EXISTS records_ad AFTER DELETE ON records BEGIN
-              INSERT INTO fts(fts, rowid, content) VALUES('delete', old.rowid, old.content);
-            END;
-            CREATE TRIGGER IF NOT EXISTS records_au AFTER UPDATE ON records BEGIN
-              INSERT INTO fts(fts, rowid, content) VALUES('delete', old.rowid, old.content);
-              INSERT INTO fts(rowid, content) VALUES (new.rowid, new.content);
-            END;
             """
+            + _FTS_SCHEMA
         )
         v = c.execute("SELECT v FROM meta WHERE k='schema_version'").fetchone()
-        if v is not None and int(v[0]) < SCHEMA_VERSION:
-            # v1 -> v2: the fts table changed shape (content-duplicating ->
-            # external-content). It is derived data, so rebuild rather than
-            # migrate: drop and repopulate from `records` in one statement.
-            c.executescript(
-                """
-                DROP TRIGGER IF EXISTS records_ai;
-                DROP TRIGGER IF EXISTS records_ad;
-                DROP TRIGGER IF EXISTS records_au;
-                DROP TABLE IF EXISTS fts;
-                CREATE VIRTUAL TABLE fts USING fts5(
-                  content, content='records', content_rowid='rowid',
-                  tokenize='porter ascii'
-                );
-                CREATE TRIGGER records_ai AFTER INSERT ON records BEGIN
-                  INSERT INTO fts(rowid, content) VALUES (new.rowid, new.content);
-                END;
-                CREATE TRIGGER records_ad AFTER DELETE ON records BEGIN
-                  INSERT INTO fts(fts, rowid, content) VALUES('delete', old.rowid, old.content);
-                END;
-                CREATE TRIGGER records_au AFTER UPDATE ON records BEGIN
-                  INSERT INTO fts(fts, rowid, content) VALUES('delete', old.rowid, old.content);
-                  INSERT INTO fts(rowid, content) VALUES (new.rowid, new.content);
-                END;
-                INSERT INTO fts(rowid, content) SELECT rowid, content FROM records;
-                """
-            )
-            # v1 -> v2 also halves stored vectors. Convert in place rather than
-            # dropping them: a rebuild would be correct (they are derived) but
-            # would cost a full re-embed, which for a BYO-key deployment is
-            # real money.
-            for _id, _dim, _blob in c.execute("SELECT id, dim, vec FROM vectors").fetchall():
-                if _dim and len(_blob) == int(_dim) * 4:
-                    c.execute("UPDATE vectors SET vec=? WHERE id=?",
-                              (_vec_blob(np.frombuffer(_blob, dtype=np.float32)), _id))
-            c.execute("UPDATE meta SET v=? WHERE k='schema_version'", (str(SCHEMA_VERSION),))
         if v is None:
-            c.execute("INSERT INTO meta(k,v) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
+            # INSERT OR IGNORE: two processes may create the same new file
+            c.execute("INSERT OR IGNORE INTO meta(k,v) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
+            c.commit()
+        elif int(v[0]) < SCHEMA_VERSION:
+            self._rebuild_fts()
+        self._fill_folded()
+
+    # how long an open waits for another process's migration or fill (ms)
+    MIGRATE_BUSY_MS = 600_000
+
+    @contextlib.contextmanager
+    def _write_lock(self):
+        """(in _migrate: under MIGRATE_BUSY_MS) BEGIN IMMEDIATE: one process
+        at a time changes the schema or fills rows; another one that opens
+        the same file waits, then sees the work done. Commits, or rolls back
+        on error."""
+        c = self._con
+        if c.in_transaction:
+            c.commit()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            yield c
+        except BaseException:
+            c.rollback()
+            raise
         c.commit()
+
+    def _rebuild_fts(self) -> None:
+        """v1 -> v2: the fts table changed shape (content-duplicating ->
+        external-content); v2 -> v3: it gained the folded column. It is
+        derived data, so rebuild rather than migrate: drop it, fill
+        records.folded, and repopulate fts from `records` in one statement.
+        All in ONE write transaction, and the version is read again under
+        the lock: three processes that opened one v2 file at once each ran
+        the rebuild, statement by statement, and left fts malformed. A crash
+        rolls the whole rebuild back; the next open runs it again."""
+        with self._write_lock() as c:
+            v = c.execute("SELECT v FROM meta WHERE k='schema_version'").fetchone()
+            if v is None or int(v[0]) >= SCHEMA_VERSION:
+                return  # another process migrated while this one waited
+            for stmt in ("DROP TRIGGER IF EXISTS records_ai", "DROP TRIGGER IF EXISTS records_ad",
+                         "DROP TRIGGER IF EXISTS records_au", "DROP TABLE IF EXISTS fts"):
+                c.execute(stmt)
+            if "folded" not in {r[1] for r in c.execute("PRAGMA table_info(records)")}:
+                c.execute("ALTER TABLE records ADD COLUMN folded TEXT")
+            # the column is written with the triggers dropped
+            fill = [(textnorm.fts_folded(content), rowid) for rowid, content in c.execute(
+                f"SELECT rowid, content FROM records WHERE {_MAY_FOLD}")]  # nosec B608
+            c.executemany("UPDATE records SET folded=? WHERE rowid=?", fill)
+            for stmt in _FTS_DDL:
+                c.execute(stmt)
+            c.execute("INSERT INTO fts(rowid, content, folded) SELECT rowid, content, folded FROM records")
+            if int(v[0]) < 2:
+                # v1 -> v2 also halves stored vectors. Convert in place rather
+                # than dropping them: a rebuild would be correct (they are
+                # derived) but would cost a full re-embed, which for a BYO-key
+                # deployment is real money.
+                for _id, _dim, _blob in c.execute("SELECT id, dim, vec FROM vectors").fetchall():
+                    if _dim and len(_blob) == int(_dim) * 4:
+                        c.execute("UPDATE vectors SET vec=? WHERE id=?",
+                                  (_vec_blob(np.frombuffer(_blob, dtype=np.float32)), _id))
+            top = c.execute("SELECT MAX(rowid) FROM records").fetchone()[0] or 0
+            c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('folded_hwm',?)", (str(top),))
+            c.execute("UPDATE meta SET v=? WHERE k='schema_version'", (str(SCHEMA_VERSION),))
+
+    def _fill_folded(self) -> None:
+        """Fill records.folded for rows above the folded_hwm mark that need
+        it. This build writes the column with each row; an older build that
+        opens a v3 file writes NULL. The mark is the highest rowid this
+        build has checked (or written: close() moves it), so an open reads
+        only the rows written since, and only those that may need folding.
+        A row that an older build UPDATED in place, below the mark, keeps
+        its old folded terms: NamespaceStore.rebuild_index() corrects it."""
+        c = self._con
+        row = c.execute("SELECT v FROM meta WHERE k='folded_hwm'").fetchone()
+        hwm = int(row[0]) if row else 0
+        top = c.execute("SELECT MAX(rowid) FROM records").fetchone()[0] or 0
+        if top <= hwm and row is not None:
+            self._folded_hwm = hwm
+            return
+        with self._write_lock() as c:
+            row = c.execute("SELECT v FROM meta WHERE k='folded_hwm'").fetchone()
+            hwm = int(row[0]) if row else 0
+            top = c.execute("SELECT MAX(rowid) FROM records").fetchone()[0] or 0
+            fill = []
+            for rowid, content in c.execute(
+                    f"SELECT rowid, content FROM records WHERE rowid > ? AND folded IS NULL "  # nosec B608
+                    f"AND {_MAY_FOLD}", (hwm,)):
+                folded = textnorm.fts_folded(content)
+                if folded is not None:
+                    fill.append((folded, rowid))
+            # the trigger re-indexes each filled row in fts
+            c.executemany("UPDATE records SET folded=? WHERE rowid=?", fill)
+            c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('folded_hwm',?)", (str(max(top, hwm)),))
+        self._folded_hwm = max(top, hwm)
 
     def attach_lexical(self, lexical) -> None:
         self.lexical = lexical
@@ -480,6 +586,7 @@ class NamespaceIndex:
                 pass
         with self._lock:
             self.flush()
+            self._note_folded_hwm()
             self._closed = True
             self._con.close()
         with self._reader_lock:
@@ -494,6 +601,19 @@ class NamespaceIndex:
                 c.close()
             except Exception:
                 pass
+
+    def _note_folded_hwm(self) -> None:
+        """(index lock held) Every row up to MAX(rowid) was written by this
+        build (folded with it) or checked at open: move the folded_hwm mark
+        there, so the next open does not read them again."""
+        try:
+            top = self._con.execute("SELECT MAX(rowid) FROM records").fetchone()[0] or 0
+            if top > getattr(self, "_folded_hwm", 0):
+                self._con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('folded_hwm',?)", (str(top),))
+                self._con.commit()
+                self._folded_hwm = top
+        except sqlite3.Error:
+            pass  # a missed move costs the next open one read of these rows
 
     # ------------------------------------------------------------------ writes
 
@@ -526,8 +646,8 @@ class NamespaceIndex:
                     c.execute(
                         """INSERT INTO records(rowid,id,kind,content,scope_org,scope_agent,scope_user,scope_session,
                              source,actor_id,prov_session,lineage,extractor,t_event,t_ingested,valid_from,
-                             invalidated_at,superseded_by,entity_keys,embedding_version,meta,quarantined,deleted)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                             invalidated_at,superseded_by,entity_keys,embedding_version,meta,quarantined,deleted,folded)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                            ON CONFLICT(id) DO UPDATE SET
                              kind=excluded.kind, content=excluded.content,
                              scope_org=excluded.scope_org, scope_agent=excluded.scope_agent,
@@ -538,7 +658,7 @@ class NamespaceIndex:
                              valid_from=excluded.valid_from, invalidated_at=excluded.invalidated_at,
                              superseded_by=excluded.superseded_by, entity_keys=excluded.entity_keys,
                              embedding_version=excluded.embedding_version, meta=excluded.meta,
-                             quarantined=excluded.quarantined, deleted=excluded.deleted""",
+                             quarantined=excluded.quarantined, deleted=excluded.deleted, folded=excluded.folded""",
                         (
                             rowid, rec.id, rec.kind, rec.content,
                             rec.scope.org, rec.scope.agent, rec.scope.user, rec.scope.session,
@@ -549,6 +669,7 @@ class NamespaceIndex:
                             rec.time.invalidated_at, rec.time.superseded_by,
                             json.dumps(rec.entity_keys), rec.embedding_version,
                             json.dumps(rec.meta), int(quarantined.get(rec.id, False)), int(rec.deleted),
+                            textnorm.fts_folded(rec.content),
                         ),
                     )
                     if rowid is not None:
@@ -1077,7 +1198,9 @@ class NamespaceIndex:
         """Row removals for a hard delete, no commit (shared by the single-id
         path and apply_ops_batch)."""
         # fts is external-content with triggers: deleting the record row
-        # removes its index entry, so touching fts here would double-delete
+        # removes its index entry (both columns: content and the derived
+        # folded, which is part of the row), so touching fts here would
+        # double-delete
         c.execute("DELETE FROM vectors WHERE id=?", (record_id,))
         c.execute(
             "DELETE FROM entity_segments WHERE entity_key IN "
@@ -2152,8 +2275,9 @@ class NamespaceIndex:
         """Entity lane: records whose entity-key segments match query tokens.
         Exact btree lookups on the segments table - O(tokens x log E + matches).
 
-        Tokens are normalized to the SEGMENT alphabet ([a-z0-9_-], matching
-        normalize_entity_key + dot-splitting). Raw whitespace-splits carry
+        Tokens are normalized to the SEGMENT alphabet (folded letters and
+        digits, _ and -, matching normalize_entity_key + dot-splitting: "Москва"
+        finds the segment москва). Raw whitespace-splits carry
         punctuation ("acme?", "editor,") that matched no segment and silently
         zeroed the whole lane on most real queries - masked by BM25/vector
         still finding the record."""
@@ -2162,7 +2286,7 @@ class NamespaceIndex:
         toks: list[str] = []
         seen_toks: set[str] = set()
         for t in tokens[:8]:
-            t = _SEG_CHARS.sub("", t.strip().lower())
+            t = _SEG_CHARS.sub("", textnorm.fold(t.strip()))
             if len(t) >= 3 and t not in seen_toks:
                 seen_toks.add(t)
                 toks.append(t)
@@ -2348,16 +2472,48 @@ _FTS_STOPWORDS = frozenset(
 )
 
 
+# the most distinct terms a query keeps from its folded tokens (_fts_escape)
+MAX_FOLDED_TERMS = 64
+
+
 def _fts_escape(query: str) -> str:
     """Quoted-term FTS5 expression. Recall strategy lives in search_bm25:
-    this only produces clean terms (stopwords dropped, hostile chars stripped)."""
+    this only produces clean terms (stopwords dropped, hostile chars stripped).
+
+    A token with a non-ASCII letter or digit, or CJK punctuation, is folded
+    and segmented as the index does it (textnorm.split(textnorm.fold(tok))):
+    Ｇｏｏｇｌｅ is google, Москва is москва, and a CJK run becomes its
+    bigrams - which match the fts `folded` column, or a term the content
+    column already holds whole - while CJK punctuation separates, so
+    東京、大阪 never makes the bigram 京大. Folding comes before the cleaning
+    below, so a full-width ＂ that NFKC makes a quote is stripped too, and
+    a bigram holds only CJK letters: nothing can reach FTS5 as syntax.
+    Every other token (all ASCII text) is cleaned as before."""
     words = []
+    folded = []  # the distinct terms that came from a folded token
     seen: set[str] = set()
     for tok in query.replace('"', " ").split():
-        tok = "".join(ch for ch in tok.lower() if ch.isalnum() or ch in "_-")
-        if tok and tok not in _FTS_STOPWORDS and tok not in seen:
-            seen.add(tok)
-            words.append(tok)
+        fold = textnorm.needs_fold(tok)
+        parts = textnorm.split(textnorm.fold(tok)) if fold else (tok,)
+        for part in parts:
+            if fold:
+                # already folded: lower() again would undo casefold where they
+                # differ (Cherokee casefolds to its capitals)
+                if not textnorm.is_cjk_term(part):
+                    part = "".join(ch for ch in part if ch.isalnum() or ch in "_-")
+            else:
+                part = "".join(ch for ch in part.lower() if ch.isalnum() or ch in "_-")
+            if part and part not in _FTS_STOPWORDS and part not in seen:
+                seen.add(part)
+                words.append(part)
+                if fold:
+                    folded.append(part)
+    if len(folded) > MAX_FOLDED_TERMS:
+        # a CJK query of N characters is N-1 bigrams: 50,000 characters were
+        # 50,000 OR terms (26 s on FTS5). Keep MAX_FOLDED_TERMS of them, spread
+        # over the whole query; all-ASCII terms are not capped (as before)
+        drop = set(folded) - set(textnorm.spread(folded, MAX_FOLDED_TERMS))
+        words = [w for w in words if w not in drop]
     return " ".join(words)
 
 
