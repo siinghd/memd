@@ -1,8 +1,8 @@
 # Changelog
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-This changelog is the project's engineering record: each fix says what was
-wrong, how it showed, and the numbers before and after where it has them.
+This changelog is the technical record of the project. Each fix tells what was
+wrong and how it showed. It also gives the numbers before and after, when they exist.
 
 ## [Unreleased]
 
@@ -140,8 +140,8 @@ wrong, how it showed, and the numbers before and after where it has them.
   "Yesterday by the Thames, Anna proposed" still get a date.
 
 ### Changed
-- **The documentation is closer to ASD-STE100.** Long sentences are split
-  and most passive sentences are now active. The STE checker reports 101
+- **The documentation is closer to ASD-STE100.** We split long sentences
+  and made most passive sentences active. The STE checker reports 101
   findings, against 403 before.
 
 ## [0.5.2] - 2026-10-09
