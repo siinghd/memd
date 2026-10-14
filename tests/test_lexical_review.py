@@ -178,17 +178,22 @@ def test_backends_agree_on_words_glued_to_cjk(tmp_path):
     from tests.test_text_folding import _lane
 
     docs = ["COVID-19疫情很严重", "Wi-Fi密码是多少", "e-mail 地址", "Москва-Сити is big", "東京-大阪 線",
-            "naïve approach", "Café au lait", "The Straße is closed", "x-ray検査", "abc_def東京"]
+            "naïve approach", "Café au lait", "The Straße is closed", "x-ray検査", "abc_def東京",
+            "Cafe\u0301 noir (decomposed)", "ᏣᎳᎩ ᎦᏬᏂᎯᏍᏗ"]
     m = _mem(tmp_path / "d", "tantivy")
     try:
         m.add_events([{"content": c, "user_id": "u"} for c in docs])
         _settle(m, "tantivy")
         for q in ["COVID-19", "covid 19", "wi-fi", "wifi", "e-mail", "москва-сити", "東京-大阪", "x-ray",
-                  "ray", "abc_def", "def", "café", "strasse", "naïve"]:
+                  "ray", "abc_def", "def", "café", "cafe", "noir", "strasse", "naïve", "ᏣᎳᎩ", "ꮳꮃꭹ"]:
             expr = " OR ".join(f'"{w}"' for w in _fts_escape(q).split())
             want = sorted(h.record.content for h in m.ns.index._fts5_bm25(expr, F, 50))
             got = sorted(_lane(m, "tantivy", q, limit=50))
             assert got == want, q
+        # a decomposed é (NFD) is composed: café finds both forms, cafe neither
+        assert len(_lane(m, "tantivy", "café", limit=50)) == 2
+        assert _lane(m, "tantivy", "cafe", limit=50) == []
+        assert _lane(m, "tantivy", "ᏣᎳᎩ", limit=50) == ["ᏣᎳᎩ ᎦᏬᏂᎯᏍᏗ"]
     finally:
         m.close()
 

@@ -77,18 +77,26 @@ _ANY = re.compile(f"[{_LETTERS}{_PUNCT}]")
 _RUN = re.compile(f"[{_LETTERS}]+")
 # a CJK run (group 1) or one CJK separator
 _SEG = re.compile(f"([{_LETTERS}]+)|[{_PUNCT}]")
-# a token that is folded and segmented: one with CJK punctuation or a
-# non-ASCII letter or digit (\w that is not ASCII)
-_NEEDS_FOLD = re.compile(rf"[{_PUNCT}]|(?![\x00-\x7f])\w")
+# combining marks: in decomposed (NFD) text "café" is "cafe" and U+0301,
+# which NFKC composes again
+_MARKS = "\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f\u3099\u309a"
+# a token that is folded and segmented: one with CJK punctuation, a combining
+# mark, or a non-ASCII letter or digit (\w that is not ASCII)
+_NEEDS_FOLD = re.compile(rf"[{_PUNCT}{_MARKS}]|(?![\x00-\x7f])\w")
 # a word of any script, for the hash embedder and dedup: letters and digits,
 # not _ and not a CJK letter (a CJK run gives its bigrams instead)
 _WORDS = re.compile(rf"(?:(?![{_LETTERS}])[^\W_])+")
 _ASCII_WORDS = re.compile(r"[a-z0-9]+")
 # what splits the text between CJK runs: anything but a letter, digit, _ or -
 _NONWORD = re.compile(r"[^\w-]+")
-# a token of FTS5's `ascii` tokenizer: it splits on every ASCII character but
-# [0-9A-Za-z], and every non-ASCII character is a token character to it
-_TOKEN = re.compile(r"[0-9A-Za-z\x80-\U0010ffff]+")
+# a compound of FTS5 `ascii` tokens: the tokenizer splits on every ASCII
+# character but [0-9A-Za-z] (every non-ASCII character is a token character
+# to it), and a query term such as "covid-19" is a phrase of the tokens that
+# - or _ joins, so a compound keeps those joins: "COVID-19疫情" is one
+_COMPOUND = re.compile(r"[0-9A-Za-z\x80-\U0010ffff]+(?:[-_]+[0-9A-Za-z\x80-\U0010ffff]+)*")
+# the folded terms of a record are at most this many times its UTF-8 size:
+# NFKC can expand a character up to 18 times ("ﷺ"), CJK bigrams take ~2.3
+FOLD_BUDGET = 4
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
@@ -103,7 +111,7 @@ def fold(text: str) -> str:
 
 def needs_fold(token: str) -> bool:
     """Whether a token is folded and segmented: it holds a non-ASCII letter
-    or digit, or CJK punctuation. ASCII is answered without the regex (19 ns
+    or digit, a combining mark, or CJK punctuation. ASCII is answered without the regex (19 ns
     against microseconds): this runs on every write and every query term."""
     return not token.isascii() and _NEEDS_FOLD.search(token) is not None
 
@@ -151,13 +159,35 @@ def split(text: str) -> list[str]:
     pos = 0
     for m in _SEG.finditer(text):
         if m.start() > pos:
-            out += [w for w in _NONWORD.split(text[pos:m.start()]) if w]
+            out += [w for w in _NONWORD.split(text[pos:m.start()]) if w.strip("-_")]
         if m.group(1):
             out += bigrams(m.group(1))
         pos = m.end()
     if pos < len(text):
-        out += [w for w in _NONWORD.split(text[pos:]) if w]
+        out += [w for w in _NONWORD.split(text[pos:]) if w.strip("-_")]
     return out
+
+
+def spread(items: list, k: int) -> list:
+    """`k` of `items`, spread evenly from the first to the last, in order
+    (all of them if there are no more than k). Deterministic."""
+    n = len(items)
+    if n <= k:
+        return list(items)
+    return [items[i * (n - 1) // (k - 1)] for i in range(k)]
+
+
+def _utf8_len(s: str) -> int:
+    return len(s.encode("utf-8", "surrogatepass"))
+
+
+def _pieces(compound: str) -> list[str] | None:
+    """split(fold(compound)) for a compound that needs_fold(), or None: it
+    needs no fold, or its terms are the content column's own term."""
+    if not needs_fold(compound):
+        return None
+    pieces = split(fold(compound))
+    return None if pieces == [compound.translate(_ASCII_LOWER)] else pieces
 
 
 def fts_folded(content: str) -> str | None:
@@ -167,33 +197,56 @@ def fts_folded(content: str) -> str | None:
     The content column indexes each `ascii` token whole and lowercases only
     its ASCII letters: "Москва", "Ｇｏｏｇｌｅで働いています" or
     "東京タワーに行きました。" is one term that no query term matches. For
-    each token that needs_fold(), this column holds split(fold(token)): the
-    folded words and CJK bigrams that the content column misses ("москва",
-    "google で働 働い ..."). A token whose terms are just the content
+    each compound (_COMPOUND) that needs_fold(), this column holds
+    split(fold(compound)): the folded words and CJK bigrams that the content
+    column misses ("москва", "google で働 働い ..."), and the ASCII parts
+    that - or _ joins to them ("covid-19 疫情 ...": the phrase covid 19 is
+    then in one column). A compound whose terms are just the content
     column's own term (москва, café, 東京, 猫) is not repeated here: it
-    would count twice in bm25."""
+    would count twice in bm25. The column is at most FOLD_BUDGET times the
+    size of the content, cut between two terms."""
     if content.isascii():
         return None
+    budget = FOLD_BUDGET * _utf8_len(content)
+    used = 0
     out: list[str] = []
-    for tok in _TOKEN.findall(content):
-        if not needs_fold(tok):
-            continue
-        pieces = split(fold(tok))
-        if pieces == [tok.translate(_ASCII_LOWER)]:
-            continue
-        out += pieces
+    for comp in _COMPOUND.findall(content):
+        for p in _pieces(comp) or ():
+            used += _utf8_len(p) + 1
+            if used > budget:
+                return " ".join(out) or None
+            out.append(p)
     return " ".join(out) or None
 
 
-def _fold_token(m: re.Match) -> str:
-    tok = m.group()
-    return f" {' '.join(split(fold(tok)))} " if needs_fold(tok) else tok
-
-
 def tantivy_text(content: str) -> str:
-    """`content` with each token that needs_fold() replaced by
-    split(fold(token)): the text the tantivy accelerator indexes, so its
-    tokenizer sees the terms FTS5 indexes. Unchanged when no token needs it."""
+    """`content` with each compound that needs_fold() replaced by
+    split(fold(compound)): the text the tantivy accelerator indexes, so its
+    tokenizer sees the terms FTS5 indexes. The replacements stop where
+    fts_folded() stops (the same budget, the same terms); a compound past
+    that point stays as it is. Unchanged when no compound needs a fold."""
     if content.isascii():
         return content
-    return _TOKEN.sub(_fold_token, content)
+    budget = FOLD_BUDGET * _utf8_len(content)
+    used = 0
+    out: list[str] = []
+    pos = 0
+    for m in _COMPOUND.finditer(content):
+        comp = m.group()
+        if not needs_fold(comp):
+            continue
+        out.append(content[pos:m.start()])
+        pos = m.end()
+        pieces = split(fold(comp))
+        if pieces == [comp.translate(_ASCII_LOWER)]:
+            out.append(f" {pieces[0]} ")  # the content column's own term: no budget
+            continue
+        kept = []
+        for p in pieces:
+            if used <= budget:
+                used += _utf8_len(p) + 1
+                if used <= budget:
+                    kept.append(p)
+        out.append(f" {' '.join(kept)} " if len(kept) == len(pieces) else f" {' '.join(kept)} {comp} ")
+    out.append(content[pos:])
+    return "".join(out)

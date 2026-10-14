@@ -1474,7 +1474,9 @@ class Memory:
             return query[:80]
         import hashlib
 
-        return "q:" + hashlib.sha256(query.encode()).hexdigest()[:12]
+        # surrogatepass: a lone surrogate (JSON lets "\ud800" through) is not
+        # UTF-8, and plain encode() made search() raise UnicodeEncodeError
+        return "q:" + hashlib.sha256(query.encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
     def search(
         self,

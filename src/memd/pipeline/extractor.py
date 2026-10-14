@@ -91,7 +91,12 @@ def normalize_entity_key(key: str) -> str:
 
 
 def slug(s: str, max_len: int = 40) -> str:
-    s = re.sub(r"[^a-z0-9]+", "_", s.strip().lower()).strip("_")
+    """`s` folded (NFKC, casefold) as a key part: letters and digits of any
+    script, every other run of characters one "_". All-ASCII text gives what
+    it always gave ("Vim/Neovim!!" -> "vim_neovim"). It kept only [a-z0-9],
+    so "I prefer чай" and "I prefer 寿司" both had the key user.pref. and
+    superseded each other."""
+    s = re.sub(r"[\W_]+", "_", textnorm.fold(s.strip())).strip("_")
     return s[:max_len]
 
 
