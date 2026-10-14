@@ -292,7 +292,13 @@ def embed_order(batch: dict[str, str], max_chars: int) -> tuple[list[str], list[
     return [rid for rid, _ in items], [t for _, t in items]
 
 
-def _guard_input(content: str, meta: dict[str, Any] | None) -> None:
+def _guard_input(content: str, meta: dict[str, Any] | None, **fields: Any) -> None:
+    """Engine-boundary checks of a write, before anything is logged. Every
+    stored string - the content, the meta keys and values, and `fields`
+    (ids, scope, entity keys) - must be valid Unicode: a lone surrogate
+    made the WAL unreplayable (see storage.engine._require_unicode_records,
+    the backstop for the paths that do not come through here)."""
+    textnorm.require_unicode({"content": content, "meta": meta, **fields}, "")
     if len(content.encode("utf-8", errors="replace")) > MAX_CONTENT_BYTES:
         raise ValueError(f"content exceeds {MAX_CONTENT_BYTES} byte cap")
     if meta:
@@ -1114,7 +1120,9 @@ class Memory:
                             source=source, actor_id=actor_id, t_event=t_event,
                             meta=meta, namespace=namespace)
         self._writable("add")
-        _guard_input(content, meta)
+        _guard_input(content, meta, session_id=session_id, user_id=user_id, agent_id=agent_id,
+                     org_id=org_id, role=role, kind=kind, actor_id=actor_id,
+                     source=source if isinstance(source, str) else None)
         _guard_kind(kind)
         run = self._forward(namespace, "add", lambda: dict(
             content=content, session_id=session_id, user_id=user_id, agent_id=agent_id,
@@ -1178,6 +1186,8 @@ class Memory:
         self._writable("add_events")
         if len(events) > MAX_BATCH_EVENTS:
             raise ValueError(f"batch exceeds {MAX_BATCH_EVENTS} events; split the call")
+        for i, e in enumerate(events):
+            textnorm.require_unicode(e, f"events[{i}]")
         run = self._forward(namespace, "add_events", lambda: {"events": [
             dict(e, source=_source_name(e["source"])) if isinstance(e, dict) and "source" in e else e
             for e in events]}, n_ids=len(events))
@@ -1266,7 +1276,9 @@ class Memory:
                                  actor_id=actor_id, t_event=t_event,
                                  valid_from=valid_from, namespace=namespace)
         self._writable("remember")
-        _guard_input(content, None)
+        _guard_input(content, None, kind=kind, entity_keys=entity_keys, session_id=session_id,
+                     user_id=user_id, agent_id=agent_id, org_id=org_id, actor_id=actor_id,
+                     source=source if isinstance(source, str) else None)
         _guard_kind(kind)
         run = self._forward(namespace, "remember", lambda: dict(
             content=content, kind=kind, entity_keys=entity_keys, session_id=session_id,

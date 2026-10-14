@@ -97,7 +97,40 @@ _COMPOUND = re.compile(r"[0-9A-Za-z\x80-\U0010ffff]+(?:[-_]+[0-9A-Za-z\x80-\U001
 # the folded terms of a record are at most this many times its UTF-8 size:
 # NFKC can expand a character up to 18 times ("ﷺ"), CJK bigrams take ~2.3
 FOLD_BUDGET = 4
+# one FTS5 `ascii` token (a compound is one or more of them)
+_ATOKEN = re.compile(r"[0-9A-Za-z\x80-\U0010ffff]+")
+# a code point that UTF-8 cannot hold: half of a UTF-16 surrogate pair
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def lone_surrogate(s: str) -> int:
+    """The index of the first lone surrogate in `s`, or -1. A lone surrogate
+    is half of a UTF-16 pair (JSON's "\\ud83d" escape without its partner):
+    it is not valid Unicode, and UTF-8 - SQLite, the logs - cannot hold it."""
+    if s.isascii():
+        return -1
+    m = _LONE_SURROGATE.search(s)
+    return m.start() if m else -1
+
+
+def require_unicode(value, field: str) -> None:
+    """Raise ValueError when a string in `value` (a str, or the dicts and
+    lists that hold one, keys included) has a lone surrogate. The message
+    names the field ("meta.tag", "events[2].content") and the index."""
+    if isinstance(value, str):
+        i = lone_surrogate(value)
+        if i >= 0:
+            raise ValueError(f"field {field!r} has a lone surrogate at index {i}; send valid Unicode")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str) and lone_surrogate(k) >= 0:
+                raise ValueError(f"field {field!r} has a lone surrogate at index {lone_surrogate(k)} "
+                                 f"of one of its keys; send valid Unicode")
+            require_unicode(v, f"{field}.{k}" if field else str(k))
+    elif isinstance(value, (list, tuple)):
+        for i, v in enumerate(value):
+            require_unicode(v, f"{field}[{i}]")
 
 
 def fold(text: str) -> str:
@@ -201,10 +234,12 @@ def fts_folded(content: str) -> str | None:
     split(fold(compound)): the folded words and CJK bigrams that the content
     column misses ("москва", "google で働 働い ..."), and the ASCII parts
     that - or _ joins to them ("covid-19 疫情 ...": the phrase covid 19 is
-    then in one column). A compound whose terms are just the content
-    column's own term (москва, café, 東京, 猫) is not repeated here: it
-    would count twice in bm25. The column is at most FOLD_BUDGET times the
-    size of the content, cut between two terms."""
+    then in one column). Those ASCII parts are in both columns, so they
+    count twice in bm25 ("covid" in "COVID-19疫情": once in content, once
+    here). A compound whose terms are just the content column's own term
+    (москва, café, 東京, 猫) is not repeated here: it would count twice too.
+    The column is at most FOLD_BUDGET times the size of the content, cut
+    between two terms."""
     if content.isascii():
         return None
     budget = FOLD_BUDGET * _utf8_len(content)
@@ -223,8 +258,10 @@ def tantivy_text(content: str) -> str:
     """`content` with each compound that needs_fold() replaced by
     split(fold(compound)): the text the tantivy accelerator indexes, so its
     tokenizer sees the terms FTS5 indexes. The replacements stop where
-    fts_folded() stops (the same budget, the same terms); a compound past
-    that point stays as it is. Unchanged when no compound needs a fold."""
+    fts_folded() stops (the same budget, the same terms). Past that point a
+    compound keeps only the terms that FTS5's content column holds for it
+    and a query can match: its ASCII tokens, and a token that is its own
+    folded term. Unchanged when no compound needs a fold."""
     if content.isascii():
         return content
     budget = FOLD_BUDGET * _utf8_len(content)
@@ -247,6 +284,9 @@ def tantivy_text(content: str) -> str:
                 used += _utf8_len(p) + 1
                 if used <= budget:
                     kept.append(p)
-        out.append(f" {' '.join(kept)} " if len(kept) == len(pieces) else f" {' '.join(kept)} {comp} ")
+        if len(kept) < len(pieces):  # cut by the budget: as FTS5 holds it
+            kept += [t for t in _ATOKEN.findall(comp)
+                     if t.isascii() or split(fold(t)) == [t.translate(_ASCII_LOWER)]]
+        out.append(f" {' '.join(kept)} ")
     out.append(content[pos:])
     return "".join(out)

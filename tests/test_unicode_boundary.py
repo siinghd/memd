@@ -105,8 +105,14 @@ def test_a_bad_record_already_in_the_log_is_skipped_at_replay(tmp_path, monkeypa
         m.ns.append([rec])
     except Exception:
         pass
+    path = m.ns.index.path
     m.close()
     monkeypatch.undo()
+    import os
+
+    for suffix in ("", "-wal", "-shm"):   # no local index: the open replays the log
+        if os.path.exists(path + suffix):
+            os.unlink(path + suffix)
     before = _counter("memd_replay_records_skipped_total", reason="lone_surrogate")
     with caplog.at_level(logging.ERROR):
         m = _mem(root)

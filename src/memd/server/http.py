@@ -20,6 +20,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
+from memd.core import textnorm
 from memd.core.schema import Kind
 from memd.engine.memory import (
     DEFAULT_BUDGET_TOKENS,
@@ -190,29 +191,28 @@ class ApiError(HTTPException):
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
-def _no_lone_surrogates(v: Any) -> Any:
-    """`v` (a decoded JSON value) with each lone surrogate replaced by
-    U+FFFD, as a UTF-8 decoder does. The request models (pydantic) reject
-    such a string, and the error response itself then failed to encode:
-    a search with one in its query got a 400 that named a codec."""
-    if isinstance(v, str):
-        return _LONE_SURROGATE.sub("\ufffd", v) if _LONE_SURROGATE.search(v) else v
-    if isinstance(v, list):
-        return [_no_lone_surrogates(x) for x in v]
-    if isinstance(v, dict):
-        return {_no_lone_surrogates(k): _no_lone_surrogates(x) for k, x in v.items()}
-    return v
-
-
 class _UnicodeSafeRequest(Request):
     async def json(self) -> Any:
+        """The JSON body, checked for lone surrogates BEFORE the request
+        models see it: pydantic refused the string, and the error response
+        itself then failed to encode (a 400 that named a codec). In a query
+        (`query`: search, find_ids, forget) a lone surrogate reads as U+FFFD,
+        as a UTF-8 decoder reads it: a query is never stored. In any other
+        field - stored text, ids, keys - it is a 400 that names the field."""
         if not hasattr(self, "_json"):
-            self._json = _no_lone_surrogates(json.loads(await self.body()))
+            body = json.loads(await self.body())
+            if isinstance(body, dict) and isinstance(body.get("query"), str):
+                body["query"] = _LONE_SURROGATE.sub("\ufffd", body["query"])
+            try:
+                textnorm.require_unicode(body, "")
+            except ValueError as ex:
+                raise HTTPException(400, str(ex)) from None
+            self._json = body
         return self._json
 
 
 class _UnicodeSafeRoute(APIRoute):
-    """Every route reads its JSON body through _no_lone_surrogates."""
+    """Every route reads its JSON body through _UnicodeSafeRequest."""
 
     def get_route_handler(self):
         handler = super().get_route_handler()
