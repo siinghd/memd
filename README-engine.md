@@ -1007,7 +1007,13 @@ an env key off.
   words. memd selects them evenly over the query. A word can hold a
   character that is not ASCII and not a letter, a digit or a mark (such as
   ’ or €). tantivy splits the word at that character, but FTS5 does not.
-  Thus only tantivy finds "Alice’s" for the query "alice".
+  Thus only tantivy finds "Alice’s" for the query "alice". Also, only
+  tantivy finds a phrase that crosses a plain word and a folded word
+  ("COVID 19疫情" for "covid-19").
+- **Text that is not valid Unicode.** memd refuses a lone surrogate (half
+  of a UTF-16 pair) in a stored string, before the durable append. The
+  `ValueError` (HTTP: 400) names the field and the index. In a query, memd
+  reads a lone surrogate as U+FFFD.
 - **CJK text (Chinese, Japanese, Korean).** Both bm25 backends split a run
   of CJK characters into terms of two characters (bigrams), as Lucene's
   CJKAnalyzer does: "東京タワー" gives 東京, 京タ, タワ and ワー. A run of

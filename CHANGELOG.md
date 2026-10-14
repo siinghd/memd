@@ -19,18 +19,27 @@ wrong, how it showed, and the numbers before and after where it has them.
   - Both backends and the hash embedder fold the width of text first
     (NFKC): "Google" finds "Ｇｏｏｇｌｅ", and "カタカナ" finds "ｶﾀｶﾅ". NFKC
     also composes decomposed text: "café" finds "cafe" with U+0301.
-  - Both backends give the same result set for a query, with one exception.
-    A word can hold a character that is not ASCII and not a letter, a digit
-    or a mark (’, € or a byte order mark). tantivy splits the word
-    at that character, but FTS5 does not. Thus only tantivy finds "Alice’s"
-    for the query "alice". The bm25 scores of the two backends are not the
-    same.
+  - Both backends give the same result set for a query, except in two
+    cases. These are all the differences that we know:
+    - A word can hold a character that is not ASCII and not a letter, a
+      digit or a mark (’, € or a byte order mark). tantivy splits the word
+      at that character, but FTS5 does not. Thus only tantivy finds
+      "Alice’s" for the query "alice".
+    - A phrase query can cross a plain word and a folded word. Then only
+      tantivy finds it, because FTS5 holds the two parts in different
+      columns. Thus only tantivy finds "COVID 19疫情" for "covid-19".
+
+    Past the size limit (see below), tantivy keeps only the terms that FTS5
+    holds, so this limit makes no difference. The bm25 scores of the two
+    backends are not the same.
   - FTS5 reads the bigrams and the folded words (see Fixed) from a new
     column of the record row, `records.folded`. The column is NULL when the
     text has no word to fold. The column also holds the ASCII parts that
     "-" or "_" joins to such a word. Thus FTS5 finds "COVID-19疫情" for the
-    query "COVID-19". A hard delete removes the column with the row, and the
-    purge scrub removes its terms from the file.
+    query "COVID-19". These ASCII parts are in both columns, so they count
+    two times in bm25 ("covid" in "COVID-19疫情"). A hard delete removes the
+    column with the row, and the purge scrub removes its terms from the
+    file.
   - The folded terms of a record are at most 4 times its size (NFKC can
     expand one character to 18). On a synthetic corpus of 10,000 short CJK
     records, the index file grew from 12.8 MB to 18.6 MB. The column added
@@ -106,11 +115,24 @@ wrong, how it showed, and the numbers before and after where it has them.
   both got the key `user.pref.`, and each new preference superseded the
   last one. Now they get `user.pref.чай` and `user.pref.寿司`. An ASCII key
   does not change.
-- **A search with a lone surrogate in its query works.** A lone surrogate
-  (the JSON escape `\ud800` without its pair) is not valid Unicode.
-  `search()` raised `UnicodeEncodeError`, and the HTTP search returned a
-  400 error that named a codec. Now `search()` works, and the server reads
-  a lone surrogate in a JSON string as U+FFFD.
+- **A lone surrogate no longer makes a namespace fail to open.** A lone
+  surrogate (the JSON escape `\ud83d` without its pair) is not valid
+  Unicode, and UTF-8 cannot hold it. `add_events()` wrote such a record
+  into the WAL, and then the index step raised `UnicodeEncodeError`. Each
+  open raised it again in the replay, so the namespace did not open.
+  - Now each write path refuses a lone surrogate in a stored string
+    before the durable append. The string can be the content, an id, a
+    scope id, a session id, an entity key, or a key or value of `meta`. The
+    `ValueError` names the field and the index, for example `field
+    'content' has a lone surrogate at index 11; send valid Unicode`. The
+    HTTP server returns 400 with the same message.
+  - If a log already holds such a record (from an older version), memd
+    does not put it in the index. memd logs an error, adds it to
+    `memd_replay_records_skipped_total`, and opens the namespace. The log
+    keeps the record, and an export still holds it.
+  - In a query (search, find_ids, forget), memd reads a lone surrogate as
+    U+FFFD. Before, `search()` raised `UnicodeEncodeError`, and the HTTP
+    search returned a 400 error that named a codec.
 - **The date resolver leaves a title at a sentence start alone.** With
   `pack_resolve_dates` on, "Yesterday by the Beatles is my favourite song"
   and "Next Friday is a movie" got a date. Now the resolver does not
