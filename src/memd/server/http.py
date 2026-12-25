@@ -19,11 +19,14 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
-from memd.core import jsonfinite, textnorm
+from memd.core import jsonsafe
 from memd.core.schema import Kind
 from memd.engine.memory import (
     DEFAULT_BUDGET_TOKENS,
@@ -203,11 +206,27 @@ class ApiError(HTTPException):
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
+# a JSON body up to this size is parsed on the event loop (about a millisecond)
+PARSE_INLINE_BYTES = 64 * 1024
+
+
+def _parse_json(raw: bytes) -> Any:
+    """See _SafeRequest.json."""
+    body = json.loads(raw)
+    if isinstance(body, dict) and isinstance(body.get("query"), str):
+        body["query"] = _LONE_SURROGATE.sub("\ufffd", body["query"])
+    try:
+        jsonsafe.require_json_safe(body)
+    except ValueError as ex:
+        raise HTTPException(400, str(ex)) from None
+    return body
+
+
 class _SafeRequest(Request):
     async def stream(self):
         """The body, counted as it is READ (body() and json() read through
         here): a chunked request has no Content-Length for the check in
-        instrument_requests, and the body is read before the key is checked,
+        _Instrument, and the body is read before the key is checked,
         so any client could fill the server's memory."""
         n = 0
         async for chunk in super().stream():
@@ -227,17 +246,14 @@ class _SafeRequest(Request):
 
         So is NaN or an infinity (1e999 parses as one): Python's parser takes
         them, but JSON cannot hold them, so the stored record could not be
-        served by id."""
+        served by id.
+
+        A large body is parsed on a thread: this runs before the key is
+        checked, and the event loop also answers /health."""
         if not hasattr(self, "_json"):
-            body = json.loads(await self.body())
-            if isinstance(body, dict) and isinstance(body.get("query"), str):
-                body["query"] = _LONE_SURROGATE.sub("\ufffd", body["query"])
-            try:
-                textnorm.require_unicode(body, "")
-                jsonfinite.require_finite(body, "")
-            except ValueError as ex:
-                raise HTTPException(400, str(ex)) from None
-            self._json = body
+            raw = await self.body()
+            self._json = (await run_in_threadpool(_parse_json, raw) if len(raw) > PARSE_INLINE_BYTES
+                          else _parse_json(raw))
         return self._json
 
 
@@ -258,6 +274,81 @@ def _error(status: int, detail: Any, code: str | None = None,
     if extra:
         content.update({k: v for k, v in extra.items() if k not in content})
     return JSONResponse(status_code=status, headers=headers, content=content)
+
+
+class _Instrument:
+    """The request metrics, the declared-size check and the answers to
+    unhandled errors. Pure ASGI, not @app.middleware("http"): that one ends
+    the body normally when the app fails after the response start, so a cut
+    export looked like a complete one."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        # bucket paths: /v1/ns/{ns}/memories/{id} -> /v1/ns/:ns/memories/:id
+        # (label cardinality guard - see _route_label)
+        route_label = _route_label(scope["path"])
+        method_label = _method_label(scope["method"])
+        cl = Headers(scope=scope).get("content-length")
+        if cl and cl.isdigit() and int(cl) > MAX_BODY_BYTES:
+            METRICS.inc("memd_oversized_requests_total", route=route_label)
+            return await _error(413, "request body too large")(scope, receive, send)
+        t0 = time.monotonic()
+        started = False
+
+        def observe():
+            METRICS.observe("memd_http_request_ms", (time.monotonic() - t0) * 1000,
+                            help="HTTP request duration (ms)", route=route_label, method=method_label)
+
+        async def send_metered(msg):
+            nonlocal started
+            if msg["type"] == "http.response.start":
+                started = True
+                observe()
+                METRICS.inc("memd_http_requests_total", route=route_label, method=method_label,
+                            status=str(msg["status"]))
+            await send(msg)
+
+        try:
+            return await self.app(scope, receive, send_metered)
+        except Exception as ex:
+            if started:
+                # The status is out. Leave the body unfinished and raise: the
+                # server then drops the connection, the one way left to tell
+                # the client that the response is not complete.
+                if not isinstance(ex, ClientDisconnect):
+                    cause = ex
+                    # starlette wraps an error that has a handler, once per layer
+                    while type(cause) is RuntimeError and cause.__cause__ is not None:
+                        cause = cause.__cause__
+                    METRICS.inc("memd_http_truncated_responses_total", route=route_label,
+                                help="responses that failed after their start")
+                    _log.error("%s %s failed mid-response: %s", method_label, route_label,
+                               type(cause).__name__)
+                raise
+            response = self._answer(ex, route_label, method_label)
+        observe()
+        await response(scope, receive, send)
+
+    @staticmethod
+    def _answer(ex: Exception, route_label: str, method_label: str) -> JSONResponse:
+        if isinstance(ex, ValueError):
+            # engine-boundary guards (size caps, bad enum-ish values) are
+            # caller errors: 400 with the guard's message
+            METRICS.inc("memd_http_errors_total", route=route_label, method=method_label, kind="value")
+            return _error(400, str(ex))
+        if isinstance(ex, sqlite3.Error):
+            # lifecycle races surface as driver errors (namespace destroyed /
+            # index closed mid-request): clean 503, no internals leaked
+            METRICS.inc("memd_http_errors_total", route=route_label, method=method_label, kind="storage")
+            return _error(503, "namespace unavailable (destroyed or rebuilding)")
+        METRICS.inc("memd_http_errors_total", route=route_label, method=method_label)
+        # sanitized 500: tracebacks go to the server log, never the client
+        _log.error("internal error on %s %s", method_label, route_label, exc_info=ex)
+        return _error(500, "internal error")
 
 
 class _Unmetered:
@@ -499,40 +590,7 @@ def create_app(
 
     close_pool = ThreadPoolExecutor(CLOSE_THREADS, thread_name_prefix="memd-close")
 
-    @app.middleware("http")
-    async def instrument_requests(request: Request, call_next):
-        # bucket paths: /v1/ns/{ns}/memories/{id} -> /v1/ns/:ns/memories/:id
-        # (label cardinality guard - see _route_label)
-        route_label = _route_label(request.url.path)
-        method_label = _method_label(request.method)
-        cl = request.headers.get("content-length")
-        if cl and cl.isdigit() and int(cl) > MAX_BODY_BYTES:
-            METRICS.inc("memd_oversized_requests_total", route=route_label)
-            return _error(413, "request body too large")
-        t0 = time.monotonic()
-        try:
-            response = await call_next(request)
-        except ValueError as ex:
-            # engine-boundary guards (size caps, bad enum-ish values) are
-            # caller errors: 400 with the guard's message
-            METRICS.inc("memd_http_errors_total", route=route_label, method=method_label, kind="value")
-            return _error(400, str(ex))
-        except sqlite3.Error:
-            # lifecycle races surface as driver errors (namespace destroyed /
-            # index closed mid-request): clean 503, no internals leaked
-            METRICS.inc("memd_http_errors_total", route=route_label, method=method_label, kind="storage")
-            return _error(503, "namespace unavailable (destroyed or rebuilding)")
-        except Exception:
-            METRICS.inc("memd_http_errors_total", route=route_label, method=method_label)
-            # sanitized 500: tracebacks go to the server log, never the client
-            _log.exception("internal error on %s %s", method_label, route_label)
-            return _error(500, "internal error")
-        finally:
-            METRICS.observe("memd_http_request_ms", (time.monotonic() - t0) * 1000,
-                            help="HTTP request duration (ms)", route=route_label, method=method_label)
-        METRICS.inc("memd_http_requests_total", route=route_label, method=method_label,
-                    status=str(response.status_code))
-        return response
+    app.add_middleware(_Instrument)
 
     @app.exception_handler(NamespaceBusyError)
     async def namespace_busy_handler(request: Request, exc: NamespaceBusyError):
@@ -867,7 +925,7 @@ def create_app(
         if p.pinned_user and not p.scope_override and rec_scope.get("user") not in (None, p.pinned_user):
             raise HTTPException(404, "not found")
         # an earlier version could store a NaN, which no JSON response holds
-        return jsonfinite.finite_or_null(got)
+        return jsonsafe.finite_or_null(got)
 
     @app.delete("/v1/ns/{ns}/memories/{record_id}")
     def delete_memory(ns: str, record_id: str, hard: bool = False, p: Principal = Depends(auth)):

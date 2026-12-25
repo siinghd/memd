@@ -1,7 +1,13 @@
 """The REST boundary: body size, JSON numbers, time ranges, and a server that
 stays reachable while slow calls run."""
 import asyncio
+import contextlib
 import json
+import logging
+import os
+import sqlite3
+import subprocess
+import sys
 import threading
 import time
 
@@ -12,6 +18,7 @@ from fastapi.testclient import TestClient
 from memd import Memory
 from memd.metrics import METRICS
 from memd.server.http import create_app
+from memd.storage.engine import NamespaceBusyError, NamespaceStore
 
 MIB = 1024 * 1024
 
@@ -173,3 +180,137 @@ def test_slow_session_closes_do_not_stop_other_requests(server, monkeypatch):
         lambda c: c.get("/v1/ns/acme/stats", headers=headers))
     assert r.status_code == 200 and took < 1.5
     assert {d.status_code for d in done} == {200}, "closes past the limit wait, none is refused"
+
+
+# --------------------------------------------- the cost of the body checks
+
+def test_a_large_body_of_numbers_does_not_stall_the_server(server):
+    """The checks run before the key is known: one anonymous body under the
+    cap must not hold the event loop, which also answers /health."""
+    app, _, _ = server
+    body = b'{"events":[' + b"0," * 3_000_000 + b"0]}"
+    t0 = time.monotonic()
+    json.loads(body)
+    parse = time.monotonic() - t0
+    gaps = []
+
+    async def heartbeat():
+        while True:
+            t = time.monotonic()
+            await asyncio.sleep(0.01)
+            gaps.append(time.monotonic() - t)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t",
+                                     timeout=60) as c:
+            beat = asyncio.create_task(heartbeat())
+            r = await c.post("/v1/ns/acme/events", content=body,
+                             headers={"Content-Type": "application/json"})
+            beat.cancel()
+            return r
+
+    r = asyncio.run(run())
+    assert r.status_code == 401
+    # the parser itself holds the interpreter lock; nothing after it may
+    assert max(gaps) < 3 * parse + 0.5, f"stalled {max(gaps):.2f} s, a parse takes {parse:.2f} s"
+
+
+@pytest.mark.parametrize("tail, detail", [
+    ('NaN', "events[200000]"),
+    ('{"meta": {"k": ["\\ud800"]}}', "events[200000].meta.k[0]"),
+    ('{"meta": {"\\ud800": 1}}', "events[200000].meta"),
+])
+def test_a_bad_value_in_a_large_body_is_named(server, tail, detail):
+    _, c, headers = server
+    r = c.post("/v1/ns/acme/events", content='{"events": [' + "0," * 200_000 + tail + "]}",
+               headers={**headers, "Content-Type": "application/json"})
+    assert r.status_code == 400, r.text[:300]
+    assert f"'{detail}'" in r.json()["detail"]
+
+
+# --------------------------------------------- a response that fails midway
+
+@contextlib.contextmanager
+def _live(app):
+    """The app under a real uvicorn: only a real connection shows how a
+    response ends."""
+    uvicorn = pytest.importorskip("uvicorn")
+    srv = uvicorn.Server(uvicorn.Config(app, port=0, log_config=None, lifespan="off"))
+    t = threading.Thread(target=srv.run, daemon=True)
+    t.start()
+    try:
+        deadline = time.monotonic() + 20
+        while not srv.started:
+            assert time.monotonic() < deadline, "uvicorn did not start"
+            time.sleep(0.02)
+        yield f"http://127.0.0.1:{srv.servers[0].sockets[0].getsockname()[1]}"
+    finally:
+        srv.should_exit = True
+        t.join(20)
+
+
+@pytest.mark.parametrize("exc", [ValueError("boom"), OSError("disk"), sqlite3.OperationalError("closed"),
+                                 NamespaceBusyError("evicted")])
+def test_an_export_that_fails_midway_breaks_the_response(server, monkeypatch, caplog, exc):
+    app, c, headers = server
+    c.post("/v1/ns/acme/events", headers=headers,
+           json={"events": [{"content": f"note {i}"} for i in range(20)]})
+    export_line, n = NamespaceStore.export_line, []
+
+    def failing(rec):
+        n.append(1)
+        if len(n) > 5:
+            raise exc
+        return export_line(rec)
+
+    with _live(app) as url:
+        whole = httpx.post(f"{url}/v1/ns/acme/export", headers=headers)
+        assert whole.status_code == 200 and len(whole.text.splitlines()) == 20
+        monkeypatch.setattr(NamespaceStore, "export_line", staticmethod(failing))
+        with caplog.at_level(logging.WARNING, logger="memd"):
+            with pytest.raises(httpx.RemoteProtocolError):
+                httpx.post(f"{url}/v1/ns/acme/export", headers=headers)
+    assert n, "the export did not go through export_line"
+    assert "memd_http_truncated_responses_total" in METRICS.render_prometheus()
+    lines = [r.getMessage() for r in caplog.records if "mid-response" in r.getMessage()]
+    assert len(lines) == 1 and type(exc).__name__ in lines[0]
+
+
+HOLDER = """
+import sys, time
+from memd import Memory
+m = Memory(sys.argv[1], namespace="acme")
+for k in range(12):
+    m.add_events([{"content": f"r{k}-{i} " + "z" * 30000} for i in range(100)], namespace="acme")
+print("ready", flush=True)
+time.sleep(300)
+"""
+
+
+def test_an_export_whose_holder_dies_breaks_the_response(tmp_path, monkeypatch):
+    """Another process holds the namespace, the server forwards the export to
+    it, and the holder is killed in the middle."""
+    monkeypatch.setenv("MEMD_EMBEDDER", "hash")
+    data = str(tmp_path / "data")
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
+    holder = subprocess.Popen([sys.executable, "-c", HOLDER, data], stdout=subprocess.PIPE, text=True,
+                              env={**os.environ, "PYTHONPATH": src})
+    try:
+        assert holder.stdout.readline().strip() == "ready"
+        app = create_app(data_dir=data)
+        key, _ = app.state.keystore.create("acme")
+        try:
+            with _live(app) as url, pytest.raises(httpx.RemoteProtocolError):
+                with httpx.stream("POST", f"{url}/v1/ns/acme/export", timeout=60,
+                                  headers={"Authorization": f"Bearer {key}"}) as r:
+                    assert r.status_code == 200
+                    for i, _ in enumerate(r.iter_raw()):
+                        if i == 0:
+                            holder.kill()
+                            holder.wait()
+        finally:
+            app.state.engine.close()
+    finally:
+        holder.kill()
+        holder.wait()
+        holder.stdout.close()

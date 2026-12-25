@@ -29,7 +29,8 @@ client sends it in chunks. Numbers must be finite: memd refuses `NaN`,
 **Export.** `POST /v1/ns/{ns}/export` needs a key that is not pinned to a
 user, or a pinned key that has the override capability (403). If the server
 fails during the response, the connection closes before the end of the body.
-Thus the client gets a protocol error, not a short file.
+Thus the client gets a protocol error, not a short file. The server counts
+these responses in `memd_http_truncated_responses_total`.
 
 **Read consistency.** Reads are strong (the writer of the namespace serves
 them), unless a search or get sends `X-Memd-Read-Consistency: eventual` (or

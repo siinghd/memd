@@ -39,7 +39,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 
 from memd.core import textnorm
-from memd.core.jsonfinite import finite_or_null
+from memd.core.jsonsafe import finite_or_null
 from memd.core.schema import (MemoryRecord, now_ms, records_from_jsonl, records_to_jsonl, ulid_new,
                               ulid_ts_ms)
 from memd.metrics import METRICS
