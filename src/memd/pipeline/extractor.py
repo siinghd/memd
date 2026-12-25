@@ -154,6 +154,9 @@ _REMARK_BEFORE = re.compile(
     rf"(?:{_NOT}|(?<!\blet)['’](?:ve|s|re|m)|\b(?:almost|nearly|hardly|have|has|had|am|is|are|was|were|be|been|"
     r"it|he|she|they|who|which|that))\s+$", re.I)
 
+# the clause of a match is a question: "do I work at Initech?" states nothing
+_QUESTION = re.compile(r"(?:[^.,;!?\n]|[.,;!?](?!\s|$)){0,400}\?(?:\s|$)")
+
 
 class HeuristicExtractor(Extractor):
     """High-precision pattern extraction. Zero keys, zero network.
@@ -240,7 +243,7 @@ class HeuristicExtractor(Extractor):
         one (the raw turn is kept in any case)."""
         for m in pat.finditer(text):
             groups = [g.strip() for g in m.groups() if g and g.strip()]
-            if len(groups) < pat.groups:
+            if len(groups) < pat.groups or _QUESTION.match(text, m.start()):
                 continue
             before = text[max(0, m.start() - 40):m.start()]
             first, *rest = groups[-1].split()

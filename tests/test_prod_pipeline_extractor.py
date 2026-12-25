@@ -209,12 +209,23 @@ def test_a_value_that_comes_back_in_one_batch_is_kept():
 
 
 @pytest.mark.parametrize("unit", ["we use ", "we use for ", "for to ", "always a ", "call me Not ", "I live in a ",
-                                  "I prefer ", "i now "])
+                                  "I prefer ", "i now ", "I work at x? "])
 def test_a_long_turn_is_read_in_linear_time(unit):
     text = "we use " + unit * (200_000 // len(unit)) + "\nend"
     t0 = time.process_time()
     extract(text)
     assert time.process_time() - t0 < 5
+
+
+@pytest.mark.parametrize("text", ["Do I work at Initech?", "Should we always deploy on Fridays?",
+                                  "Can I use python3.12? Is the build command is make?"])
+def test_a_question_states_nothing(text):
+    assert contents(text) == []
+
+
+def test_a_question_after_a_statement_does_not_hide_it():
+    assert contents("My name is Anna, can you help me?") == ["Anna is called Anna"]
+    assert contents("I work at Globex. Can you help me?") == ["u1 works at Globex"]
 
 
 def test_a_gap_in_a_statement_is_no_value():

@@ -74,8 +74,8 @@ already knows, and the log rotates into a segment. You can run extraction
 again because memd keeps the raw lane.
 
 The pattern extractor prefers no fact to a wrong fact. It keeps "always" and
-"never" in a rule, and ignores a job that you negate, wish for or had in the
-past. It reads a name only if the name starts with a capital letter: "my name
+"never" in a rule. It ignores a question, and a job that you negate, wish for
+or had in the past. It reads a name only if the name starts with a capital letter: "my name
 is anna" gives no fact. The raw turn is always searchable.
 
 The LLM extractor sees each turn's speaker and time, so it attributes
