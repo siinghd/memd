@@ -2699,13 +2699,15 @@ class Memory:
         fused = rrf_fuse(lane_hits, weights=plan.weights, limit=sweep_limit)
         # destructive sweep evidence rule: a candidate must have LEXICAL
         # grounding (bm25/entity lane) OR a strong vector match. Vector-only
-        # weak similarity must never drive mass deletion.
+        # weak similarity must never drive mass deletion, nor a hash collision
+        # (sweep_check).
         vec_scores = {h.record.id: h.score for h in lane_hits["vector"]}
         strong_vec = self._vector_only_floor(list(vec_scores.values()))
+        vec_ok = self.embedder.sweep_check(query)
         ids = []
         for it in fused:
             lexical = bool(set(it.lanes) & {"bm25", "entity"})
-            if lexical or vec_scores.get(it.record.id, 0.0) >= strong_vec:
+            if lexical or (vec_scores.get(it.record.id, 0.0) >= strong_vec and vec_ok(it.record.content)):
                 ids.append(it.record.id)
         METRICS.observe("memd_find_ids_ms", (time.monotonic() - t0) * 1000,
                         help="find_ids sweep duration (ms)", ns=ns.namespace)

@@ -1043,6 +1043,31 @@ an env key off.
   Thus only tantivy finds "Alice’s" for the query "alice". Also, only
   tantivy finds a phrase that crosses a plain word and a folded word
   ("COVID 19疫情" for "covid-19").
+- **Vowel signs and tone marks.** A vowel sign, a virama or a tone mark is part of its
+  word. This applies to the bm25 backends, the hash embedder, the dedup
+  checks and the entity keys. Thus "दिल्ली" is one term, and it does not find a record
+  that has only some of its letters. memd keeps at most 30 marks
+  in one run when it makes the terms. The stored text does not change.
+  Limit: Thai, Lao, Khmer and Burmese put no spaces between words. A run
+  of such text is one term, and only the same run finds it.
+- **Punctuation in a query word.** A word with punctuation in it is a
+  phrase: "jane.doe@example.com" finds the records that have the words
+  jane, doe, example and com in this sequence. The same rule applies to a
+  path, a version, an IP address or a URL. One part ("token.py" for
+  "src/auth/token.py") also finds the record. Thus "doe@example.com" finds
+  "jane.doe@example.com" too: examine the result of `find_ids` before you
+  delete. The word also finds its parts written as one word: "Ph.D."
+  finds "PhD", and "$50,000" finds "50000". Thus "U.S." also finds the word
+  "us". This does not apply to punctuation between two digits: "1.2.3" does
+  not find "123". There are two exceptions: a comma that groups digits, and
+  a time ("9:30" finds "930"). It does not apply to a word of more than 64
+  characters. A possessive finds the word with and without the ’s. The
+  query drops a contraction ("don't") and stopwords with punctuation
+  between them ("and/or"), unless that word is the full query.
+- **Vectors in `find_ids` and `forget()`.** With the hash embedder, a
+  similar vector is not enough for a match. The record must also have
+  the words of the query in the same sequence. Thus an accidental hash
+  collision cannot delete a record.
 - **Text that is not valid Unicode.** memd refuses a lone surrogate (half
   of a UTF-16 pair) in a stored string, before the durable append. The
   `ValueError` (HTTP: 400) names the field and the index. In a query, memd

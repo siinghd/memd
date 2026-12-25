@@ -131,6 +131,18 @@ it splits the query the same way. Thus "東京タワー" finds
 "東京タワーに行きました". A query of one CJK character finds only a run of
 one character. The lane also folds the width and the case of text that is
 not ASCII: "москва" finds "Москва", and "Google" finds "Ｇｏｏｇｌｅ".
+A vowel sign or a tone mark is part of its word ("दिल्ली" is one term).
+
+A query word with **punctuation** in it is a phrase. An email address, a
+file path, a version or a URL finds the records that have its parts in the
+same sequence. It does not find a record that has only some of the parts.
+It also finds the parts written as one word: "Ph.D." finds "PhD".
+
+The same rule applies to `find_ids` and `forget()`. With the hash embedder,
+a vector alone is not enough for a delete. The record must also have the
+words of the query in the same sequence. With a real embedder, a record with
+a very similar meaning can match without these words. An entity key can also
+match. Thus examine the result of `find_ids` before you delete.
 
 An optional **reranker** reorders the top 30 of the bm25 lane (plus the
 vector lane with a real embedder). The reranker is Jev with a TypeSafe key,

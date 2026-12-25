@@ -37,8 +37,9 @@ from memd.core.schema import MemoryRecord, Scope, Source, now_ms, ulid_new
 from memd.metrics import METRICS
 
 # entity segments are dot-parts of normalize_entity_key output: folded
-# letters and digits, _ and - (all-ASCII text: [a-z0-9_-]+)
-_SEG_CHARS = re.compile(r"[^\w-]")
+# letters (with their combining marks) and digits, _ and - (all-ASCII text:
+# [a-z0-9_-]+)
+_SEG_CHARS = re.compile(rf"[^\w{textnorm.MARKS}-]")
 
 _log = logging.getLogger(__name__)
 
@@ -64,7 +65,10 @@ def _hard_deleted_keep_max(default: int) -> int:
 
 # 3: records.folded and the fts column over it (folded terms and CJK
 # bigrams, see _FTS_SCHEMA)
-SCHEMA_VERSION = 3
+# 4: the folded terms changed: a word keeps its combining marks (v3 cut
+# दिल्ली into द and ल), and the column holds each word that ASCII punctuation
+# joins to a folded one
+SCHEMA_VERSION = 4
 
 # Vectors are stored as float16. A 384-dim float32 vector costs 1536 bytes on
 # disk (2053 B/record measured, including row + index overhead) and was the
@@ -279,11 +283,14 @@ class NamespaceIndex:
         # freed cell and page, and keep the freelist vacuumable (auto_vacuum
         # only takes effect before the first table exists - see scrub()).
         self._con.execute("PRAGMA secure_delete=ON")
+        # before the first statement that needs a lock: another process may be
+        # migrating this file, and the 5 s default failed the open here on a
+        # busy host. _migrate() sets the normal timeout at its end
+        self._con.execute(f"PRAGMA busy_timeout={int(self.MIGRATE_BUSY_MS)}")
         self._con.execute("PRAGMA auto_vacuum=INCREMENTAL")
         self._con.execute("PRAGMA journal_mode=WAL")
         self._con.execute("PRAGMA synchronous=NORMAL")
         self._con.execute("PRAGMA temp_store=MEMORY")
-        self._con.execute("PRAGMA busy_timeout=5000")
         self._migrate()
         # rowids are never reused (see _note_rowid_hwm): the highest rowid
         # ever handed out, and whether MAX(rowid) may have fallen below it
@@ -418,8 +425,8 @@ class NamespaceIndex:
 
     def _rebuild_fts(self) -> None:
         """v1 -> v2: the fts table changed shape (content-duplicating ->
-        external-content); v2 -> v3: it gained the folded column. It is
-        derived data, so rebuild rather than migrate: drop it, fill
+        external-content); v2 -> v3: it gained the folded column; v3 -> v4:
+        the terms in that column changed. It is derived data, so rebuild rather than migrate: drop it, fill
         records.folded, and repopulate fts from `records` in one statement.
         All in ONE write transaction, and the version is read again under
         the lock: three processes that opened one v2 file at once each ran
@@ -2297,23 +2304,18 @@ class NamespaceIndex:
         ~3.5ms on a 3K-row corpus (OR-clauses defeat the ordered index scan);
         fetching a recency window with only cheap predicates and applying the
         exact predicates in Python costs ~0.2ms - same post-filter pattern as
-        search_vector, with one widening round so a stale-heavy tail cannot
-        silently shrink results."""
+        search_vector, with one widening round.
+
+        The windows hold the newest rows of the whole namespace, so in a
+        shared one another user's writes fill them and a quiet user had no
+        newest record at all. A last window that is full and still short of
+        `limit` is therefore followed by one exact query, with the filter in
+        SQL (_newest)."""
         seen: set[str] = set()
         hits: list[Hit] = []
 
-        def fetch(window: int) -> list[sqlite3.Row]:
-            if self._closed:
-                return []
-            with self._read() as _c:
-                return _c.execute(
-                    "SELECT * FROM records WHERE deleted=0 AND quarantined=0 "
-                    "ORDER BY t_event DESC LIMIT ?",
-                    (window,),
-                ).fetchall()
-
-        for window in (limit * 4, limit * 16):
-            rows = fetch(window)
+        def take(rows: list[sqlite3.Row]) -> bool:
+            """Add the rows that pass; True when `hits` is full."""
             for r in rows:
                 rid = r["id"]
                 if rid in seen or rid in f.exclude_ids:
@@ -2325,10 +2327,35 @@ class NamespaceIndex:
                     continue
                 hits.append(Hit(record=rec, score=0.0, lane="time"))
                 if len(hits) >= limit:
-                    return hits
-            if len(rows) < window:
-                break  # namespace exhausted; widening cannot add anything
+                    return True
+            return False
+
+        for window in (limit * 4, limit * 16):
+            if self._closed:
+                return hits
+            with self._read() as _c:
+                rows = _c.execute(
+                    "SELECT * FROM records WHERE deleted=0 AND quarantined=0 "
+                    "ORDER BY t_event DESC LIMIT ?",
+                    (window,),
+                ).fetchall()
+            if take(rows) or len(rows) < window:
+                return hits  # full, or namespace exhausted: widening cannot add anything
+        # every passing row above the window's edge is in `hits` already, and
+        # _newest returns them again: `limit` of its rows are enough
+        take(self._newest(f, limit + len(f.exclude_ids)))
         return hits
+
+    def _newest(self, f: IndexFilter, n: int) -> list[sqlite3.Row]:
+        """The newest `n` rows that pass `f`, filtered in SQL."""
+        if self._closed:
+            return []
+        args: list = []
+        where = self._filter_where(f, args)
+        with self._read() as _c:
+            return _c.execute(
+                f"SELECT * FROM records WHERE deleted=0 AND quarantined=0 AND {where} "  # nosec B608
+                f"ORDER BY t_event DESC LIMIT ?", (*args, n)).fetchall()
 
     def search_by_entity_tokens(self, tokens: list[str], f: IndexFilter, limit: int = 30) -> list[Hit]:
         """Entity lane: records whose entity-key segments match query tokens.
@@ -2535,6 +2562,21 @@ _FTS_STOPWORDS = frozenset(
 MAX_FOLDED_TERMS = 64
 
 
+_CONTRACTION = re.compile(r"[^\W\d_]+['’](?:t|m|re|ve|ll|d)", re.I)
+
+
+def _is_filler(tok: str, part: str) -> bool:
+    """Whether `part`, the term of the punctuated token `tok`, says no more
+    than a stopword: a contraction (don't, we'll) or stopwords joined by
+    punctuation (and/or). A hyphen joins a real compound (in-between), and
+    single letters are an abbreviation (A.I.)."""
+    if tok.isalnum() or "-" not in part or part in tok.lower():
+        return False
+    return (_CONTRACTION.fullmatch(tok.strip(".,;:!?()[]{}'’")) is not None
+            or (all(w in _FTS_STOPWORDS for w in part.split("-"))
+                and any(len(w) > 1 for w in part.split("-"))))
+
+
 def _fts_escape(query: str) -> str:
     """Quoted-term FTS5 expression. Recall strategy lives in search_bm25:
     this only produces clean terms (stopwords dropped, hostile chars stripped).
@@ -2547,22 +2589,31 @@ def _fts_escape(query: str) -> str:
     東京、大阪 never makes the bigram 京大. Folding comes before the cleaning
     below, so a full-width ＂ that NFKC makes a quote is stripped too, and
     a bigram holds only CJK letters: nothing can reach FTS5 as syntax.
-    Every other token (all ASCII text) is cleaned as before."""
+    Every other token (all ASCII text) is lowercased.
+
+    A token with punctuation inside it is one phrase (textnorm.phrase_term):
+    token.py is "token-py". It is also the parts as one word (joined_terms:
+    Ph.D. is "ph-d" and "phd"), for a record without the punctuation. Its parts are not terms of their own: search_bm25
+    ORs the terms and find_ids takes each hit as evidence for a delete, so
+    `example` and `com` would make forget("jane@example.com") delete every
+    address of that domain. A contraction (don't) or a list of stopwords
+    (and/or) is as common as a stopword: it gives terms only when it is the
+    whole query. So does the possessive of a stopword (that's)."""
     words = []
     folded = []  # the distinct terms that came from a folded token
     seen: set[str] = set()
-    for tok in query.replace('"', " ").split():
+    toks = query.replace('"', " ").split()
+    for tok in toks:
         fold = textnorm.needs_fold(tok)
-        parts = textnorm.split(textnorm.fold(tok)) if fold else (tok,)
-        for part in parts:
-            if fold:
-                # already folded: lower() again would undo casefold where they
-                # differ (Cherokee casefolds to its capitals)
-                if not textnorm.is_cjk_term(part):
-                    part = "".join(ch for ch in part if ch.isalnum() or ch in "_-")
-            else:
-                part = "".join(ch for ch in part.lower() if ch.isalnum() or ch in "_-")
-            if part and part not in _FTS_STOPWORDS and part not in seen:
+        # a folded term is not lowercased again: lower() would undo casefold
+        # where they differ (Cherokee casefolds to its capitals)
+        groups = textnorm.query_terms(tok) if fold else [textnorm.token_terms(tok.lower())]
+        for group in groups:
+            if len(toks) > 1 and group and (group[0] in _FTS_STOPWORDS or _is_filler(tok, group[0])):
+                continue
+            for part in group:
+                if part in _FTS_STOPWORDS or part in seen:
+                    continue
                 seen.add(part)
                 words.append(part)
                 if fold:

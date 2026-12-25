@@ -32,6 +32,7 @@ import math
 import os
 import threading
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 
 import numpy as np
 
@@ -60,6 +61,12 @@ class Embedder(ABC):
 
     @abstractmethod
     def embed(self, texts: list[str]) -> np.ndarray: ...
+
+    def sweep_check(self, query: str) -> Callable[[str], bool]:
+        """A test of a record's content that a vector-only match must also
+        pass in a destructive sweep, beside strong_match_cosine. A model's
+        cosine is evidence by itself: no further test."""
+        return lambda content: True
 
     def embed_one(self, text: str) -> np.ndarray:
         return self.embed([text])[0]
@@ -105,7 +112,8 @@ class HashEmbedder(Embedder):
     topics share a grammatical ending, not a topic (東京タワーに行きました /
     寿司を食べに行きました: 0.50, "went to ..."). 0.35 stays: such a pair
     also shares bigrams in the bm25 lane, which grounds a sweep match
-    lexically anyway, so a higher bar here would not keep it out."""
+    lexically anyway, so a higher bar here would not keep it out. In a sweep
+    the cosine is not enough by itself: see sweep_check()."""
 
     kind = "hash"
     strong_match_cosine = 0.35
@@ -124,6 +132,20 @@ class HashEmbedder(Embedder):
     def __init__(self, dim: int = 384):
         self.dim = dim
         self.name = f"hash-ngram-{dim}-{self.VERSION}"
+
+    def sweep_check(self, query: str) -> Callable[[str], bool]:
+        """The record must hold the words of the query, in sequence. This
+        cosine is no evidence by itself: a text of one feature (a word, an
+        unspaced Thai sentence) has cosine 1.0 with any other that hashes to
+        its dimension, and "10.42.7.20" shares most features of
+        "10.42.7.19". The bm25 lane finds the records that share a word or a
+        CJK bigram; what is left for this lane is a query of stopwords only,
+        and a word that FTS5 does not split off (Alice’s)."""
+        def run(text: str) -> str:
+            return f" {' '.join(textnorm.words(textnorm.fold(text)))} "
+
+        want = run(query)
+        return lambda content: bool(want.strip()) and want in run(content)
 
     def _feats(self, text: str) -> list[str]:
         low = textnorm.fold(text)  # all-ASCII text: lower()

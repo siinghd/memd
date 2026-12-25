@@ -102,7 +102,9 @@ STATE_FILE = "memd-lexical.json"
 # 3: text folded (NFKC, casefold) and CJK runs indexed as their bigrams
 # (_document), as FTS5 indexes them; a v2 index holds a whole CJK run as one
 # token, which no query term matches.
-STATE_VERSION = 3
+# 4: a word keeps its combining marks (textnorm.MARKS); the simple tokenizer
+# cut दिल्ली into दिल and ली.
+STATE_VERSION = 4
 TOKENIZER = "memd_text"
 DEFAULT_COMMIT_MS = 500
 DEFAULT_COMMIT_DOCS = 512
@@ -175,7 +177,10 @@ def _build_schema() -> Any:
 
 
 def _analyzer() -> Any:
-    """tantivy's `en_stem` minus its RemoveLongFilter(40), which silently
+    """Tokens of letters, digits and the combining marks of words
+    (textnorm.MARKS): tantivy's `simple` tokenizer - the same tokens for text
+    without such a mark - splits a word at a virama or a tone mark, where
+    FTS5 does not. Then tantivy's `en_stem` minus its RemoveLongFilter(40), which silently
     dropped every token of 40+ bytes - a SHA-1 or SHA-256 hex digest, a long
     id, an unspaced CJK sentence - so such records could not be found by
     the very term FTS5 finds them by. Tokens up to tantivy's own term limit
@@ -183,7 +188,11 @@ def _analyzer() -> Any:
     text reaches it already folded and segmented (_document)."""
     import tantivy
 
-    return (tantivy.TextAnalyzerBuilder(tantivy.Tokenizer.simple())
+    marks = "".join(f"\\x{{{a:X}}}-\\x{{{b:X}}}" for a, b in textnorm.MARK_RANGES)
+    # `simple` splits at whatever is not Alphabetic or Numeric. Alphabetic
+    # holds marks of its own, all of them in MARK_RANGES of a current Python
+    words = rf"[\p{{Alphabetic}}\p{{N}}{marks}]+"
+    return (tantivy.TextAnalyzerBuilder(tantivy.Tokenizer.regex(words))
             .filter(tantivy.Filter.lowercase())
             .filter(tantivy.Filter.stemmer("english"))
             .build())
@@ -217,7 +226,7 @@ def _document(row: Any) -> Any:
     d = tantivy.Document()
     d.add_text("id", row["id"])
     # folded (Ｇｏｏｇｌｅ -> google, Straße -> strasse) and CJK runs
-    # pre-segmented into bigrams (the simple tokenizer would keep a run as
+    # pre-segmented into bigrams (the tokenizer would keep a run as
     # one token): the terms FTS5 indexes and _fts_escape queries
     d.add_text("content", textnorm.tantivy_text(row["content"] or ""))
     d.add_unsigned("csha", _content_key(row["content"] or ""))
