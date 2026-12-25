@@ -20,6 +20,7 @@ from typing import Any, Iterable, Sequence
 # ULID: 48-bit ms timestamp + 80 random bits, Crockford base32, sortable.
 
 _B32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+_B32_PAIRS = [a + b for a in _B32 for b in _B32]
 
 
 def ulid_new(ts_ms: int | None = None) -> str:
@@ -27,10 +28,7 @@ def ulid_new(ts_ms: int | None = None) -> str:
         ts_ms = int(_time.time() * 1000)
     val = (ts_ms & 0xFFFFFFFFFFFF) << 80
     val |= int.from_bytes(secrets.token_bytes(10), "big")
-    out = []
-    for shift in range(125, -5, -5):
-        out.append(_B32[(val >> shift) & 0x1F])
-    return "".join(out)
+    return "".join([_B32_PAIRS[(val >> shift) & 0x3FF] for shift in range(120, -10, -10)])
 
 
 def ulid_ts_ms(u: str) -> int:

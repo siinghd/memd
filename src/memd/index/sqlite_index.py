@@ -710,12 +710,12 @@ class NamespaceIndex:
                             rowid, rec.id, rec.kind, rec.content,
                             rec.scope.org, rec.scope.agent, rec.scope.user, rec.scope.session,
                             int(p.source), p.actor_id, p.session_id,
-                            json.dumps(p.lineage),
+                            json.dumps(p.lineage) if p.lineage else "[]",   # (mostly empty)
                             json.dumps(p.extractor.to_dict()) if p.extractor else None,
                             rec.time.t_event, rec.time.t_ingested, rec.time.valid_from,
                             rec.time.invalidated_at, rec.time.superseded_by,
-                            json.dumps(rec.entity_keys), rec.embedding_version,
-                            json.dumps(rec.meta), int(quarantined.get(rec.id, False)), int(rec.deleted),
+                            json.dumps(rec.entity_keys) if rec.entity_keys else "[]", rec.embedding_version,
+                            json.dumps(rec.meta) if rec.meta else "{}", int(quarantined.get(rec.id, False)), int(rec.deleted),
                             textnorm.fts_folded(rec.content),
                         ),
                     )

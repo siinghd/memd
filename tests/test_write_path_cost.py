@@ -11,8 +11,8 @@ import time
 
 import pytest
 
-from memd import Memory
-from memd.core import textnorm
+from memd import Memory, metrics
+from memd.core import schema, textnorm
 from memd.core.schema import (MemoryRecord, Provenance, Scope, Source, id_text, records_to_jsonl,
                               require_bindable)
 from memd.engine import memory as me
@@ -333,3 +333,28 @@ def test_a_call_for_another_process_passes_a_shut_gate(mem):
     t.join(10)
     assert len(got) == 1 and not gate._inside
     gate._shut = False
+
+
+def test_a_ulid_is_the_time_and_the_random_bits_in_base32(monkeypatch):
+    raw = bytes(range(246, 256))
+    monkeypatch.setattr(schema.secrets, "token_bytes", lambda n: raw[:n])
+    for ts in (0, 1, 1_798_210_596_034, 2 ** 48 - 1):
+        u, val = schema.ulid_new(ts), ts << 80 | int.from_bytes(raw, "big")
+        assert u == "".join(schema._B32[val >> 5 * i & 31] for i in reversed(range(26)))
+        assert schema.ulid_ts_ms(u) == ts
+
+
+def test_the_index_row_holds_the_json_of_empty_and_other_values(mem):
+    bare = MemoryRecord.create(mem.ns.namespace, "fact", "bare")
+    full = MemoryRecord.create(mem.ns.namespace, "fact", "full", lineage=["a"], entity_keys=["user.x"],
+                               meta={"k": 1})
+    mem.ns.append([bare, full])
+    rows = {r["id"]: (r["lineage"], r["entity_keys"], r["meta"])
+            for r in mem.ns.index._con.execute("SELECT * FROM records")}
+    assert rows == {r.id: (json.dumps(r.provenance.lineage), json.dumps(r.entity_keys), json.dumps(r.meta))
+                    for r in (bare, full)}
+
+
+def test_metric_label_keys():
+    for labels in ({}, {"ns": "a"}, {"n": 5}, {"b": 1, "a": None}):
+        assert metrics._labels_key(labels) == tuple(sorted((k, str(v)) for k, v in labels.items()))
