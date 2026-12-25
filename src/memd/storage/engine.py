@@ -1199,13 +1199,12 @@ class NamespaceStore:
         try:
             os.makedirs(cache_dir, exist_ok=True)
             self._cache_lock = _lock_cache(_cache_lock_path(cache_dir, namespace), exclusive=False)
-            self.index = NamespaceIndex(os.path.join(cache_dir, f"{safe}.sqlite"))
+            self.index = self._new_index(os.path.join(cache_dir, f"{safe}.sqlite"))
         except BaseException:
             # (a full disk) keep neither lock: this namespace was not opened
             self._release_cache_lock()
             self._release_ownership(clean=not self._took_over)
             raise
-        self.index._ns_hint = namespace
         self._lock = threading.RLock()
         self._wlock = threading.Lock()      # serializes WAL writes
         self._sync_lock = threading.Lock()  # one fsync in flight at a time
@@ -1713,8 +1712,7 @@ class NamespaceStore:
                 except OSError:
                     pass
             os.replace(tmp, path)
-            self.index = NamespaceIndex(path)
-            self.index._ns_hint = self.namespace
+            self.index = self._new_index(path)
             # the image carries its publisher's lineage stamps: this open
             # stamps its own once it has caught the image up
             self.index.set_meta("lineage", "")
@@ -1735,8 +1733,7 @@ class NamespaceStore:
                         detail=type(ex).__name__)
             try:
                 if getattr(self.index, "_closed", False):
-                    self.index = NamespaceIndex(self.index.path)
-                    self.index._ns_hint = self.namespace
+                    self.index = self._new_index(self.index.path)
             except Exception:
                 pass
             return 0
@@ -2222,8 +2219,7 @@ class NamespaceStore:
         shutil.rmtree(base + ".tantivy", ignore_errors=True)
         ann_usearch.settle(base + ".usearch", cancel=True)
         shutil.rmtree(base + ".usearch", ignore_errors=True)
-        self.index = NamespaceIndex(path)
-        self.index._ns_hint = self.namespace
+        self.index = self._new_index(path)
         self._replayed_at_open = True
         METRICS.inc("memd_index_cache_discards_total",
                     help="local index caches rebuilt at open: not of the namespace's lineage",
@@ -3574,13 +3570,28 @@ class NamespaceStore:
             else:
                 bad.setdefault("lone_surrogate", []).append(
                     f"{ascii(op.get('id') or op.get('old'))} (an op with a lone surrogate)")
+        self._report_left_out(bad)
+        return good, good_ops
+
+    def _new_index(self, path: str) -> NamespaceIndex:
+        """Open the index file at `path`, and report the rows of an older
+        build that this removed from it."""
+        index = NamespaceIndex(path)
+        index._ns_hint = self.namespace
+        if index.left_out:
+            self._report_left_out({"time_out_of_range": [
+                f"{ascii(rid)} (field 'time.{column}' is no time in integer milliseconds)"
+                for rid, column in index.left_out]})
+        return index
+
+    def _report_left_out(self, bad: dict[str, list[str]]) -> None:
+        """Count and log records the index does not hold: {reason: which}."""
         for reason, what in bad.items():
             METRICS.inc("memd_replay_records_skipped_total", len(what),
                         help="logged records and ops left out of the index: it cannot hold a value of theirs",
                         ns=self.namespace, reason=reason)
             _log.error("namespace %s: %d logged record(s) or op(s) hold a value the index cannot "
                        "store and are left out of it: %s", self.namespace, len(what), ", ".join(what[:10]))
-        return good, good_ops
 
     def _persist_manifest(self, fence: bool = True) -> None:
         """The commit point, as a compare-and-swap on the version this

@@ -8,6 +8,7 @@ already must open.
 """
 import json
 import os
+import sqlite3
 
 import pytest
 
@@ -399,3 +400,56 @@ def test_http_a_time_out_of_range_is_a_client_error(tmp_path):
             assert c.post("/v1/ns/acme/memories", json={"content": "good"}).status_code == 201
     finally:
         app.state.engine.close()
+
+
+# ------------------------------------------- such a value in an old index, not only in the log
+
+@pytest.mark.parametrize("lexical", ["fts5", "auto"])
+@pytest.mark.parametrize("older_build_wrote", ["the file", "a row after a downgrade"])
+@pytest.mark.parametrize("column,value", [
+    ("t_event", "2024-01-01"), ("t_event", float("inf")), ("valid_from", "soon"), ("invalidated_at", "never")])
+def test_an_index_row_with_a_time_that_is_none_is_left_out_at_open(
+        tmp_path, column, value, older_build_wrote, lexical, caplog):
+    """v0.5.2 put t_event="2024-01-01" in the index. Nothing read the record
+    again from the log, so every search that met the row failed."""
+    root = tmp_path / "d"
+    m = _mem(root, lexical_backend=lexical)
+    good = m.add("alice prefers coffee", user_id="alice")[0]
+    half = m.add("carol tried coffee once")[0]
+    bad = m.remember("bob drinks coffee on trips", user_id="bob", entity_keys=["user.drink"])
+    m._embed_worker.drain(30)
+    path = m.ns.index.path
+    m.close()
+    con = sqlite3.connect(path)
+    con.execute(f"UPDATE records SET {column}=? WHERE id=?", (value, bad))
+    con.execute("UPDATE records SET t_event=1.5 WHERE id=?", (half,))
+    if older_build_wrote == "the file":
+        con.execute("UPDATE meta SET v='3' WHERE k='schema_version'")
+    else:
+        con.execute("UPDATE meta SET v='0' WHERE k='folded_hwm'")
+    con.commit()
+    con.close()
+
+    before = _skipped("time_out_of_range")
+    m = _mem(root, lexical_backend=lexical)
+    try:
+        assert _skipped("time_out_of_range") == before + 1
+        assert any(bad in r.getMessage() for r in caplog.records)
+        assert {i.id for i in m.search("coffee").items} == {good, half}
+        assert m.search("what is the latest coffee?").items
+        assert set(m.find_ids("coffee")) == {good, half}
+        assert m.get(bad) is None
+        assert m.get(half)["time"]["t_event"] == 1      # as the log reads back
+        assert bad.encode() in m.export_jsonl(), "the export must still hold the record"
+        assert m.ns.index._con.execute("SELECT count(*) FROM entities").fetchone()[0] == 0
+        m.ns.index._con.execute("INSERT INTO fts(fts, rank) VALUES('integrity-check', 1)")
+        new = m.add("dave likes coffee")[0]             # (its rowid is not the removed row's)
+        assert {i.id for i in m.search("coffee").items} == {good, half, new}
+    finally:
+        m.close()
+    m = _mem(root, lexical_backend=lexical)
+    try:
+        assert _skipped("time_out_of_range") == before + 1, "removed once, not at each open"
+        assert {i.id for i in m.search("coffee").items} == {good, half, new}
+    finally:
+        m.close()
