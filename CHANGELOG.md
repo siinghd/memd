@@ -753,7 +753,8 @@ New entries for [Unreleased]:
 - **Tests: the MCP test passes with `mcp` 2.4.** `mcp` 2.4 writes compact
   JSON. One test compared the text and failed, although the server was
   correct.
-- **CI also tests Python 3.13 and 3.14**, and checks the contents of the
+- **The package now declares Python 3.13 and 3.14.** The full test suite
+  passes on both. CI also tests these versions, and checks the contents of the
   wheel and the sdist and the container health check on another port and
   host.
 - **The documentation is closer to ASD-STE100.** We split long sentences
