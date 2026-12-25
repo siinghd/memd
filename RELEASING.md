@@ -116,7 +116,7 @@ branch that changes the docs.
    pip install -e ".[dev,mcp,fast]" build twine
    make test && make gate && make ten-min
    python bench/lme_gate.py --reranker none --require-data   # downloads ~280 MB one time
-   MEMD_RUN_SLOW=1 python -m pytest tests/fuzz --timeout=1800   # the crash oracle
+   MEMD_RUN_SLOW=1 python -m pytest tests/fuzz tests/test_power_loss.py --timeout=1800   # the crash oracle, power loss
    pip install -e ".[docs]" && mkdocs build --strict
    python -m build && twine check --strict dist/*
    (cd sdk-ts && npm ci && npm test && npm pack --dry-run)

@@ -8,6 +8,10 @@ name: Nightly crash oracle
 # per seed), so the per-PR suite skips it; this job FAILS on any bad seed and
 # keeps the failing stores as an artifact. A release calls it too
 # (release-pypi.yml).
+#
+# Then the power-loss test (tests/test_power_loss.py): disk states that a
+# power cut permits at many moments of a recorded run. strace records the
+# I/O of SQLite; the test runs without it, but not on the local index.
 
 on:
   schedule:
@@ -17,13 +21,16 @@ on:
       seeds:
         description: "seeds, e.g. 0-30 or 3,9,12"
         default: "0-30"
+      power_seeds:
+        description: "seeds of the power-loss test, e.g. 0-6"
+        default: "0-6"
   workflow_call:
 
 jobs:
   crash-oracle:
     name: crash oracle
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -46,6 +53,20 @@ jobs:
           echo "seeds: $MEMD_CRASH_SEEDS"
           # no -q: pyproject addopts has one (a second hides the summary)
           python -m pytest tests/fuzz -rf --timeout=1800 --basetemp="$RUNNER_TEMP/oracle"
+      - run: sudo apt-get update && sudo apt-get install -y strace
+        if: ${{ !cancelled() }}
+      - name: Power loss
+        if: ${{ !cancelled() }}
+        env:
+          MEMD_RUN_SLOW: "1"
+          MEMD_POWER_SEEDS: ${{ github.event.inputs.power_seeds || '' }}
+        run: |
+          if [ -z "$MEMD_POWER_SEEDS" ]; then
+            base=$(( ($(date +%s) / 86400 % 1000) * 6 ))
+            export MEMD_POWER_SEEDS="$base-$((base + 6))"
+          fi
+          echo "seeds: $MEMD_POWER_SEEDS"
+          python -m pytest tests/test_power_loss.py -rfs --timeout=1800 --basetemp="$RUNNER_TEMP/oracle/power"
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
