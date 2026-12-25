@@ -39,6 +39,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 
 from memd.core import textnorm
+from memd.core.jsonfinite import finite_or_null
 from memd.core.schema import (MemoryRecord, now_ms, records_from_jsonl, records_to_jsonl, ulid_new,
                               ulid_ts_ms)
 from memd.metrics import METRICS
@@ -4164,8 +4165,14 @@ class NamespaceStore:
 
     @staticmethod
     def export_line(rec: MemoryRecord) -> bytes:
-        """One export NDJSON line."""
-        return json.dumps(rec.to_dict(), separators=(",", ":")).encode() + b"\n"
+        """One export NDJSON line. A NaN or infinity that an earlier version
+        stored goes out as null: the bare token is not JSON."""
+        d = rec.to_dict()
+        try:
+            line = json.dumps(d, separators=(",", ":"), allow_nan=False)
+        except ValueError:
+            line = json.dumps(finite_or_null(d), separators=(",", ":"))
+        return line.encode() + b"\n"
 
     def _visible_records(self) -> list[MemoryRecord]:
         """Every record a read can see, folded from durable state in the one

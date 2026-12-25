@@ -303,7 +303,8 @@ def _guard_input(content: str, meta: dict[str, Any] | None, **fields: Any) -> No
         raise ValueError(f"content exceeds {MAX_CONTENT_BYTES} byte cap")
     if meta:
         try:
-            blob = json.dumps(meta)
+            # no NaN or infinity: JSON cannot hold them, so REST could not serve the record
+            blob = json.dumps(meta, allow_nan=False)
         except (TypeError, ValueError) as e:
             raise ValueError(f"meta not JSON-serializable: {e}") from e
         if len(blob.encode()) > MAX_META_BYTES:

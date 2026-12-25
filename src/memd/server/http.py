@@ -1,6 +1,8 @@
 """REST server - the substrate; SDK and MCP are thin over it."""
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import json
 import logging
 import math
@@ -8,8 +10,9 @@ import os
 import re
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
@@ -20,7 +23,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
-from memd.core import textnorm
+from memd.core import jsonfinite, textnorm
 from memd.core.schema import Kind
 from memd.engine.memory import (
     DEFAULT_BUDGET_TOKENS,
@@ -34,6 +37,15 @@ from memd.server.auth import FailureLimiter, KeyStore, Principal, RateLimiter, c
 from memd.storage.engine import NamespaceBusyError
 
 _log = logging.getLogger("memd.http")
+
+MAX_BODY_BYTES = 8 * 1024 * 1024  # request-body DoS cap
+# Session closes that run at once. A close can wait minutes for an LLM, so it
+# has threads of its own (as many as the pool every other route shares).
+CLOSE_THREADS = 40
+
+# epoch ms in the signed 64 bits the index can hold: a larger value was a 500
+# from the SQLite driver on a read, and unreplayable on a write
+TimeMs = Annotated[int, Field(ge=-2**63, le=2**63 - 1)]
 
 # Read replicas: a read opts into eventual consistency with
 # this header (or ?consistency=eventual), optionally bounding how stale the
@@ -90,7 +102,7 @@ class EventIn(BaseModel):
     org_id: str | None = None
     source: str | None = None
     actor_id: str | None = None
-    t_event: int | None = None
+    t_event: TimeMs | None = None
     kind: str = Kind.RAW_EVENT
     meta: dict[str, Any] | None = None
 
@@ -109,8 +121,8 @@ class MemoryIn(BaseModel):
     org_id: str | None = None
     source: str = "agent"
     actor_id: str | None = None
-    t_event: int | None = None
-    valid_from: int | None = None
+    t_event: TimeMs | None = None
+    valid_from: TimeMs | None = None
 
 
 def _validate_kinds(v):
@@ -130,7 +142,7 @@ def _validate_kinds(v):
 class SearchIn(BaseModel):
     query: str = Field(min_length=1, max_length=10_000)
     budget_tokens: int = Field(default=DEFAULT_BUDGET_TOKENS, ge=64, le=128_000)
-    as_of: int | None = None
+    as_of: TimeMs | None = None
     kinds: list[str] | None = Field(default=None, max_length=len(Kind.ALL))
     user_id: str | None = None
     session_id: str | None = None
@@ -153,7 +165,7 @@ class FindIn(BaseModel):
     """Query-driven id resolution / deletion (forget flow). No packing
     budget: a destructive sweep must see every match."""
     query: str = Field(min_length=1, max_length=10_000)
-    as_of: int | None = None
+    as_of: TimeMs | None = None
     kinds: list[str] | None = Field(default=None, max_length=len(Kind.ALL))
 
     _ck = field_validator("kinds")(_validate_kinds)
@@ -191,34 +203,52 @@ class ApiError(HTTPException):
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
-class _UnicodeSafeRequest(Request):
+class _SafeRequest(Request):
+    async def stream(self):
+        """The body, counted as it is READ (body() and json() read through
+        here): a chunked request has no Content-Length for the check in
+        instrument_requests, and the body is read before the key is checked,
+        so any client could fill the server's memory."""
+        n = 0
+        async for chunk in super().stream():
+            n += len(chunk)
+            if n > MAX_BODY_BYTES:
+                METRICS.inc("memd_oversized_requests_total", route=_route_label(self.url.path))
+                raise HTTPException(413, "request body too large")
+            yield chunk
+
     async def json(self) -> Any:
         """The JSON body, checked for lone surrogates BEFORE the request
         models see it: pydantic refused the string, and the error response
         itself then failed to encode (a 400 that named a codec). In a query
         (`query`: search, find_ids, forget) a lone surrogate reads as U+FFFD,
         as a UTF-8 decoder reads it: a query is never stored. In any other
-        field - stored text, ids, keys - it is a 400 that names the field."""
+        field - stored text, ids, keys - it is a 400 that names the field.
+
+        So is NaN or an infinity (1e999 parses as one): Python's parser takes
+        them, but JSON cannot hold them, so the stored record could not be
+        served by id."""
         if not hasattr(self, "_json"):
             body = json.loads(await self.body())
             if isinstance(body, dict) and isinstance(body.get("query"), str):
                 body["query"] = _LONE_SURROGATE.sub("\ufffd", body["query"])
             try:
                 textnorm.require_unicode(body, "")
+                jsonfinite.require_finite(body, "")
             except ValueError as ex:
                 raise HTTPException(400, str(ex)) from None
             self._json = body
         return self._json
 
 
-class _UnicodeSafeRoute(APIRoute):
-    """Every route reads its JSON body through _UnicodeSafeRequest."""
+class _SafeRoute(APIRoute):
+    """Every route reads its body through _SafeRequest."""
 
     def get_route_handler(self):
         handler = super().get_route_handler()
 
         async def route_handler(request: Request) -> Response:
-            return await handler(_UnicodeSafeRequest(request.scope, request.receive))
+            return await handler(_SafeRequest(request.scope, request.receive))
         return route_handler
 
 
@@ -447,6 +477,7 @@ def create_app(
             if hosted_ctx is not None:
                 hosted_ctx.close()
             engine.close()
+            close_pool.shutdown(wait=False)
             if node is not None:
                 await node.aclose()
 
@@ -459,14 +490,14 @@ def create_app(
                   docs_url="/docs" if _docs else None,
                   redoc_url="/redoc" if _docs else None,
                   openapi_url="/openapi.json" if _docs else None)
-    app.router.route_class = _UnicodeSafeRoute  # before the routes below
+    app.router.route_class = _SafeRoute  # before the routes below
     app.state.engine = engine
     app.state.keystore = keystore
     app.state.hosted = hosted_ctx
 
     from memd.metrics import METRICS
 
-    MAX_BODY_BYTES = 8 * 1024 * 1024  # request-body DoS cap
+    close_pool = ThreadPoolExecutor(CLOSE_THREADS, thread_name_prefix="memd-close")
 
     @app.middleware("http")
     async def instrument_requests(request: Request, call_next):
@@ -835,7 +866,8 @@ def create_app(
         rec_scope = got.get("scope") or {}
         if p.pinned_user and not p.scope_override and rec_scope.get("user") not in (None, p.pinned_user):
             raise HTTPException(404, "not found")
-        return got
+        # an earlier version could store a NaN, which no JSON response holds
+        return jsonfinite.finite_or_null(got)
 
     @app.delete("/v1/ns/{ns}/memories/{record_id}")
     def delete_memory(ns: str, record_id: str, hard: bool = False, p: Principal = Depends(auth)):
@@ -894,15 +926,23 @@ def create_app(
         return engine.stats(namespace=ns)
 
     @app.post("/v1/ns/{ns}/sessions/{session_id}/close")
-    def close_session(ns: str, session_id: str, p: Principal = Depends(auth)):
+    async def close_session(ns: str, session_id: str, p: Principal = Depends(auth)):
         # pinned keys constrain extraction to their user (blocks cross-user
         # session-id injection into the fact lane); override keys may target any
         heavy(ns, "close_session", p)
-        with bill.admit(p, ns, extract=True, session_id=session_id, user_id=p.pinned_user) as meter:
-            res = engine.close_session(session_id, user_id=p.pinned_user, namespace=ns,
-                                       extract_limit=meter.extract_limit, max_facts=meter.max_facts)
-            meter.record(extraction=res)
-        return res
+
+        def close():
+            with bill.admit(p, ns, extract=True, session_id=session_id, user_id=p.pinned_user) as meter:
+                res = engine.close_session(session_id, user_id=p.pinned_user, namespace=ns,
+                                           extract_limit=meter.extract_limit, max_facts=meter.max_facts)
+                meter.record(extraction=res)
+            return res
+
+        # On its own threads: enough closes that waited for a slow LLM took
+        # every thread of the shared pool, and no other route answered. One
+        # past the limit waits here without a thread.
+        return await asyncio.get_running_loop().run_in_executor(
+            close_pool, contextvars.copy_context().run, close)
 
     @app.post("/v1/ns/{ns}/compact")
     def compact(ns: str, force: bool = False, p: Principal = Depends(auth)):
@@ -969,7 +1009,10 @@ def create_app(
         return engine.reembed(namespace=ns)
 
     @app.get("/health")
-    def health():
+    async def health():
+        # on the event loop: a liveness check must not wait for a thread that
+        # slow requests hold. Nothing here blocks (maintenance_failing copies
+        # a dict under a short lock)
         # how many open namespaces' automatic maintenance (rotate/compaction)
         # is failing - writes succeed meanwhile. A count only: /health is
         # unauthenticated, and namespace names are tenant data
