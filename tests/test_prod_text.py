@@ -268,7 +268,9 @@ def test_forget_by_email_deletes_that_address_only(tmp_path, backend):
             + "Reach her at jane.doe@example.com for the contract.")
     others = ["Reach him at john.roe@example.com for the contract.",
               "Yesterday jane saw a doe near the river, a good example of the wildlife that lives there",
-              "The registrar said that example com is a domain which nobody may buy or sell", "Иван любит чай, а Петров пьёт кофе"]
+              "The registrar said that example com is a domain which nobody may buy or sell", "Иван любит чай, а Петров пьёт кофе",
+              # short ones, which the hash embedder's vectors put near the query
+              "john.roe@example.com", "email john.roe@example.com", "doe.jane@example.com"]
     m = _store(tmp_path, backend, [long] + others)
     try:
         assert [m.get(i)['content'] for i in m.find_ids("jane.doe@example.com", user_id="u")] == [long]
@@ -280,19 +282,100 @@ def test_forget_by_email_deletes_that_address_only(tmp_path, backend):
         m.close()
 
 
+# written without the punctuation: (record, query)
+JOINED = [
+    ("She has a PhD in biology", "Ph.D."),
+    ("She has a PhD in biology", "who has a Ph.D.?"),
+    ("She has a PhD in biology", "a Ph.D.'s salary"),
+    ("He moved to the USA in 2019", "U.S.A."),
+    ("The invoice total was 50000 dollars", "$50,000"),
+    ("The refund was 1234.56 dollars", "$1,234.56"),
+    ("JP Morgan holds the account", "J.P. Chase"),
+    ("The AI team ships weekly", "the A.I. group"),
+    ("We use NodeJS on the server", "Node.JS"),
+    ("I dont like olives", "don't"),
+    ("I dont like olives", "don’t"),
+    ("The 1990s were good", "1990's"),
+    ("standup is at 930", "9:30"),
+    ("Она живёт в США", "С.Ш.А."),
+]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_punctuated_token_finds_the_joined_spelling(tmp_path, backend):
+    m = _store(tmp_path, backend, sorted({t for t, _ in JOINED}) + ["unrelated soup lunch"])
+    try:
+        for text, q in JOINED:
+            assert _found(m, q) == _fts5(m, q) == [text], q
+            assert text in [i.content for i in m.search(q, user_id="u", packing="flat").items], q
+    finally:
+        m.close()
+
+
+SIMILAR = ["server 10.42.7.20", "box 10.7.42.19", "https://example.com/a/b", "src/auth/session.py",
+           "john.roe@example.com", "room 123", "release 20111", "I was ill", "all is well"]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_short_similar_record_is_no_match_for_a_delete(tmp_path, backend):
+    hits = ["The staging box is 10.42.7.19", "edit src/auth/token.py"]
+    m = _store(tmp_path, backend, SIMILAR + hits)
+    try:
+        for q, want in (("10.42.7.19", hits[:1]), ("src/auth/token.py", hits[1:]),
+                        ("https://example.com/x/y", []), ("alice.smith@example.com", []),
+                        # another number, another word
+                        ("1.2.3", []), ("20.11.1", []), ("I'll", []), ("we'll", [])):
+            assert [m.get(i)["content"] for i in m.find_ids(q, user_id="u")] == want, q
+    finally:
+        m.close()
+
+
+def test_a_hash_collision_is_no_match_for_a_delete(tmp_path):
+    """An unspaced Thai sentence is one hash feature: a word that hashes to
+    the same dimension has cosine 1.0 with it."""
+    docs = ["".join((a, b, c, d)) for a in "แม่ พ่อ พี่ น้อง ครู หมอ เพื่อน ลุง".split()
+            for b in "ซื้อ ขาย เห็น ทำ ล้าง เก็บ".split()
+            for c in "ข้าว ปลา เสื้อ รถ หนังสือ ดอกไม้ โต๊ะ แก้ว".split() for d in ("ที่บ้าน", "ในเมือง")]
+    m = _store(tmp_path, "fts5", docs + ["कल बारिश होगी", "डॉक्टर ने दवा लिखी", "रोज योग करो"])
+    try:
+        for q in ("สุนัข ฝนตก เชียงใหม่ รหัสผ่าน ธนาคาร ฟุตบอล กาแฟ วันเกิด เครื่องบิน ภูเขา दिल्ली".split()):
+            assert m.find_ids(q, user_id="u") == [], q
+        assert [m.get(i)["content"] for i in m.find_ids(docs[7], user_id="u")] == [docs[7]]
+    finally:
+        m.close()
+
+
+def test_a_query_of_stopwords_still_finds_its_own_text(tmp_path):
+    """No bm25 term is left of it, so the vector is the only evidence."""
+    m = _store(tmp_path, "fts5", ["Do it now!", "Now and then we sing", "unrelated soup lunch"])
+    try:
+        assert _found(m, "do it now") == []
+        assert [m.get(i)["content"] for i in m.find_ids("do it now", user_id="u")] == ["Do it now!"]
+    finally:
+        m.close()
+
+
 def test_the_terms_of_punctuated_tokens():
     e = _fts_escape
-    assert e("(jane.doe@example.com),") == "jane-doe-example-com"
-    assert e("Ann's dogs' bowl") == "ann dogs bowl"
+    # the phrase, and the parts written as one word
+    assert e("(jane.doe@example.com),") == "jane-doe-example-com janedoeexamplecom"
+    assert e("Ann's dogs' bowl") == "ann anns dogs bowl"
     assert e("snake_case e-mail --force #tag @user") == "snake_case e-mail --force tag user"
     # a contraction or a list of stopwords is no evidence beside real terms
     assert e("things I don't like and/or want") == "things like want"
+    assert e("that's he's it's ready") == "ready"
     assert e("don't do this") == ""
-    assert e("don't") == "don-t"
-    assert e("Москва/Сити") == "москва-сити"
+    assert e("don't") == "don-t dont"
+    assert e("we'll") == "we-ll", "well is another word"
+    # punctuation between two digits is part of the number, except in 50,000 and 9:30
+    assert e("20.11.1 10.42.7.19 12/25") == "20-11-1 10-42-7-19 12-25"
+    assert e("$50,000 1,234.56 9:30 1,23") == "50-000 50000 1-234-56 1234-56 9-30 930 1-23"
+    assert e("Москва/Сити") == "москва-сити москвасити"
     # full-width sentence punctuation separates; a full-width email is one phrase
     assert e("ｃｏｎｔｅｎｔ：Ｇｏｏｇｌｅ") == "content google"
-    assert e("ｊａｎｅ＠ｅｘａｍｐｌｅ．ｃｏｍ") == "jane-example-com"
+    assert e("ｊａｎｅ＠ｅｘａｍｐｌｅ．ｃｏｍ") == "jane-example-com janeexamplecom"
+    # a long token has no joined spelling
+    assert e("a.b." * 40).count(" ") == 0
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

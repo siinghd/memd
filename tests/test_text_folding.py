@@ -141,7 +141,7 @@ def test_text_with_only_ascii_letters_is_not_copied(tmp_path):
         assert rows[SMART] is None and rows[EN] is None
         assert rows["москва is lowercase here"] is None, "already folded: the content column holds it"
         assert rows[RU] is not None and "москва" in rows[RU]
-        assert _fts_escape(SMART) == "user smart quotes note", "a possessive finds the word itself"
+        assert _fts_escape(SMART) == "user users smart quotes note", "a possessive finds the word itself"
     finally:
         m.close()
 

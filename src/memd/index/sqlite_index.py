@@ -2509,11 +2509,13 @@ _CONTRACTION = re.compile(r"[^\W\d_]+['’](?:t|m|re|ve|ll|d)", re.I)
 def _is_filler(tok: str, part: str) -> bool:
     """Whether `part`, the term of the punctuated token `tok`, says no more
     than a stopword: a contraction (don't, we'll) or stopwords joined by
-    punctuation (and/or). A hyphen joins a real compound (in-between)."""
+    punctuation (and/or). A hyphen joins a real compound (in-between), and
+    single letters are an abbreviation (A.I.)."""
     if tok.isalnum() or "-" not in part or part in tok.lower():
         return False
     return (_CONTRACTION.fullmatch(tok.strip(".,;:!?()[]{}'’")) is not None
-            or all(w in _FTS_STOPWORDS for w in part.split("-")))
+            or (all(w in _FTS_STOPWORDS for w in part.split("-"))
+                and any(len(w) > 1 for w in part.split("-"))))
 
 
 def _fts_escape(query: str) -> str:
@@ -2531,12 +2533,13 @@ def _fts_escape(query: str) -> str:
     Every other token (all ASCII text) is lowercased.
 
     A token with punctuation inside it is one phrase (textnorm.phrase_term):
-    token.py is "token-py". Its parts are not terms of their own: search_bm25
+    token.py is "token-py". It is also the parts as one word (joined_terms:
+    Ph.D. is "ph-d" and "phd"), for a record without the punctuation. Its parts are not terms of their own: search_bm25
     ORs the terms and find_ids takes each hit as evidence for a delete, so
     `example` and `com` would make forget("jane@example.com") delete every
     address of that domain. A contraction (don't) or a list of stopwords
-    (and/or) is as common as a stopword: it is a term only when it is the
-    whole query."""
+    (and/or) is as common as a stopword: it gives terms only when it is the
+    whole query. So does the possessive of a stopword (that's)."""
     words = []
     folded = []  # the distinct terms that came from a folded token
     seen: set[str] = set()
@@ -2545,16 +2548,17 @@ def _fts_escape(query: str) -> str:
         fold = textnorm.needs_fold(tok)
         # a folded term is not lowercased again: lower() would undo casefold
         # where they differ (Cherokee casefolds to its capitals)
-        parts = textnorm.query_terms(tok) if fold else [textnorm.phrase_term(tok.lower())]
-        for part in parts:
-            if not part or part in _FTS_STOPWORDS or part in seen:
+        groups = textnorm.query_terms(tok) if fold else [textnorm.token_terms(tok.lower())]
+        for group in groups:
+            if len(toks) > 1 and group and (group[0] in _FTS_STOPWORDS or _is_filler(tok, group[0])):
                 continue
-            if len(toks) > 1 and _is_filler(tok, part):
-                continue
-            seen.add(part)
-            words.append(part)
-            if fold:
-                folded.append(part)
+            for part in group:
+                if part in _FTS_STOPWORDS or part in seen:
+                    continue
+                seen.add(part)
+                words.append(part)
+                if fold:
+                    folded.append(part)
     if len(folded) > MAX_FOLDED_TERMS:
         # a CJK query of N characters is N-1 bigrams: 50,000 characters were
         # 50,000 OR terms (26 s on FTS5). Keep MAX_FOLDED_TERMS of them, spread

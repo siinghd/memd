@@ -126,6 +126,13 @@ A vowel sign or a tone mark is part of its word ("दिल्ली" is one ter
 A query word with **punctuation** in it is a phrase. An email address, a
 file path, a version or a URL finds the records that have its parts in the
 same sequence. It does not find a record that has only some of the parts.
+It also finds the parts written as one word: "Ph.D." finds "PhD".
+
+The same rule applies to `find_ids` and `forget()`. With the hash embedder,
+a vector alone is not sufficient for a delete: the record must also have the
+words of the query in the same sequence. With a real embedder, a record with
+a very similar meaning can match without these words. An entity key can also
+match. Thus examine the result of `find_ids` before you delete.
 
 An optional **reranker** reorders the top 30 of the bm25 lane (plus the
 vector lane with a real embedder). The reranker is Jev with a TypeSafe key,

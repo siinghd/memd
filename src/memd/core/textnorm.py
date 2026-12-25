@@ -175,6 +175,15 @@ _WIDE_STOPS = str.maketrans({c: " " for c in "！（），：；？［］｛｝"
 MAX_PHRASE_WORDS = 64
 _PHRASE_WORD = re.compile(r"[^-_]+")
 _POSSESSIVE = re.compile(r"['’]s$")
+# joined_terms(): the longest token that people also write as one word (a URL
+# or a long path is not), a comma that groups digits (50,000), a time (9:30),
+# punctuation between two digits, and the contractions that make another word
+# without the apostrophe (we'll, I'd, we're)
+MAX_JOINED = 64
+_DIGIT_GROUP = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+_CLOCK = re.compile(r"(\d{1,2}):(\d{2})")
+_NUMBER_PUNCT = re.compile(rf"\d[^\w{MARKS}-]+\d")
+_OTHER_WORD = re.compile(r"['’](?:ll|d|re)$")
 
 
 def lone_surrogate(s: str) -> int:
@@ -341,8 +350,7 @@ def phrase_term(token: str) -> str:
     run of punctuation inside it one "-". Both lexical backends split a
     record at punctuation and read a quoted term with a "-" as a phrase, so
     jane.doe@example.com is the phrase `jane doe example com`: the address,
-    not each record that has one of its words. (The punctuation was deleted:
-    "janedoeexamplecom" matched nothing.) A possessive 's is dropped:
+    not each record that has one of its words. A possessive 's is dropped:
     "Alice's" finds "Alice" as well as "Alice's". The phrase is the first
     MAX_PHRASE_WORDS words. Lowercase or fold first."""
     term = "-".join(p for p in _NONWORD.split(_POSSESSIVE.sub("", _strip(token))) if p)
@@ -363,13 +371,42 @@ def _strip(token: str) -> str:
     return token[i:n]
 
 
-def query_terms(token: str) -> list[str]:
-    """The terms of one query token that needs_fold(): folded, each CJK run
-    as its bigrams, and the text between runs as a phrase_term()."""
-    out: list[str] = []
+def joined_terms(token: str) -> list[str]:
+    """The other spellings of a token with punctuation inside it: its parts
+    as one word (Ph.D. -> phd, Node.js -> nodejs, 1990's -> 1990 and 1990s).
+    Such a term holds every part, so it is no weaker evidence than the
+    phrase. Punctuation between two digits is part of the number and stays:
+    1.2.3 is not 123, and 10.42.7.19 is not 1042719. Only a comma that
+    groups digits (50,000) and the colon of a time (9:30) can go. Lowercase
+    or fold first."""
+    if len(token) > 4 * MAX_JOINED:
+        return []
+    token = _strip(token)
+    if len(token) > MAX_JOINED or _NONWORD.search(token) is None or _OTHER_WORD.search(token):
+        return []
+    out = []
+    for t in dict.fromkeys((_POSSESSIVE.sub("", token), token)):
+        t = _DIGIT_GROUP.sub("", _CLOCK.sub(r"\1\2", t) if _CLOCK.fullmatch(t) else t)
+        out.append(_NONWORD.sub("-" if _NUMBER_PUNCT.search(t) else "", t))
+    return out
+
+
+def token_terms(token: str) -> list[str]:
+    """The terms of one query token without CJK: its phrase_term() first,
+    then its joined_terms(). Lowercase or fold first."""
+    return list(dict.fromkeys(t for t in (phrase_term(token), *joined_terms(token)) if t))
+
+
+def query_terms(token: str) -> list[list[str]]:
+    """The terms of one query token that needs_fold(), folded: a list for
+    each CJK bigram, and the token_terms() of each text between CJK runs."""
+    out: list[list[str]] = []
     for chunk in fold(token.translate(_WIDE_STOPS)).replace('"', " ").split():
         for cjk, part in segments(chunk):
-            out += bigrams(part) if cjk else [w for w in (phrase_term(part),) if _ALNUM.search(w)]
+            if cjk:
+                out += [[b] for b in bigrams(part)]
+            elif _ALNUM.search(part):
+                out.append(token_terms(part))
     return out
 
 
