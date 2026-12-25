@@ -73,6 +73,11 @@ turns go through the extractor (pattern-based by default, an LLM with
 already knows, and the log rotates into a segment. You can run extraction
 again because memd keeps the raw lane.
 
+The pattern extractor prefers no fact to a wrong fact. It keeps "always" and
+"never" in a rule, and ignores a job that you negate, wish for or had in the
+past. It reads a name only if the name starts with a capital letter: "my name
+is anna" gives no fact. The raw turn is always searchable.
+
 The LLM extractor sees each turn's speaker and time, so it attributes
 each fact to the speaker who said it. memd never retries a call that fails
 (provider error, timeout, an empty, cut-off, oversized or malformed reply).
@@ -83,13 +88,29 @@ That chunk's turns go through the pattern extractor instead, and
 
 **Supersedence.** memd consolidates a fact written on an entity key
 (`remember(..., entity_keys=["user.editor"])`) against the current facts on
-that key for the same org, agent and user. It drops a near-duplicate, and a
-different statement supersedes the old one. memd invalidates the old version,
-but does not delete it. `get(id, history=True)` walks the chain, and
+that key for the same org, agent and user. A different statement supersedes
+the old one, also when only one word is different. These rules apply:
+
+- `t_event` decides which statement is newer, not the order of the writes. If
+  you import an old conversation after a newer one, the newer value stays
+  current, and memd keeps the old value in the history. If the times are
+  equal, the last write wins.
+- Content from the `web` and `import` tiers does not supersede a fact from the
+  `user` or `agent` tier. The two facts stay current, and the packed context
+  fences the untrusted one. The next update from a trusted source supersedes
+  the two.
+- `close_session` drops a fact that repeats the current statement. If a more
+  trusted source repeats it, memd keeps the new fact. `remember` always
+  writes a record, and one of the two records then supersedes the other.
+- Two facts that come from the same turn do not supersede each other.
+
+memd invalidates the old version, but does not delete it.
+`get(id, history=True)` walks the chain, and
 `search(as_of=ms)` asks what was valid at a past time. A fact with
 `valid_from` holds from then on; one without holds from the start. Searches
 without `as_of` see only current facts. A fact without an entity key
-supersedes nothing, and no other fact supersedes it.
+supersedes nothing, and no other fact supersedes it. `close_session` drops
+such a fact if 85% of its words are the same as those of a current one.
 
 ## Provenance and trust
 
