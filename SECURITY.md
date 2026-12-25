@@ -589,9 +589,20 @@ When you restore its bytes from a backup, memd serves it again.
 
 1. Set `MEMD_ADMIN_KEY` to a high-entropy value. Never give it to
    applications. Mint per-namespace keys with
-   `memd key create --namespace <ns>`.
+   `memd key create --namespace <ns>`. To replace the operator key, change
+   the variable and start the server again. The old key then stops: memd
+   keeps this key in memory only. Versions 0.5.2 and earlier wrote it to
+   `keys.toml.json`, and the old key continued to work. The first start of
+   a later version removes those records.
 2. Put a TLS proxy in front of the process, so that TLS ends at the proxy.
-   memd speaks plain HTTP.
+   memd speaks plain HTTP. A proxy in a different container or on a
+   different host does not connect from `127.0.0.1`. For such a proxy, set
+   `FORWARDED_ALLOW_IPS` to its address or CIDR range (uvicorn reads this
+   variable). If you do not, memd sees one address for
+   all clients, and they share one limit for failed authentications. Bad
+   keys from one client can then block the operator key for all of them. memd
+   logs a warning one time when it ignores `X-Forwarded-For`. WARNING: Do
+   not use `*`: a client can then choose its own address.
 3. Bind to `127.0.0.1`, unless something else enforces authentication
    (authn) at the edge. Do the same for the write-forwarding endpoint
    (`MEMD_FORWARD_HOST`, default `127.0.0.1`). Make sure that only the
