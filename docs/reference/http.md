@@ -25,6 +25,9 @@ machine-readable `code` (for example `not_found`, `rate_limited`,
 client sends it in chunks. Numbers must be finite: memd refuses `NaN`,
 `Infinity` and a number that is too large for a float (400). A time
 (`as_of`, `t_event`, `valid_from`) must fit in a signed 64-bit integer (422).
+A scope id (`user_id`, `session_id`, `agent_id`, `org_id`) must not be an empty
+string (422). Leave it out, or send `null`, to set no scope. A path with a `.`
+or `..` segment gets a 404, also in the encoded form.
 
 **Export.** `POST /v1/ns/{ns}/export` needs a key that is not pinned to a
 user, or a pinned key that has the override capability (403). If the server

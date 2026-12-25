@@ -20,7 +20,7 @@ export type Source = "user" | "agent" | "tool" | "web" | "import";
 /** Chat role. `user` maps to the user tier, `assistant`/`agent` to agent, anything else to tool. */
 export type Role = "user" | "assistant" | "agent" | "system" | "tool" | (string & {});
 
-/** Scope filters shared by writes and reads (a hierarchy: org > agent > user > session). */
+/** Scope filters shared by writes and reads (a hierarchy: org > agent > user > session). An empty string is a 422. */
 export interface ScopeFields {
   user_id?: string | null;
   session_id?: string | null;

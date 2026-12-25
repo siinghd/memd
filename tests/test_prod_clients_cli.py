@@ -353,6 +353,52 @@ def test_a_native_record_the_store_cannot_hold_is_refused_before_anything_is_wri
     assert len(_kept(root)) == 1
 
 
+def _logged(root, *changes) -> list[str]:
+    """Records as an earlier version logged them: past the append check."""
+    from memd.core.schema import MemoryRecord
+    from memd.storage import engine as se
+
+    m = Memory(root)
+    try:
+        good = json.loads(m.export_jsonl().splitlines()[0])
+        recs = [MemoryRecord.from_dict({**good, "id": f"old-{i}", **c}) for i, c in enumerate(changes)]
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(se, "require_storable", lambda rec: None)
+            m._ns_for("default").append(recs)
+    except ValueError:  # (the index refused what the log took)
+        pass
+    finally:
+        m.close()
+    return [r.id for r in recs]
+
+
+def test_an_export_names_the_records_an_import_will_refuse(tmp_path, capsys):
+    root = _store(tmp_path / "d", 2)
+    out = tmp_path / "b.jsonl"
+    assert main(["export", "--data", root, "--out", str(out)]) == 0
+    assert "warning" not in capsys.readouterr().err
+    ids = _logged(root, {"time": {"t_event": "2024-01-01"}}, {"time": {"t_event": 2**70}})
+    for args in (["--out", str(out)], []):
+        assert main(["export", "--data", root, *args]) == 0
+        err = capsys.readouterr().err
+        assert "warning: 2 record(s)" in err and "memd import" in err, err
+        assert all(i in err for i in ids) and "time.t_event" in err
+    assert len(_lines(out)) == 4
+    assert main(["import", "memd", "--export", str(out), "--data", str(tmp_path / "r")]) == 1
+
+
+def test_a_link_with_an_integer_target_is_restored(tmp_path, capsys):
+    """The index of an upgraded store serves it, so its backup must restore."""
+    root = _store(tmp_path / "d", 1)
+    _logged(root, {"kind": "link", "meta": {"target": 5}})
+    out = tmp_path / "b.jsonl"
+    assert main(["export", "--data", root, "--out", str(out)]) == 0
+    assert "warning" not in capsys.readouterr().err
+    new = str(tmp_path / "r")
+    assert main(["import", "memd", "--export", str(out), "--data", new]) == 0
+    assert {r["id"]: r["meta"] for r in _kept(new)}["old-0"] == {"target": "5"}
+
+
 def test_a_scope_id_that_is_not_a_string_never_reaches_the_log(tmp_path):
     # the same loss through the Python API: the check is in the store
     root = _store(tmp_path / "d", 1)

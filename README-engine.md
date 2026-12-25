@@ -422,13 +422,18 @@ Point clients (or a plain load balancer) at ANY node:
 - **Membership** is a heartbeat object per node in the bucket
   (`_cluster/nodes/<id>.json`, every TTL/3), judged from one LIST on the
   bucket's own clock. No gossip, no consensus, nothing else to run.
-  `--advertise` (`MEMD_ADVERTISE_URL`) is the URL peers use.
+  `--advertise` (`MEMD_ADVERTISE_URL`) is the URL peers use. An IPv6 address
+  needs brackets there (`http://[::1]:8700`); the default URL has them. A node
+  does not start with a URL that peers cannot use.
 - **Handoff.** SIGTERM: the node deregisters, drains, flushes and releases
   its leases - peers take over at once. A crash: its leases go stale after
   `MEMD_LEASE_TTL_S` and a live node serves the next request for each namespace (and
   claims the lease again). memd fences a frozen node (GC pause, VM freeze)
   when it resumes. Its writes fail and do not go into the log of
   the new owner.
+- **One cluster secret.** Set the same `MEMD_CLUSTER_SECRET` on every node. A
+  node refuses (403 `bad_route_header`) a request from a peer that has a
+  different one. To change it, stop all nodes first.
 - **One operator key.** Set the same `MEMD_ADMIN_KEY` on every node. While you
   replace it node by node, the nodes have different keys. Each node then
   refuses (401) the key of the others, also in a request from a peer.
@@ -841,6 +846,15 @@ turns the LLM extracted. memd never bills the local pattern extractor.
 | REST | `memd serve --http` (:8700) | `/v1/ns/{ns}/events`, `/memories`, `/search`, `/export`, ... |
 | MCP | `memd serve --mcp` | exactly 4 tools: memory_search / memory_save / memory_forget / memory_status |
 | TypeScript SDK | `npm install memd-engine` ([sdk-ts/](sdk-ts/README.md)) | the REST door, typed, for Node ≥ 18, Bun, Deno and edge runtimes (Workers, Vercel Edge) |
+
+Over REST, an empty scope id (`user_id`, `agent_id`, `session_id` or `org_id`
+is `""`) causes a 422 on every route. An empty value can come from a missing
+variable in your code, and memd must not read it as "all users". Leave the field out, or send `null`, to
+set no scope. In the embedded API, a read with `user_id=""` finds only the
+records that have no user.
+
+The MCP tool `memory_forget` takes a query or the id of one record. With an id,
+it deletes that record only.
 
 ## What's inside
 
@@ -1362,7 +1376,9 @@ The `memd` commands use the data root in `--data`. Without it, they use
 `MEMD_STATE_DIR` before `MEMD_DATA`, as the server does. `export`,
 `reindex`, `rebuild-index` and `status` stop with exit code 1 if the data
 root or the namespace does not exist. They do not create it. `memd export
---out` replaces the file only when the export is complete.
+--out` replaces the file only when the export is complete. It gives a warning
+with the ids of the records that `memd import memd` will refuse. A store that
+an earlier version wrote can hold such records.
 
 The SLO targets of `bench/slo_bench.py`, with the values measured on one
 machine:

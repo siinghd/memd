@@ -15,6 +15,7 @@ import os
 import time
 from typing import Any
 
+from memd.core.schema import Scope
 from memd.metrics import METRICS
 
 
@@ -91,14 +92,25 @@ def build_mcp(data_dir: str | None = None, namespace: str | None = None):
         rid = mem.remember(content, kind=kind, entity_keys=entity_keys)
         return {"saved": rid}
 
+    def _visible(record_id: str, user_id: str | None) -> dict[str, Any] | None:
+        """The live record with this id, if a search for `user_id` can see it."""
+        rec = mem.get(record_id)
+        if rec is None or user_id is None or Scope(user=user_id).contains(Scope.from_dict(rec["scope"])):
+            return rec
+        return None
+
     @mcp.tool()
     @_tool_metric("memory_forget")
     def memory_forget(query_or_id: str, confirm: bool = False, user_id: str | None = None) -> dict[str, Any]:
-        """Delete memories matching a query (or a single id). Returns what it
-        will delete; call again with confirm=true to execute. Deletion is
-        destructive - always show the user the list first."""
+        """Delete memories matching a query, or one memory by its id (from
+        memory_search or this tool's preview). Returns what it will delete;
+        call again with confirm=true to execute. Deletion is destructive -
+        always show the user the list first."""
+        rec = _visible(query_or_id, user_id)
+        if rec is not None and confirm:
+            return {"deleted": [rec["id"]] if mem.delete(rec["id"], actor="mcp") else []}
         if not confirm:
-            ids = mem.find_ids(query_or_id, user_id=user_id)
+            ids = [rec["id"]] if rec is not None else mem.find_ids(query_or_id, user_id=user_id)
             preview = []
             for rid in ids[:20]:
                 got = mem.get(rid)

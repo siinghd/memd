@@ -314,7 +314,7 @@ def test_any_node_serves_any_namespace(fleet_factory):
     assert {o["Key"].rsplit("/", 1)[1] for o in listed.get("Contents", [])} >= {f"{n}.json" for n in nodes}
 
 
-def test_a_forged_route_header_is_ignored(fleet_factory):
+def test_a_forged_route_header_is_refused(fleet_factory):
     f = fleet_factory()
     for n in ("n1", "n2"):
         f.start(n)
@@ -322,11 +322,11 @@ def test_a_forged_route_header_is_ignored(fleet_factory):
     owner = f.owner("forge")
     other = "n2" if owner == "n1" else "n1"
     # a client claiming to be a routed peer: the signature does not verify, so
-    # the request is routed normally (proxied to the owner), not served here
+    # the request is neither served here nor routed
     bad = dict(H, **{"X-Memd-Route": f"{owner}|{time.time()}|1.2.3.4|deadbeef"})
     r = httpx.post(f"{f.urls[other]}/v1/ns/forge/memories", json={"content": "spoofed hop"},
                    headers=bad, timeout=30)
-    assert r.status_code == 201
+    assert r.status_code == 403 and r.json()["code"] == "bad_route_header"
     assert f.owner("forge") == owner, "a forged header moved the namespace"
 
 

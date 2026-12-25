@@ -185,7 +185,7 @@ def _migrate_legacy_keys(store, data_dir: str, args) -> int:
             store.import_key(args.org, r["namespace"], r["key_id"], r["hash"], name=r.get("name", ""),
                              scopes=scopes, pinned_user=r.get("pinned_user"), created=r.get("created"))
             moved += 1
-        except (OwnershipError, KeyError) as ex:
+        except (OwnershipError, KeyError, ValueError) as ex:
             print(f"skipped {r['key_id']}: {ex}", file=sys.stderr)
             skipped += 1
     print(json.dumps({"migrated": moved, "skipped": skipped, "org": args.org}))
@@ -319,34 +319,69 @@ def _export(args) -> bytes:
     if skipped:
         print(f"warning: the export is incomplete: {skipped} unreadable log frame(s) were left out",
               file=sys.stderr)
+    _warn_unrestorable(blob)
     return blob
 
 
-def _check_storable(rec, i: int, args) -> None:
-    """Refuse a file with a record the store cannot hold, before a Memory is
-    opened: an import is all or nothing."""
+def _warn_unrestorable(blob: bytes) -> None:
+    """Name the records of an export that `memd import` will refuse: a store
+    of an earlier version can hold them, and the operator must learn it when
+    the backup is made, not when it is needed."""
+    bad = []
+    for line in blob.splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        try:
+            _native_record(row)
+        except ValueError as ex:
+            bad.append((row.get("id"), ex))
+    if not bad:
+        return
+    print(f"warning: {len(bad)} record(s) of this export cannot be restored: `memd import memd` "
+          "refuses a file that holds them. Correct or remove their lines before an import:",
+          file=sys.stderr)
+    for rid, ex in bad[:20]:
+        print(f"  {json.dumps(rid)}: {ex}", file=sys.stderr)
+    if len(bad) > 20:
+        print(f"  ... and {len(bad) - 20} more", file=sys.stderr)
+
+
+def _native_record(row: dict):
+    """One line of a memd export as a record the store can hold, or a
+    ValueError."""
+    from memd.core.schema import MemoryRecord, id_text
     from memd.storage.engine import require_storable
 
     try:
-        require_storable(rec)
-    except ValueError as ex:
-        raise _CliError(f"{args.file}: record {i}: {ex}; nothing was imported") from ex
+        rec = MemoryRecord.from_dict(row)
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as ex:
+        raise ValueError(f"not a memd record ({type(ex).__name__}: {ex})") from ex
+    # integer ids that an earlier version logged, as the index holds them
+    if rec.kind == "link" and "target" in rec.meta:
+        rec.meta["target"] = id_text(rec.meta["target"])
+    rec.time.superseded_by = id_text(rec.time.superseded_by)
+    require_storable(rec)
+    return rec
+
+
+def _refused(args, i: int, ex: Exception) -> _CliError:
+    """An import is all or nothing, so each record is checked before a
+    Memory is opened."""
+    return _CliError(f"{args.file}: record {i}: {ex}; nothing was imported")
 
 
 def _import_native(records_in: list[dict], args, ns_name: str) -> int:
     """Full-fidelity restore of a memd export: kind, provenance tiers,
     bitemporal fields, scopes and entity keys preserved verbatim."""
-    from memd.core.schema import MemoryRecord
     from memd.engine.memory import Memory
 
     recs = []
     for i, r in enumerate(records_in, 1):
         try:
-            recs.append(MemoryRecord.from_dict(r))
-        except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as ex:
-            raise _CliError(f"{args.file}: record {i} is not a memd record "
-                            f"({type(ex).__name__}: {ex}); nothing was imported") from ex
-        _check_storable(recs[-1], i, args)
+            recs.append(_native_record(r))
+        except ValueError as ex:
+            raise _refused(args, i, ex) from ex
     for r in recs:
         r.namespace = ns_name  # retarget to the import namespace
     mem = Memory(args.data, namespace=ns_name)
@@ -368,7 +403,7 @@ def _cmd_import(args) -> int:
 
     from memd.core.schema import Kind, MemoryRecord, Scope, Source
     from memd.engine.memory import Memory
-    from memd.storage.engine import _validate_ns
+    from memd.storage.engine import _validate_ns, require_storable
 
     _validate_ns(args.namespace)  # before an open creates the data root
     max_bytes = 100 * 1024 * 1024
@@ -398,7 +433,7 @@ def _cmd_import(args) -> int:
 
         def first(*names: str):
             v = next((src[n] for src in places for n in names if src.get(n) not in (None, "")), None)
-            # a number is an id too; anything else is left for _check_storable to refuse
+            # a number is an id too; anything else is left for require_storable to refuse
             return str(v) if type(v) is int else v
 
         return Scope(user=first("user_id"), agent=first("agent_id"),
@@ -465,9 +500,9 @@ def _cmd_import(args) -> int:
                 t_event=te,
                 meta={"imported_from": args.source, "raw_import": {k: str(v)[:200] for k, v in it.items() if k not in ("memory", "text", "content", "data")}},
             )
-        except ValueError as ex:   # (a time beyond 64 bits)
-            raise _CliError(f"{args.file}: record {i}: {ex}; nothing was imported") from ex
-        _check_storable(rec, i, args)
+            require_storable(rec)
+        except ValueError as ex:
+            raise _refused(args, i, ex) from ex
         records.append(rec)
 
     mem = Memory(args.data, namespace=ns_name)

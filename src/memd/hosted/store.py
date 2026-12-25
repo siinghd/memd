@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterator
 
 from memd.hosted.plans import GAUGES, Plan
-from memd.server.auth import generate_key, hash_secret
+from memd.server.auth import generate_key, hash_secret, require_user_pin
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS org (
@@ -357,6 +357,7 @@ class AdminStore:
         in the same transaction. Returns (full_key, key_id); only the hash of
         the secret is stored."""
         validate_namespace(ns)
+        require_user_pin(pinned_user)
         sc = " ".join(parse_scopes(scopes))
         full, kid = generate_key(ns)
         h = hash_secret(full.rsplit("_", 1)[1])
@@ -373,8 +374,10 @@ class AdminStore:
                    scopes: str | list[str] | None = None, pinned_user: str | None = None,
                    created: int | None = None) -> None:
         """Adopt a legacy (keys.toml.json) key: same `memd_<ns>_<kid>_<secret>`
-        format and the same secret hash, so the key keeps working unchanged."""
+        format and the same secret hash, so the key keeps working unchanged.
+        ValueError for one with an empty pin: the server refuses such a key."""
         validate_namespace(ns)
+        require_user_pin(pinned_user)
         sc = " ".join(parse_scopes(scopes))
         with self.txn() as con:
             if con.execute("SELECT 1 FROM org WHERE id = ?", (org_id,)).fetchone() is None:

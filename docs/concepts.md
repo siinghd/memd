@@ -52,7 +52,8 @@ sides set:
 
 You can pin a REST key to one user (`memd key create --pin-user u1`). Then
 the key's requests apply only to that user. memd refuses a request that names
-another user (403), unless the key also has the override capability. It
+another user (403), unless the key also has the override capability. Over
+REST, an empty user id is an error (422). It does not mean "all users". It
 also refuses an export (403), because an export contains the records of all
 users.
 
