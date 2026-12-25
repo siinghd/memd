@@ -31,7 +31,8 @@ def _cmd_serve(args) -> int:
     app = create_app_from_env(hosted=True if args.hosted else None, cluster=cluster)
     # graceful: SIGTERM stops accepting, drains in-flight requests, then the
     # lifespan hook deregisters the node and releases its leases
-    uvicorn.run(app, host=host, port=port,
+    # "::": asyncio makes an IPv6-only listener of it; None is every interface, both families
+    uvicorn.run(app, host=None if host == "::" else host, port=port,
                 timeout_graceful_shutdown=int(os.environ.get("MEMD_SHUTDOWN_GRACE_S", "30")))
     return 0
 

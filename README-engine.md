@@ -75,6 +75,12 @@ The image runs as **uid 10001**, so a *named volume* (above) works. A
 **bind mount does not** work, unless you either pass `--user "$(id -u):$(id -g)"` or
 `chown 10001` the host directory. Both work (verified). Pick one deliberately.
 
+To change the port in the container, set `MEMD_PORT`. Do not use
+`serve --port`: the health check of the image reads `MEMD_PORT`, and it
+cannot see the flag. The health check connects to `127.0.0.1`.
+Thus, set `MEMD_HOST` only to `0.0.0.0` (the default of the image) or `::`.
+With `MEMD_HOST=::`, memd accepts IPv6 and IPv4 connections.
+
 ## Several processes on one data root
 
 A namespace has **one writer at a time**: the holder of its lock file

@@ -1039,7 +1039,9 @@ def main():  # pragma: no cover
         data_dir=os.environ.get("MEMD_DATA", "./memd-data"),
         admin_key=os.environ.get("MEMD_ADMIN_KEY"),
     )
-    uvicorn.run(app, host=os.environ.get("MEMD_HOST", "127.0.0.1"), port=port)
+    host = os.environ.get("MEMD_HOST", "127.0.0.1")
+    # as in memd.cli: "::" alone would refuse every IPv4 connection
+    uvicorn.run(app, host=None if host == "::" else host, port=port)
 
 
 if __name__ == "__main__":
