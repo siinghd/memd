@@ -1320,6 +1320,7 @@ class Memory:
         src = self._resolve_source(source, role)
         org_id, agent_id = id_text(org_id) or None, id_text(agent_id) or None
         user_id, session_id = id_text(user_id) or None, id_text(session_id) or None
+        actor_id = id_text(actor_id)   # (before the default: 0 is an actor)
         scope = Scope(org=org_id, agent=agent_id, user=user_id, session=session_id)
         rec = MemoryRecord.create(
             namespace=ns.namespace,
@@ -1400,7 +1401,7 @@ class Memory:
                 content=e["content"],
                 scope=scope,
                 source=src,
-                actor_id=e.get("actor_id") or f"{e.get('role', 'user')}:{user_id or session_id or 'anon'}",
+                actor_id=id_text(e.get("actor_id")) or f"{e.get('role', 'user')}:{user_id or session_id or 'anon'}",
                 session_id=session_id,
                 t_event=e.get("t_event"),
                 meta=e.get("meta") or {},
@@ -1482,6 +1483,7 @@ class Memory:
             return run.ids[0]
         src = source if isinstance(source, Source) else Source.parse(source)
         user_id, session_id = id_text(user_id) or None, id_text(session_id) or None
+        actor_id = id_text(actor_id) or "explicit"
         if session_id:
             cap = self._taint_cap(ns, session_id)
             if int(src) > cap:
@@ -1496,7 +1498,7 @@ class Memory:
             content=content,
             scope=Scope(org=org_id, agent=agent_id, user=user_id, session=session_id),
             source=src,
-            actor_id=actor_id or "explicit",
+            actor_id=actor_id,
             session_id=session_id,
             entity_keys=ekeys,
             t_event=t_event,
@@ -1520,7 +1522,7 @@ class Memory:
         METRICS.inc("memd_writes_total", help="raw/explicit lane writes", ns=ns.namespace, kind=kind, source=src.name.lower())
         METRICS.inc("memd_remembers_total", ns=ns.namespace)
         self._embed_worker.submit(ns.namespace, rec.id, rec.content)
-        self._audit_for(ns.namespace).append(actor=actor_id or "explicit", action="remember", target=rec.id, detail={"entity_keys": ekeys})
+        self._audit_for(ns.namespace).append(actor=actor_id, action="remember", target=rec.id, detail={"entity_keys": ekeys})
         return rec.id
 
     @contextlib.contextmanager

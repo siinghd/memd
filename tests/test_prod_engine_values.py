@@ -186,6 +186,23 @@ def test_user_zero_is_a_user(tmp_path):
         m.close()
 
 
+def test_actor_zero_is_an_actor(tmp_path):
+    """Integer 0 was replaced by the default actor, in the record and in the
+    audit log. An empty actor still means the default."""
+    m = _mem(tmp_path / "d")
+    try:
+        added = m.add("p", actor_id=0, user_id=5)[0]
+        batched = m.add_events([{"content": "q", "actor_id": 0, "user_id": 5}])[0]
+        remembered = m.remember("r", actor_id=0, user_id=5)
+        for rid in (added, batched, remembered):
+            assert m.get(rid)["provenance"]["actor_id"] == "0"
+        actors = {e["target"]: e["actor"] for e in m.audit.read()}
+        assert (actors[added], actors[remembered]) == ("0", "0")
+        assert m.get(m.add("s", actor_id="", user_id=5)[0])["provenance"]["actor_id"] == "user:5"
+    finally:
+        m.close()
+
+
 def test_closing_the_session_of_user_zero_takes_no_other_users_rows(tmp_path):
     m = _mem(tmp_path / "d")
     try:
