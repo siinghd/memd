@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
+
+if TYPE_CHECKING:  # imported lazily at run time: the client alone stays light
+    from memd.engine.memory import SearchResult
 
 _log = logging.getLogger(__name__)
 
@@ -99,7 +102,7 @@ class HostedMemory:
         return self.add_events(events, namespace=kw.get("namespace"))
 
     # -- reads --------------------------------------------------------
-    def search(self, query: str, **kw) -> Any:
+    def search(self, query: str, **kw) -> SearchResult:
         from memd.engine.memory import SearchResult, SearchHit
 
         body: dict[str, Any] = {"query": query}
