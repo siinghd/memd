@@ -363,7 +363,7 @@ def _logged(root, *changes) -> list[str]:
         good = json.loads(m.export_jsonl().splitlines()[0])
         recs = [MemoryRecord.from_dict({**good, "id": f"old-{i}", **c}) for i, c in enumerate(changes)]
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(se, "require_storable", lambda rec: None)
+            mp.setattr(se, "_require_values", lambda rec: None)
             m._ns_for("default").append(recs)
     except ValueError:  # (the index refused what the log took)
         pass
