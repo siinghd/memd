@@ -453,17 +453,20 @@ def _cmd_import(args) -> int:
         if not text:
             continue
         te = t_event_of(it)
-        rec = MemoryRecord.create(
-            namespace=ns_name,
-            kind=Kind.FACT,
-            content=str(text),
-            scope=norm_scope(it),
-            source=Source.IMPORT,
-            actor_id="import",
-            entity_keys=[],
-            t_event=te,
-            meta={"imported_from": args.source, "raw_import": {k: str(v)[:200] for k, v in it.items() if k not in ("memory", "text", "content", "data")}},
-        )
+        try:
+            rec = MemoryRecord.create(
+                namespace=ns_name,
+                kind=Kind.FACT,
+                content=str(text),
+                scope=norm_scope(it),
+                source=Source.IMPORT,
+                actor_id="import",
+                entity_keys=[],
+                t_event=te,
+                meta={"imported_from": args.source, "raw_import": {k: str(v)[:200] for k, v in it.items() if k not in ("memory", "text", "content", "data")}},
+            )
+        except ValueError as ex:   # (a time beyond 64 bits)
+            raise _CliError(f"{args.file}: record {i}: {ex}; nothing was imported") from ex
         _check_storable(rec, i, args)
         records.append(rec)
 

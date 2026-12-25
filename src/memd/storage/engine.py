@@ -262,7 +262,7 @@ def require_storable(rec: MemoryRecord) -> None:
             raise ValueError(f"field {name!r} must be a string, not {type(v).__name__}")
     for name in ("t_event", "t_ingested", "valid_from", "invalidated_at"):
         v = getattr(t, name)
-        if v is not None and not (isinstance(v, (int, float)) and abs(v) < 2**63):
+        if v is not None and not (isinstance(v, (int, float)) and -2**63 <= v < 2**63):
             raise ValueError(f"field 'time.{name}' must be a time in milliseconds")
     _require_unicode_records([rec])
 

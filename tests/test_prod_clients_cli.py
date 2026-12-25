@@ -337,9 +337,9 @@ def test_a_mem0_row_the_store_cannot_hold_is_refused_before_anything_is_written(
 
 
 @pytest.mark.parametrize("bad", [
-    {"scope": {"user": 7}}, {"scope": {"session": ["s"]}}, {"id": 5}, {"content": None}, {"kind": {}},
+    {"scope": {"user": 1.5}}, {"scope": {"session": ["s"]}}, {"content": None}, {"kind": {}},
     {"entity_keys": [1]}, {"time": {"valid_from": {}}}, {"time": {"t_event": 10**30}},
-    {"time": {"t_event": float("inf")}}, {"provenance": {"actor_id": 3}},
+    {"time": {"t_event": float("inf")}}, {"provenance": {"actor_id": ["a"]}},
     {"kind": "link", "meta": {"target": {"a": 1}}}])
 def test_a_native_record_the_store_cannot_hold_is_refused_before_anything_is_written(tmp_path, capsys, bad):
     root = _store(tmp_path / "d", 1)
