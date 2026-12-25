@@ -365,7 +365,7 @@ def _logged(root, *changes) -> list[str]:
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(se, "_require_values", lambda rec: None)
             m._ns_for("default").append(recs)
-    except ValueError:  # (the index refused what the log took)
+    except (ValueError, OverflowError):  # (the index refused what the log took)
         pass
     finally:
         m.close()
