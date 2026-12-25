@@ -55,7 +55,9 @@ this page and with [Security](security.md):
   Stop the process that holds the namespace before an import. If the data
   root or the namespace does not exist, the export stops with exit code 1.
   The export replaces `backup.jsonl` only when it is complete, thus the
-  directory of that file must be writable.
+  directory of that file must be writable. Read the warnings of the export.
+  They give the ids of the records that an import will refuse, because an
+  earlier version stored a bad value. Correct or remove those lines before the import.
   If something kills an export, a hidden file `.backup.jsonl.*.tmp` can stay
   in that directory. It contains memory data: delete it.
 - **A damaged or stale search index:** `memd rebuild-index` builds the index
