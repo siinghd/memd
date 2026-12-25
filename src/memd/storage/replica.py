@@ -996,6 +996,9 @@ class ReplicaStore(NamespaceStore):
                         skipped = list(self.last_export_skipped)
                 finally:
                     del self._load_checkpoints
+                # (one the writer already keeps as unreadable is lost, not
+                # deleted by a fold: the export says so, as the writer's does)
+                skipped += [self._lost_segment(s) for s in missing if s.get("unreadable")]
                 missing = [s for s in missing if not s.get("unreadable")]
                 again = self.store.get_versioned(self.manifest_key)
                 if not missing and (again is None) == (self._manifest_ver is None) and (

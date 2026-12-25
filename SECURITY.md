@@ -571,6 +571,11 @@ lose the frame:
     TypeScript SDK sets `lastExportSkippedFrames`, and embedded `Memory` also
     sets `last_export_skipped_frames`.
 
+    These counts and the audit entry also include each segment that memd
+    cannot read or cannot find. Its entry in `skipped_frames` gives the path of the
+    segment as `log`, `0` as `at`, and `damaged` or `missing` as `fault`. If
+    the count is not 0, do not use the export as a complete backup.
+
     A damaged `ops` frame still refuses the export (now with an error
     status, not a 200 stream cut short). If memd left out a delete, the
     export would contain the records that it deleted, hard-deleted text
@@ -619,6 +624,8 @@ memd acknowledges a write only after an fsync of the log succeeds:
   the write again. memd then moves the log into a new segment before it
   accepts the next write.
 - *A manifest commit fails.* memd deletes nothing until a commit succeeds.
+  If the commit of a compaction fails, a hard delete stays due until a later
+  compaction deletes the old segments.
   If the commit at a close fails, `close()` raises the error after it
   releases the namespace. You lose no acknowledged write, because the next
   open reads the log.

@@ -637,7 +637,7 @@ def _rotated_after(seg: dict, ts: int) -> bool:
 # lock descriptors (_after_fork_in_child), and every store and engine opened
 # before the fork refuses to work in it (ForkedProcessError).
 
-_OWNER_FDS: dict[str, int] = {}   # lock path -> the fd holding its flock
+_OWNER_FDS: dict[int, str] = {}   # the fd holding a flock -> its lock path
 # re-entrant: a store dropped without a close releases its lock from the
 # garbage collector (NamespaceStore._owner_guard), which may run inside it
 _OWNER_LOCK = threading.RLock()
@@ -671,7 +671,7 @@ def _after_fork_in_child() -> None:
     global _OWNER_LOCK
     # a finalized store would close SQLite connections the parent still uses
     _INHERITED.extend(list(_LIVE_STORES))
-    for fd in [*_OWNER_FDS.values(), *_CACHE_LOCK_FDS]:
+    for fd in [*_OWNER_FDS, *_CACHE_LOCK_FDS]:
         with contextlib.suppress(OSError):
             os.close(fd)
     _OWNER_FDS.clear()
@@ -722,56 +722,81 @@ def read_owner_lock(lock_path: str) -> str | None:
         return None
 
 
-def _acquire_owner(lock_path: str, holder: str | None = None) -> bool:
-    """Exclusive advisory lock: one holder per path, whatever the process.
-    It writes `holder` (default: the pid) into the file: whoever finds the
-    namespace busy reads it there to reach its writer (memd.engine.forward)."""
+def _still_guards(fd: int, lock_path: str) -> bool:
+    """The file `fd` has locked is the one at `lock_path`. False once the
+    data directory was deleted (and perhaps created again): the lock then
+    guards a file no other opener will ever see."""
+    try:
+        held = os.fstat(fd)
+    except OSError:
+        return False
+    try:
+        cur = os.stat(lock_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True   # cannot tell: the lock is not given up on a guess
+    return (held.st_dev, held.st_ino) == (cur.st_dev, cur.st_ino)
+
+
+def _acquire_owner(lock_path: str, holder: str | None = None) -> int | None:
+    """Exclusive advisory lock: one holder per lock file, whatever the
+    process. Returns the fd that holds it, for _release_owner (None: no
+    flock on this platform). It writes `holder` (default: the pid) into the
+    file: whoever finds the namespace busy reads it there to reach its
+    writer (memd.engine.forward)."""
     try:
         import fcntl
     except ImportError:  # pragma: no cover - non-POSIX
-        return False
+        return None
     with _OWNER_LOCK:
-        # (flock alone would refuse a second fd of this process too; asked
-        # first, no fd is opened for it)
-        busy = lock_path in _OWNER_FDS
-        if not busy:
-            make_dirs(os.path.dirname(lock_path))
-            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-            try:
+        while True:
+            # (where flock is emulated with POSIX locks - NFS - it does not
+            # refuse a second fd of this process, and closing that fd would
+            # drop the first one's lock: so ask before opening the file)
+            busy = any(path == lock_path and _still_guards(fd, path)
+                       for fd, path in _OWNER_FDS.items())
+            if not busy:
+                make_dirs(os.path.dirname(lock_path))
+                fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError:
-                    busy = True
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError:
+                        busy = True
+                    else:
+                        if _still_guards(fd, lock_path):
+                            os.ftruncate(fd, 0)
+                            os.write(fd, (holder or str(os.getpid())).encode())
+                            _OWNER_FDS[fd] = lock_path
+                            return fd
+                except BaseException:
+                    # (a full disk) an fd nothing tracks would keep the lock
+                    # until this process ends
                     os.close(fd)
-                else:
-                    os.ftruncate(fd, 0)
-                    os.write(fd, (holder or str(os.getpid())).encode())
-                    _OWNER_FDS[lock_path] = fd
-            except BaseException:
-                # (a full disk) an fd nothing tracks would keep the lock
-                # until this process ends
+                    raise
                 os.close(fd)
-                raise
-        if busy:
-            raise NamespaceBusyError(
-                "namespace is already open in another process, or in another Memory of this "
-                f"process (lock: {lock_path}). "
-                "memd has one writer per namespace: a second writer silently "
-                "destroys acked data. With forwarding on (the default, "
-                "MEMD_FORWARDING=auto), a Memory sends its calls to that writer. "
-                "MEMD_ALLOW_MULTI_PROCESS=1 turns this check off, for recovery "
-                "tools only.") from None
-        return True
+            if busy:
+                raise NamespaceBusyError(
+                    "namespace is already open in another process, or in another Memory of this "
+                    f"process (lock: {lock_path}). "
+                    "memd has one writer per namespace: a second writer silently "
+                    "destroys acked data. With forwarding on (the default, "
+                    "MEMD_FORWARDING=auto), a Memory sends its calls to that writer. "
+                    "MEMD_ALLOW_MULTI_PROCESS=1 turns this check off, for recovery "
+                    "tools only.") from None
+            # the file was deleted between the open and the lock: take the new one
 
 
-def _release_owner(lock_path: str) -> None:
+def _release_owner(fd: int | None) -> None:
+    """Release the lock `fd` holds. By fd, not by path: the path may name
+    the lock file of another store by now (a data directory created again)."""
     try:
         import fcntl
     except ImportError:  # pragma: no cover
         return
     with _OWNER_LOCK:
-        fd = _OWNER_FDS.pop(lock_path, None)
-        if fd is None:
+        if fd is None or _OWNER_FDS.pop(fd, None) is None:
             return
         try:
             # emptied while still held: a released namespace names no holder
@@ -1025,7 +1050,8 @@ class NamespaceStore:
         # pointed memd at S3 - which is exactly the deployment where two
         # writers are most likely.
         self._owner_path = None
-        self._owner_guard = None   # releases _owner_path, once
+        self._owner_fd = None      # the fd that holds the lock at _owner_path
+        self._owner_guard = None   # releases _owner_fd, once
         self._owner_lease = None
         # the manifest's version as this process last read or wrote it: every
         # manifest write is a compare-and-swap on it (see _persist_manifest)
@@ -1058,12 +1084,13 @@ class NamespaceStore:
                 root = getattr(store, "root", None)
                 if root:
                     lock_path = owner_lock_path(root, namespace)
-                    if _acquire_owner(lock_path, getattr(store, "lease_holder", None)):
-                        self._owner_path = lock_path
+                    fd = _acquire_owner(lock_path, getattr(store, "lease_holder", None))
+                    if fd is not None:
+                        self._owner_path, self._owner_fd = lock_path, fd
                         # also when this store is dropped without a close: no
                         # one else could release the lock, and it is not
                         # shared with the store that replaces it
-                        self._owner_guard = weakref.finalize(self, _release_owner, lock_path)
+                        self._owner_guard = weakref.finalize(self, _release_owner, fd)
                         self._owner_guard.atexit = False
         safe = namespace.replace("/", "__")
         self._cache_lock = None
@@ -1104,6 +1131,12 @@ class NamespaceStore:
         # must not decide what is garbage (see _persist_manifest)
         self._uncommitted = False
         self._manifest_tried: set[str] = set()   # versions of commits that raised
+        # what a compaction replaced and has not deleted yet (object keys), and
+        # whether a purge is among it: a compaction whose commit or deletes
+        # raised leaves both to the next one, whose own segment list no longer
+        # names them
+        self._unswept: set[str] = set()
+        self._purge_owed = False
         self._evicted = False
         self._closed = False
         self._torn_down = False   # close() ran: the lock is not ours any more
@@ -1123,7 +1156,7 @@ class NamespaceStore:
         # _maintenance_failed)
         self._maint_failure: dict | None = None
         self._maint_retry_at = 0.0
-        # the WAL frames the last export skipped as unreadable (_visible_records)
+        # the WAL frames and segments the last export left out (_visible_records)
         self.last_export_skipped: list[dict] = []
         # purge scrubs of this index in progress - a compaction's (outside the
         # namespace lock), or one an open left to finish in the background
@@ -1241,7 +1274,11 @@ class NamespaceStore:
 
     def lease_lost(self) -> bool:
         """This store was opened under a lease the process no longer holds
-        (fenced after another node reclaimed it)."""
+        (fenced after another node reclaimed it) - or under a local lock file
+        that was deleted, with its data directory: what is at that path now
+        is another store's, and this one must neither write nor collect it."""
+        if self._owner_fd is not None:
+            return not _still_guards(self._owner_fd, self._owner_path)
         if self._owner_lease is None:
             return False
         holds = getattr(self.store, "holds_lease", None)
@@ -3498,6 +3535,9 @@ class NamespaceStore:
                     f"namespace {self.namespace!r} was closed (or evicted from the open cache); "
                     "re-resolve it via the engine")
             raise RuntimeError(f"namespace {self.namespace!r} destroyed")
+        if self._owner_fd is not None and self.lease_lost():
+            self._lose_ownership(LeaseLostError(
+                f"its lock file {self._owner_path} was deleted or replaced"))
 
     def mark_destroyed(self) -> None:
         """Lifecycle hook: block new operations before teardown begins."""
@@ -3688,9 +3728,10 @@ class NamespaceStore:
                 try:
                     # Acquire the writer under _wlock and re-check the
                     # generation there. _seal_wal_writer_locked takes the same
-                    # lock, so this is mutually exclusive with a rotate/compact
-                    # seal. Without it, a seal landing in the gap would make
-                    # _writer() REOPEN the wal handle - and the compaction that
+                    # lock, and waits for an fsync in flight (_sync_busy), so
+                    # this is mutually exclusive with a rotate/compact seal.
+                    # Without it, a seal landing in the gap before that would
+                    # make _writer() REOPEN the wal handle - and the compaction that
                     # sealed it then unlinks the key underneath, re-creating
                     # the pass-22 ghost-inode data loss by race. The check at
                     # the top of the loop is made before this gap and cannot
@@ -3711,19 +3752,13 @@ class NamespaceStore:
                     # claiming them is merely conservative.
                     cur.sync()
                     with self._sync_lock:
-                        # (offsets of a log sealed meanwhile say nothing
-                        # about the one that replaced it)
-                        if self._log_gen == my_gen:
-                            self._synced_pos = max(self._synced_pos, covered_to)
+                        self._synced_pos = max(self._synced_pos, covered_to)
                 except (OSError, ValueError) as ex:
-                    # Either a rotate sealed the log - closed the file -
-                    # meanwhile, and its own fsync says whether our frame is
-                    # durable, or this fsync really failed. This used to
-                    # assume the first, and acked writes whose fsync had
-                    # raised EIO.
+                    # A real failure: no seal closes the file under an fsync
+                    # (it waits for _sync_busy). This used to take it for a
+                    # seal's, and acked writes whose fsync had raised EIO.
                     with self._wlock, self._sync_lock:
-                        if self._log_gen == my_gen:
-                            self._sync_failed(ex)
+                        self._sync_failed(ex)
                 finally:
                     with self._sync_lock:
                         self._sync_busy = False
@@ -3841,9 +3876,10 @@ class NamespaceStore:
 
     def has_due_deletes(self, now_ms_: int | None = None) -> bool:
         """True when at least one scheduled physical purge has passed its
-        deadline (drives opportunistic auto-compaction)."""
+        deadline, or a compaction failed in the middle of one (drives
+        opportunistic auto-compaction)."""
         now = now_ms_ if now_ms_ is not None else now_ms()
-        return any(dl <= now for _, dl in self._pending_hard)
+        return self._purge_owed or any(dl <= now for _, dl in self._pending_hard)
 
     @property
     def pending_hard_deletes(self) -> int:
@@ -3983,18 +4019,28 @@ class NamespaceStore:
 
         The close fsyncs what no appender's fsync has covered yet: the
         appenders still waiting are then done. If it fails, they raise.
+
+        An appender's fsync in flight finishes first. If that one fails, the
+        kernel may have dropped the pages, and the fsync here then succeeds
+        without them: sealed meanwhile, the log read as durable, and the
+        failed write was acked. No frame is written while this waits (the
+        callers hold the ns lock, or have closed the store), so it is bounded.
         """
-        with self._wlock, self._sync_lock:
-            if self._wal_writer is not None:
-                try:
-                    self._wal_writer.close()
-                except Exception as ex:  # noqa: BLE001 - the appenders it concerns raise it
-                    if self._written_pos > self._synced_pos:
-                        self._sync_failed(ex)
-                self._wal_writer = None
-            self._log_gen += 1
-            self._written_pos = 0
-            self._synced_pos = 0
+        while True:
+            with self._wlock, self._sync_lock:
+                if not self._sync_busy:
+                    if self._wal_writer is not None:
+                        try:
+                            self._wal_writer.close()
+                        except Exception as ex:  # noqa: BLE001 - the appenders it concerns raise it
+                            if self._written_pos > self._synced_pos:
+                                self._sync_failed(ex)
+                        self._wal_writer = None
+                    self._log_gen += 1
+                    self._written_pos = 0
+                    self._synced_pos = 0
+                    return
+            time.sleep(0.0002)
 
     def _rotate_locked(self, reason: str) -> str:
         """Fold body (caller holds the ns lock and set _rotating)."""
@@ -4141,7 +4187,8 @@ class NamespaceStore:
             # original seqs in its header (atomic with it - never re-appended)
             quarantined = [dict(s, unreadable=True) for s in damaged]
             kept_names = {s["name"] for s in quarantined}
-            old_names = [s["name"] for s in self.manifest.segments if s["name"] not in kept_names]
+            replaced = {f"{self.prefix}/{s['name']}" for s in self.manifest.segments
+                        if s["name"] not in kept_names}
             if quarantined:
                 METRICS.inc("memd_segments_quarantined_total", len(quarantined),
                             help="damaged segments a compaction could not read and kept",
@@ -4195,12 +4242,18 @@ class NamespaceStore:
             # published below (if the namespace is past the size floor)
             # replaces it.
             self.manifest.compact_seq = self.manifest.seq
-            stale_snapshots = [n for n in (self.manifest.snapshot_name,
-                                           (self.manifest.vector_snapshot or {}).get("name", "")) if n]
+            stale_snapshots = {self._snapshot_key(n) for n in (
+                self.manifest.snapshot_name,
+                (self.manifest.vector_snapshot or {}).get("name", "")) if n}
             self.manifest.snapshot_name, self.manifest.snapshot_seq = "", 0
             self.manifest.vector_snapshot = {}
             # a purge of hard-deleted records: every cache of them must follow
-            purged = sum(1 for op in folded if op.get("op") == "hard_delete") > len(pending_ops)
+            # (also one an earlier compaction began and could not finish: this
+            # fold no longer sees its deletes)
+            purged = self._purge_owed or (
+                sum(1 for op in folded if op.get("op") == "hard_delete") > len(pending_ops))
+            self._purge_owed = purged
+            self._unswept |= replaced | stale_snapshots
             if purged:
                 self.manifest.scrub_seq = self.manifest.seq
             # commit the new-segment-only view BEFORE deleting anything it
@@ -4211,13 +4264,14 @@ class NamespaceStore:
             self._seal_wal_writer_locked()
             self._drop_log(self.wal_key, bounds[0])
             self._drop_log(self.ops_key, bounds[1])
-            for on in old_names:
-                self.store.delete(f"{self.prefix}/{on}")
-            for stale_snapshot in stale_snapshots:
+            for key in sorted(self._unswept):   # (none of them is in the manifest just committed)
                 try:
-                    self.store.delete(self._snapshot_key(stale_snapshot))
-                except Exception:  # noqa: BLE001 - unreferenced now: collected later
-                    pass
+                    self.store.delete(key)
+                except Exception:  # noqa: BLE001
+                    if not key.endswith(".snap"):
+                        raise
+                    continue   # an index snapshot, unreferenced now: collected later
+                self._unswept.discard(key)
             self.manifest.wal_size = 0
             self.manifest.ops_size = 0
             self.manifest.wal_base_seq = self.manifest.seq  # next frame = base+1
@@ -4233,6 +4287,7 @@ class NamespaceStore:
                 self._track_pending_hard(rid, _HELD_FOR_QUARANTINE)
             self._persist_manifest()
             self._maintenance_ok()
+            self._purge_owed = False
             scrub_seq = self.manifest.scrub_seq if purged else 0
             METRICS.set_gauge("memd_pending_purges", len(self._pending_hard), ns=self.namespace)
             rep.segments_out = len(self.manifest.segments)
@@ -4352,13 +4407,15 @@ class NamespaceStore:
           - at most one segment, so there is nothing to merge;
           - an empty WAL and ops log, so there is nothing to apply;
           - no scheduled hard delete, so no purge deadline is waiting;
-          - no quarantined rows, so no decay is pending.
+          - no quarantined rows, so no decay is pending;
+          - no earlier compaction failed before it committed and deleted
+            what it replaced.
         Any doubt falls through to the real compaction.
         """
         try:
             if len(self.manifest.segments) > 1:
                 return False
-            if self._pending_hard:
+            if self._pending_hard or self._uncommitted or self._unswept or self._purge_owed:
                 return False
             if self.store.size(self.wal_key) or self.store.size(self.ops_key):
                 return False
@@ -4441,15 +4498,16 @@ class NamespaceStore:
         and superseded facts lost their supersedence.
 
         A WAL frame that does not read is left out, not refused (it used to
-        make the recovery path itself refuse): last_export_skipped says
-        where it is (see _wal_events)."""
+        make the recovery path itself refuse), and so is a segment that is
+        damaged or missing: last_export_skipped says where it is (see
+        _visible_records)."""
         recs, _skipped = self.export_records()
         for r in recs:
             yield self.export_line(r)
 
     def export_records(self) -> tuple[list[MemoryRecord], list[dict]]:
         """The fold export_jsonl_iter streams, done now: (every record a read
-        can see, in export order; the WAL frames it left out as unreadable -
+        can see, in export order; the WAL frames and segments it left out -
         this export's, whatever another export sets last_export_skipped to
         meanwhile). A streaming surface learns from it, before its first
         byte, whether the export is complete (see Memory.export_stream)."""
@@ -4470,14 +4528,23 @@ class NamespaceStore:
         seq order open and compaction use. Soft- and hard-deleted records are
         left out - a hard-deleted one also while its purge is pending and its
         bytes still sit in a segment. Superseded and quarantined records stay
-        (history; the flags travel with them)."""
-        versions, carried, _ = self._load_checkpoints(where="export-segment")
-        skipped: list[dict] = []
+        (history; the flags travel with them).
+
+        last_export_skipped lists what does not read as {"log", "at",
+        "fault"}: a WAL frame (see _wal_events), or a whole segment - its
+        object key, at 0, "missing" or "damaged"."""
+        lost: list[dict] = []
+        versions, carried, _ = self._load_checkpoints(where="export-segment", unreadable=lost)
+        skipped = [self._lost_segment(s) for s in lost]
         frames = self._wal_events("export-wal", skipped=skipped)
         self.last_export_skipped = skipped
         kept, _pending, _unq, _folded, deferred = _fold_events(
             versions, _merge_events(carried + self._read_ops(), frames), now_ms(), force=False)
         return [r for r in kept if r.id not in deferred]
+
+    def _lost_segment(self, seg: dict) -> dict:
+        key = f"{self.prefix}/{seg['name']}"
+        return {"log": key, "at": 0, "fault": "damaged" if self.store.exists(key) else "missing"}
 
     def export_jsonl(self) -> bytes:
         # buffered variant for CLI/SDK callers that want one blob
@@ -4599,7 +4666,7 @@ class NamespaceStore:
     def _release_ownership(self, *, clean: bool = True, discard: bool = False) -> None:
         if self._owner_guard is not None:
             self._owner_guard()   # _release_owner, at most once
-            self._owner_guard = self._owner_path = None
+            self._owner_guard = self._owner_path = self._owner_fd = None
         if self._owner_lease is not None:
             try:
                 self.store.release_owner(self._owner_lease, clean=clean, discard=discard)
@@ -5065,6 +5132,7 @@ class StorageEngine:
         METRICS.inc("memd_ns_fenced_drops_total",
                     help="open namespaces dropped after losing their lease")
         self._closing(ns, lost=True)
+        stale._seal_wal_writer_locked()   # (a local store holds the log open)
         stale._owner_lease = None       # not ours to release any more
         stale._release_ownership()      # the local flock, if any
         stale._close_index()

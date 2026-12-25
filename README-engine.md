@@ -96,6 +96,9 @@ mem.add("we ship on Fridays", user_id="u1")  mem.add("...", user_id="u1")  # run
   With forwarding off, the second one gets `NamespaceBusyError`. For the best
   speed, share one `Memory` in a process. It is safe to use from many
   threads.
+- **If you delete the data directory, open a new `Memory`.** An open
+  `Memory` stops using its old lock and log. A write through it can raise
+  `LeaseLostError` one time. memd did not apply that write.
 - **Open `Memory` after a fork, not before.** This is important for
   `gunicorn --preload` and for `multiprocessing` with the `fork` start
   method. In the child process, a `Memory` that the parent opened raises

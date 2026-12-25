@@ -6,9 +6,11 @@ and a fork copies it - and then wrote the log beside the first writer.
 """
 import glob
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import time
 import warnings
 
 import pytest
@@ -16,7 +18,9 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from memd import Memory  # noqa: E402
+from memd.core.schema import Kind, MemoryRecord  # noqa: E402
 from memd.storage.engine import NamespaceBusyError, StorageEngine  # noqa: E402
+from memd.storage.objectstore import LeaseLostError  # noqa: E402
 
 SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 CFG = {"embedder": "hash"}
@@ -76,6 +80,48 @@ def test_a_store_dropped_without_a_close_releases_its_lock(tmp_path):
     gc.collect()
     e = StorageEngine(str(tmp_path / "d"))
     e.namespace("n1")
+    e.close()
+
+
+@pytest.mark.parametrize("forwarding", ["auto", "off"])
+def test_a_data_directory_created_again_is_not_busy(tmp_path, forwarding):
+    """rm -rf the directory, then a new Memory on it, with the old one never
+    closed (a notebook, a test fixture): the old lock guards a deleted file."""
+    root = str(tmp_path / "d")
+    old = Memory(root, config=CFG, forwarding=forwarding)
+    for i in range(4):      # (its checkpoint is newer than the new store's)
+        old.add(f"old {i}", user_id="u")
+        old.ns.rotate()
+    shutil.rmtree(root)
+    os.mkdir(root)
+    t0 = time.monotonic()
+    new = Memory(root, config=CFG, forwarding=forwarding)
+    ids = list(new.add("new zero", session_id="s", user_id="u"))
+    assert time.monotonic() - t0 < 15, "it waited for a writer that does not exist"
+    new.close_session("s", user_id="u")
+    new.ns.rotate()
+    # the old store neither writes, nor deletes, nor unlocks the new one's
+    old.close()
+    with pytest.raises(NamespaceBusyError):
+        Memory(root, config=CFG, forwarding="off")
+    ids += new.add("new one", user_id="u")
+    new.close()
+    assert_served(root, ids)
+
+
+def test_a_store_whose_directory_was_deleted_refuses_writes(tmp_path):
+    root = str(tmp_path / "d")
+    e = StorageEngine(root)
+    ns = e.namespace("n1")
+    r = MemoryRecord.create(namespace="n1", kind=Kind.RAW_EVENT, content="x")
+    ns.append([r])
+    shutil.rmtree(f"{root}/ns")
+    with pytest.raises(LeaseLostError):
+        ns.append([r])          # it would go to the deleted log
+    e.namespace("n1").append([r])       # opened again, on a new one
+    e.close()
+    e = StorageEngine(root)
+    assert len(e.namespace("n1").export_records()[0]) == 1
     e.close()
 
 

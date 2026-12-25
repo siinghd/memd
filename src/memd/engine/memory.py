@@ -515,7 +515,8 @@ def forget_fingerprint(ids: list[str]) -> str:
 
 class ExportStream:
     """An export whose fold has run (Memory.export_stream). Iterating yields
-    its NDJSON lines. `skipped_frames`: the unreadable WAL frames it left out
+    its NDJSON lines. `skipped_frames`: the unreadable WAL frames, and the
+    damaged or missing segments, it left out
     (log, byte offset, fault); `skipped`: how many (also set where only the
     count is known - a hosted client). 0: the export is complete."""
 
@@ -2618,7 +2619,8 @@ class Memory:
                           detail={"key_shred": shred} if shred else None)
         return ok
 
-    # how many unreadable WAL frames the last export left out (0: complete) -
+    # how many unreadable WAL frames and segments the last export left out
+    # (0: complete) -
     # see export_stream
     last_export_skipped_frames = 0
 

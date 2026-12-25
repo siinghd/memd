@@ -194,6 +194,58 @@ def test_a_failed_commit_is_retried_by_the_next_fold(tmp_path, monkeypatch):
     assert reopened(root) == FACTS + ["later"]
 
 
+def on_disk(root: str, text: str) -> list[str]:
+    return [p for p in glob.glob(f"{root}/ns/n1/*") if text.encode() in open(p, "rb").read()]
+
+
+@pytest.mark.parametrize("fault", ["commit", "delete"])
+@pytest.mark.parametrize("between", ["nothing", "rotate"])
+def test_a_purge_that_failed_is_finished_by_the_next_compaction(tmp_path, monkeypatch, fault,
+                                                               between):
+    """The failed compaction had already replaced the segment list, so the
+    next one did not know the segment that holds the deleted text: it stayed
+    on disk until a restart, while the purge read as done."""
+    root = str(tmp_path / "d")
+    e = StorageEngine(root)
+    ns = e.namespace("n1")
+    victim = rec("SECRETTEXT")
+    ns.append([victim, rec("keep")])
+    ns.rotate()
+    ns.append_op({"op": "hard_delete", "id": victim.id, "at": 1, "deadline": 1})
+    ns.rotate()     # (the delete is in a segment now, no longer in the ops log)
+    assert on_disk(root, "SECRETTEXT")
+    scrubs: list = []
+    real_scrub = ns.index.scrub
+    monkeypatch.setattr(ns.index, "scrub", lambda *a, **kw: scrubs.append(1) or real_scrub(*a, **kw))
+    with monkeypatch.context() as mp:
+        if fault == "commit":
+            fail_manifest(mp)
+        else:
+            real = LocalObjectStore.delete
+
+            def delete(self, key):
+                if "/seg-" in key:
+                    raise OSError(errno.EIO, "Input/output error")
+                return real(self, key)
+
+            mp.setattr(LocalObjectStore, "delete", delete)
+        with pytest.raises(OSError):
+            ns.compact()
+    assert ns.has_due_deletes() and on_disk(root, "SECRETTEXT")
+    if between == "rotate":
+        ns.append([rec("later")])
+        ns.rotate()
+        assert ns.has_due_deletes()
+    ns.compact()
+    assert not on_disk(root, "SECRETTEXT")
+    assert not ns.has_due_deletes()
+    assert scrubs, "the index cache was not scrubbed of the text"
+    want = ["keep"] + (["later"] if between == "rotate" else [])
+    assert contents(ns) == want
+    e.close()
+    assert reopened(root) == want
+
+
 # ------------------------------------------------- durability-2: short writes
 
 
@@ -428,28 +480,76 @@ def test_an_append_racing_a_close_learns_whether_it_is_durable(tmp_path, monkeyp
         assert isinstance(out["r"], OSError), out
 
 
-def test_a_sync_of_a_sealed_log_confirms_nothing_in_the_next_one(tmp_path, monkeypatch):
-    """The fsync in flight while a rotate sealed the log used to publish its
-    offset into the new log, whose first writes were then acked unsynced."""
+def test_a_seal_waits_for_the_fsync_in_flight(tmp_path, monkeypatch):
+    """Sealed under it, the fsync published its offset into the new log, whose
+    first writes were then acked unsynced - and its failure was dropped."""
     e = StorageEngine(str(tmp_path / "d"))
     ns = e.namespace("n1")
     ns.append([rec("x" * 5000)])
     inside, go = threading.Event(), threading.Event()
-    real = LocalLogWriter.sync
 
     def sync(self):
         inside.set()
         go.wait(10)
 
-    monkeypatch.setattr(LocalLogWriter, "sync", sync)
-    t = threading.Thread(target=lambda: ns.append([rec("y" * 5000)]))
-    t.start()
-    assert inside.wait(10)
-    ns.compact(force=True)
-    monkeypatch.setattr(LocalLogWriter, "sync", real)
-    go.set()
-    t.join(10)
-    assert ns._synced_pos == 0
+    with monkeypatch.context() as mp:
+        mp.setattr(LocalLogWriter, "sync", sync)
+        t = threading.Thread(target=lambda: ns.append([rec("y" * 5000)]))
+        t.start()
+        assert inside.wait(10)
+        fold = threading.Thread(target=lambda: ns.compact(force=True))
+        fold.start()
+        fold.join(0.5)
+        assert fold.is_alive() and ns._log_gen == 0, "sealed under an fsync in flight"
+        go.set()
+        t.join(10)
+        fold.join(10)
+    assert not t.is_alive() and not fold.is_alive()
+    assert ns._synced_pos == 0 and len(contents(ns)) == 2
+    e.close()
+
+
+@pytest.mark.parametrize("fold", ["rotate", "compact"])
+def test_a_failed_fsync_is_not_acked_when_a_fold_races_it(tmp_path, monkeypatch, fold):
+    """The fsync fails while a fold - whose commit fails too, the same disk -
+    seals the log: its only copy is still the log no fsync covered."""
+    root = str(tmp_path / "d")
+    e = StorageEngine(root)
+    ns = e.namespace("n1")
+    ns.append([rec("before")])
+    good = os.path.getsize(f"{root}/ns/n1/wal")
+    folded: list = []
+
+    def run():
+        try:
+            folded.append(getattr(ns, fold)())
+        except OSError as ex:
+            folded.append(ex)
+
+    t = threading.Thread(target=run)
+    with monkeypatch.context() as mp:
+        fail_manifest(mp)
+
+        def sync(self):
+            if not folded and not t.is_alive():
+                t.start()
+                t.join(0.5)
+            raise OSError(errno.EIO, "Input/output error")
+
+        mp.setattr(LocalLogWriter, "sync", sync)
+        with pytest.raises(OSError):
+            ns.append([rec("victim")])
+        t.join(10)
+    assert isinstance(folded[0], OSError), folded
+    # the pages the kernel dropped: a crash now leaves what a good fsync covered
+    dst = crashed_copy(root, tmp_path)
+    os.truncate(f"{dst}/ns/n1/wal", good)
+    assert reopened(dst) == ["before"]
+    # and the log takes no further frame before it is folded into new files
+    assert ns._wal_suspect
+    ns.append([rec("next")])
+    assert not ns._wal_suspect
+    assert {"before", "next"} <= set(reopened(crashed_copy(root, tmp_path)))
     e.close()
 
 
@@ -582,6 +682,44 @@ def test_a_missing_segment_is_reported_kept_and_served_again(tmp_path, caplog, c
     # (the delete made meanwhile still applies)
     assert reopened(root, cold=cold) == ["first", "second"]
     assert os.path.exists(f"{root}/ns/n1/{name}")
+
+
+@pytest.mark.parametrize("fault", ["missing", "damaged"])
+@pytest.mark.parametrize("compacted", [True, False])
+def test_an_export_says_that_a_segment_is_not_in_it(tmp_path, fault, compacted):
+    root = str(tmp_path / "d")
+    m = Memory(root, config={"embedder": "hash"}, encrypt=False)
+    try:
+        m.remember("first", user_id="u")
+        ns = m.engine.namespace("default")
+        name = ns.rotate()
+        m.remember("second", user_id="u")
+        ns.rotate()
+        assert m.export_stream().skipped == 0
+        path = glob.glob(f"{root}/**/{name}", recursive=True)[0]
+        if fault == "missing":
+            os.rename(path, str(tmp_path / "away"))
+        else:
+            with open(path, "r+b") as f:
+                f.write(b"\0" * 40)
+        if compacted:
+            m.compact()
+        st = m.export_stream()
+        assert st.skipped_frames == [{"log": f"ns/default/{name}", "at": 0, "fault": fault}]
+        assert st.skipped == m.last_export_skipped_frames == 1
+        body = b"".join(st)
+        assert b"second" in body and b"first" not in body
+        audited = [x for x in m.audit.read() if x["action"] == "export"][-1]
+        assert audited["detail"]["skipped_frames"] == st.skipped_frames
+        if compacted:   # (before it, a replica refuses: the fold may just have moved)
+            from memd.storage.engine import StorageEngine as Engine
+            r = Engine(m.engine.store.root, read_only=True, cache_dir=str(tmp_path / "rc"))
+            try:
+                assert r.namespace("default").export_records()[1] == st.skipped_frames
+            finally:
+                r.close()
+    finally:
+        m.close()
 
 
 def test_a_segment_restored_under_a_running_process_is_served_after_a_compaction(tmp_path):

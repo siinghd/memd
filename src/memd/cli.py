@@ -527,8 +527,7 @@ def _hold_namespaces(store, names: list[str]) -> tuple[list, list[str]]:
             else:
                 path = owner_lock_path(store.root, ns)
                 os.makedirs(os.path.dirname(path), exist_ok=True)
-                _acquire_owner(path)
-                held.append(("flock", path))
+                held.append(("flock", _acquire_owner(path)))
         except NamespaceBusyError:
             busy.append(ns)
     return held, busy
