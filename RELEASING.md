@@ -101,24 +101,39 @@ branch that changes the docs.
    if npm does not have that version yet.
 2. **Changelog.** Move `## [Unreleased]` in `CHANGELOG.md` to
    `## [X.Y.Z] - YYYY-MM-DD`.
-3. **Check locally.**
+3. **Turn on the scheduled workflows.** GitHub disables a scheduled workflow
+   when the repository has no activity for 60 days. The release calls two of
+   them (the real-data gate and the crash oracle), so make sure that all
+   three are active:
    ```bash
+   for w in nightly-gate nightly-crash-oracle bench; do gh workflow enable "$w.yml"; done
+   gh workflow list --all   # each of the three must show "active"
+   ```
+4. **Check locally**, in a new virtualenv with the latest dependencies. An
+   old virtualenv hides a failure that a new release of a dependency causes.
+   ```bash
+   python -m venv /tmp/memd-release && . /tmp/memd-release/bin/activate
+   pip install -e ".[dev,mcp,fast]" build twine
    make test && make gate && make ten-min
+   python bench/lme_gate.py --reranker none --require-data   # downloads ~280 MB one time
+   MEMD_RUN_SLOW=1 python -m pytest tests/fuzz --timeout=1800   # the crash oracle
    pip install -e ".[docs]" && mkdocs build --strict
    python -m build && twine check --strict dist/*
    (cd sdk-ts && npm ci && npm test && npm pack --dry-run)
    ```
-4. **Tag and push**, one tag in each push:
+5. **Tag and push**, one tag in each push:
    ```bash
    git commit -am "chore(release): X.Y.Z"
    git tag -a vX.Y.Z -m "vX.Y.Z"
    git push origin master vX.Y.Z
    ```
-5. **Watch** *Release (PyPI)* and *Release (npm)*. If the `pypi`
-   environment has reviewers, approve it. If the workflow published a new
-   SDK version, approve the staged version on npmjs.com. Until you approve
-   it, npm does not serve it.
-6. **Verify** from outside the repository. In a new virtualenv, run
+6. **Watch** *Release (PyPI)* and *Release (npm)*. *Release (PyPI)*
+   publishes only after the suite, the real-data gate and the crash oracle
+   pass. If the gate cannot download its dataset, it fails. Run the failed
+   job again. If the `pypi` environment has reviewers, approve it. If the
+   workflow published a new SDK version, approve the staged version on
+   npmjs.com. Until you approve it, npm does not serve it.
+7. **Verify** from outside the repository. In a new virtualenv, run
    `pip install "<name>==X.Y.Z"` and
    `python -c "import memd; print(memd.__version__)"`. Run
    `npm view memd-engine version`. Make sure that the docs site shows the

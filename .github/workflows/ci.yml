@@ -37,6 +37,14 @@ jobs:
           - python: "3.12"
             extras: "dev,mcp,fast,s3"
             lexical: tantivy
+          # requires-python has no upper bound, so pip installs memd on the
+          # newer interpreters too
+          - python: "3.13"
+            extras: "dev,mcp,fast,s3"
+            lexical: tantivy
+          - python: "3.14"
+            extras: "dev,mcp,fast,s3"
+            lexical: tantivy
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -209,6 +217,15 @@ jobs:
       - run: python -m build
       # strict: a warning (no long description, a bad content type) fails
       - run: twine check --strict dist/*
+      - name: The archives hold what they must
+        run: |
+          python - <<'PY'
+          import glob, tarfile, zipfile
+          wheel = zipfile.ZipFile(glob.glob("dist/*.whl")[0]).namelist()
+          sdist = [n.split("/", 1)[-1] for n in tarfile.open(glob.glob("dist/*.tar.gz")[0]).getnames()]
+          assert "memd/py.typed" in wheel, "no py.typed: type checkers ignore memd's annotations"
+          assert not [n for n in sdist if n.startswith("tests")], "the sdist has a partial test suite (MANIFEST.in)"
+          PY
       # A stranger's experience: install the wheel into a bare venv and use it.
       - name: Clean-install smoke test
         run: |
@@ -260,12 +277,22 @@ jobs:
             -H 'Content-Type: application/json' \
             -d '{"query":"how do we deploy?","user_id":"u1"}' | grep -q packed_context
           echo "container smoke OK"
+      - name: The healthcheck follows MEMD_PORT and MEMD_HOST
+        run: |
+          docker run -d --name memd-ci-port --health-interval 2s \
+            -e MEMD_ADMIN_KEY=ci-admin-key -e MEMD_PORT=9100 -e MEMD_HOST=:: memd/memd:ci
+          for _ in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' memd-ci-port)
+            if [ "$status" = healthy ]; then break; fi
+            sleep 1
+          done
+          [ "$status" = healthy ]
       - name: Logs on failure
         if: failure()
-        run: docker logs memd-ci || true
+        run: docker logs memd-ci || true; docker logs memd-ci-port || true
       - name: Cleanup
         if: always()
-        run: docker rm -f memd-ci || true
+        run: docker rm -f memd-ci memd-ci-port || true
 
   # The TypeScript SDK: typecheck, unit tests, build, the packaged tarball,
   # every runtime, the integration suite and the TS examples against a real

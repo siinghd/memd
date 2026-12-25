@@ -7,7 +7,8 @@ query-term coverage scored fine there and 0.739 ndcg@5 on LongMemEval. This
 gate runs memd's public path on real data every night:
 
   - downloads LongMemEval_S cleaned (HF xiaowu0162/longmemeval-cleaned) into
-    a cache dir if absent, and SKIPS (exit 0) when it cannot (offline);
+    a cache dir if absent, and SKIPS (exit 0) when it cannot (offline),
+    or FAILS (exit 1) with --require-data, which the release run passes;
   - takes the 60 fixed questions in bench/lme_gate_qids.json: 10 per
     question type, drawn with a fixed seed from the dev split (index % 5 != 0,
     abstention variants excluded; index % 5 == 0 is the held-out set (see
@@ -138,6 +139,8 @@ def rank_question(q: dict, config: dict, workdir: str) -> list[str]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", help="path to longmemeval_s_cleaned.json (else download to the cache)")
+    ap.add_argument("--require-data", action="store_true",
+                    help="fail, do not skip, when the dataset is unavailable")
     ap.add_argument("--cache-dir", default=default_cache_dir())
     ap.add_argument("--threshold", type=float, default=THRESHOLD)
     ap.add_argument("--embedder", default="hash")
@@ -151,8 +154,9 @@ def main() -> int:
 
     path = args.data or fetch(args.cache_dir)
     if not path or not os.path.exists(path):
-        print(json.dumps({"gate": "lme_s", "status": "skipped", "reason": "dataset unavailable"}))
-        return 0
+        status = "fail" if args.require_data else "skipped"
+        print(json.dumps({"gate": "lme_s", "status": status, "reason": "dataset unavailable"}))
+        return 1 if args.require_data else 0
     with open(path) as f:
         data = json.load(f)
     if args.print_selection:

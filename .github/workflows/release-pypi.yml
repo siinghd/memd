@@ -40,6 +40,20 @@ jobs:
       - name: Ten-minute story
         run: bash scripts/ten_minute_test.sh
 
+  # The per-push suite cannot see what these two check: retrieval quality on
+  # real conversations, and recovery after a kill inside any store call. GitHub
+  # disables their schedules after 60 days without a push, so a release must
+  # not rely on last night's run.
+  real-data-gate:
+    name: real-data gate
+    uses: ./.github/workflows/nightly-gate.yml
+    with:
+      require_data: true   # an unavailable dataset must not pass unmeasured
+
+  crash-oracle:
+    name: crash oracle
+    uses: ./.github/workflows/nightly-crash-oracle.yml
+
   build:
     name: build + check sdist and wheel
     runs-on: ubuntu-latest
@@ -83,7 +97,7 @@ jobs:
   publish-pypi:
     name: publish to PyPI (trusted publishing)
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [verify, build]
+    needs: [verify, real-data-gate, crash-oracle, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # the PyPI trusted publisher is bound to this workflow file and this
@@ -102,7 +116,7 @@ jobs:
   github-release:
     name: GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [verify, build]
+    needs: [verify, real-data-gate, crash-oracle, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

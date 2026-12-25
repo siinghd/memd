@@ -4,14 +4,21 @@ name: Nightly real-data gate
 # harness cannot see (a bm25 lane that ranked by distinct query-term coverage
 # passed it and scored 0.739 ndcg@5 on LongMemEval). Unlike bench.yml this
 # job FAILS when quality regresses: session ndcg_any@5 < 0.80 on 60 fixed
-# LongMemEval_S questions, hash embedder, no reranker. Nightly only - it
-# downloads ~280MB and ingests ~30K turns - and it skips cleanly when the
-# dataset cannot be fetched.
+# LongMemEval_S questions, hash embedder, no reranker. Not on every push - it
+# downloads ~280MB and ingests ~30K turns. The nightly run skips cleanly when
+# the dataset cannot be fetched; a release (release-pypi.yml calls this
+# workflow) sets require_data, so there a skip fails.
 
 on:
   schedule:
     - cron: "41 3 * * *"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      require_data:
+        description: "fail, do not skip, when the dataset cannot be fetched"
+        type: boolean
+        default: false
 
 jobs:
   lme-gate:
@@ -44,6 +51,7 @@ jobs:
         run: >-
           python bench/lme_gate.py --embedder hash --reranker none
           --lexical ${{ matrix.lexical }} --out lme-gate-${{ matrix.lexical }}.json
+          ${{ inputs.require_data && '--require-data' || '' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

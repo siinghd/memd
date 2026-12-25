@@ -11,7 +11,7 @@ make ten-min       # fresh dir -> cross-session recall, the ten-minute story
 ```
 
 All three must pass before a maintainer merges a change. CI (continuous integration)
-runs exactly these on Python 3.11 and 3.12, against RustFS (an S3 server), so
+runs exactly these on Python 3.11 to 3.14, against RustFS (an S3 server), so
 the S3 tests also run. CI also runs bandit, a clean-install smoke test, a
 container smoke test, the TypeScript SDK (software development kit) and the
 docs build.
