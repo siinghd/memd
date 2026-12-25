@@ -167,10 +167,13 @@ class Scope:
     session: str | None = None
 
     def __post_init__(self) -> None:
+        for v in (self.org, self.agent, self.user, self.session):
+            if v is not None and type(v) is not str:
+                break
+        else:
+            return   # (every write makes a scope: nearly always here)
         for f in ("org", "agent", "user", "session"):
-            v = getattr(self, f)
-            if v is not None and not isinstance(v, str):
-                object.__setattr__(self, f, id_text(v))   # (frozen)
+            object.__setattr__(self, f, id_text(getattr(self, f)))   # (frozen)
 
     def normalized(self) -> "Scope":
         return self
@@ -258,7 +261,10 @@ class Provenance:
     extractor: ExtractorInfo | None = None
 
     def __post_init__(self) -> None:
-        self.actor_id, self.session_id = id_text(self.actor_id), id_text(self.session_id)
+        for v in (self.actor_id, self.session_id):
+            if v is not None and type(v) is not str:
+                self.actor_id, self.session_id = id_text(self.actor_id), id_text(self.session_id)
+                return
 
     def to_dict(self) -> dict:
         return {
@@ -419,9 +425,12 @@ class MemoryRecord:
         return int(self.provenance.source)
 
 
+# json.dumps(..., separators=...) builds this encoder again for every record
+_COMPACT = json.JSONEncoder(separators=(",", ":"))
+
+
 def records_to_jsonl(records: Iterable[MemoryRecord]) -> bytes:
-    lines = [r.to_dict() for r in records]
-    return ("\n".join(json.dumps(l, separators=(",", ":")) for l in lines) + "\n").encode()
+    return ("\n".join([_COMPACT.encode(r.to_dict()) for r in records]) + "\n").encode()
 
 
 def records_from_jsonl(data: bytes) -> list[MemoryRecord]:

@@ -125,44 +125,58 @@ class _Gate:
     acknowledged write also has its audit entry and its place in the embed
     queue before the workers stop. A nested call (forget -> find_ids) is
     part of the outer one. A call this thread runs for another process is
-    not counted: the forwarding endpoint drains those itself."""
+    not counted: the forwarding endpoint drains those itself.
+
+    Every public call passes here, so a call takes no lock. It enters
+    itself first and then reads `_shut`; close() sets `_shut` first and then
+    reads who is inside: one of the two always sees the other."""
 
     def __init__(self) -> None:
         self._cv = threading.Condition()
-        self._running = 0
+        # the threads inside: True for a call of this process, False while
+        # the thread runs one for another process
+        self._inside: dict[int, bool] = {}
         self._shut = False
-        self._mine = threading.local()
+
+    def run(self, fn, mem, args, kwargs):
+        me, inside = threading.get_ident(), self._inside
+        if me in inside:   # nested, or served()
+            return fn(mem, *args, **kwargs)
+        try:
+            inside[me] = True
+            if self._shut:
+                raise NamespaceClosedError("this Memory is closed")
+            return fn(mem, *args, **kwargs)
+        finally:
+            inside.pop(me, None)
+            if self._shut:
+                with self._cv:
+                    self._cv.notify_all()
 
     @contextlib.contextmanager
-    def call(self):
-        depth = getattr(self._mine, "depth", 0)
-        count = depth == 0 and getattr(_SERVING, "ids", _NOT_SERVING) is _NOT_SERVING
-        if count:
-            with self._cv:
-                if self._shut:
-                    raise NamespaceClosedError("this Memory is closed")
-                self._running += 1
-        self._mine.depth = depth + 1
+    def served(self):
+        """The calls this thread makes in here run for another process:
+        neither refused nor waited for."""
+        me = threading.get_ident()
+        outer = self._inside.setdefault(me, False)
         try:
             yield
         finally:
-            self._mine.depth = depth
-            if count:
-                with self._cv:
-                    self._running -= 1
-                    self._cv.notify_all()
+            if not outer:
+                self._inside.pop(me, None)
 
     def shut(self) -> None:
         """Refuse new calls."""
-        with self._cv:
-            self._shut = True
+        self._shut = True
 
     def drain(self, timeout_s: float) -> None:
+        """(shut) Wait for the calls inside."""
         # (a close() from inside a call - a signal handler - must not wait
         # for the call it interrupted)
-        own = 1 if getattr(self._mine, "depth", 0) else 0
+        me = threading.get_ident()
         with self._cv:
-            self._cv.wait_for(lambda: self._running <= own, timeout=max(0.0, timeout_s))
+            self._cv.wait_for(lambda: all(t == me or not own for t, own in list(self._inside.items())),
+                              timeout=max(0.0, timeout_s))
 
 
 def _while_open(fn):
@@ -171,8 +185,7 @@ def _while_open(fn):
     def call(self, *args, **kwargs):
         if self._impl is not None:
             return fn(self, *args, **kwargs)
-        with self._calls.call():
-            return fn(self, *args, **kwargs)
+        return self._calls.run(fn, self, args, kwargs)
     return call
 
 
@@ -306,6 +319,8 @@ class SessionTaint:
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def observe(self, tier: int) -> None:
+        if tier >= self.min_tier:
+            return   # (min_tier only goes down: this needs no lock)
         with self.lock:
             self.min_tier = min(self.min_tier, tier)
 
@@ -378,7 +393,11 @@ def _guard_input(content: str, meta: dict[str, Any] | None, **fields: Any) -> No
     (ids, scope, entity keys) - must be valid Unicode: a lone surrogate
     made the WAL unreplayable (see NamespaceStore.append, the backstop for
     the paths that do not come through here)."""
-    textnorm.require_unicode({"content": content, "meta": meta, **fields}, "")
+    for v in (content, meta, *fields.values()):
+        # nearly every write has only ASCII text and no meta, and stops here
+        if v is not None and not (type(v) is str and v.isascii()):
+            textnorm.require_unicode({"content": content, "meta": meta, **fields}, "")
+            break
     _guard_size(content, meta)
 
 
@@ -411,7 +430,8 @@ def _guard_ids(prefix: str = "", **ids: Any) -> None:
     in a write before the log takes it, in a read before it matches the
     records of another id (user_id=True found those of user "1")."""
     for name, value in ids.items():
-        require_bindable(value, prefix + name)
+        if value is not None and type(value) is not str:
+            require_bindable(value, prefix + name)
 
 
 def _guard_record_id(record_id: Any) -> None:
@@ -424,8 +444,10 @@ def _event_checked(e: Any, i: int) -> Any:
     """One event of a batch, its ids checked and its t_event an integer."""
     if not isinstance(e, dict):
         return e
-    _guard_ids(f"events[{i}].", **{k: e.get(k) for k in
-                                   ("session_id", "user_id", "agent_id", "org_id", "actor_id")})
+    for k in ("session_id", "user_id", "agent_id", "org_id", "actor_id"):
+        v = e.get(k)
+        if v is not None and type(v) is not str:   # (no field name is built for the others)
+            require_bindable(v, f"events[{i}].{k}")
     if e.get("t_event") is None:
         return e
     return {**e, "t_event": parse_time(e["t_event"], f"events[{i}].t_event")}
@@ -1250,7 +1272,7 @@ class Memory:
         fn = _SERVED.get(op)
         if fn is None:
             raise ValueError(f"unknown forwarded call {op!r}")
-        with _serving_forwarded(ids):
+        with _serving_forwarded(ids), self._calls.served():
             return fn(self, ns, args)
 
     def _append_forwarded_audit(self, ns_name: str, entries: list[dict]) -> None:
@@ -1340,7 +1362,7 @@ class Memory:
             if v.expires_ms:
                 rec.meta["quarantine_expires"] = v.expires_ms
             METRICS.inc("memd_quarantined_total", ns=ns.namespace, reason=v.reason or "unknown")
-        seen = {session_id: int(src)} if session_id else {}
+        seen = {session_id: int(src)} if session_id and src is not Source.USER else {}
         self._note_taint(ns, seen)
         t0 = time.monotonic()
         ns.append([rec])
@@ -3115,8 +3137,12 @@ class Memory:
         tier, not one per event. A write calls this before its append - a
         crash between the two must not lose the taint - and after it, for a
         close_session that began in between."""
+        if not seen:
+            return
         due = {}
         for sid, tier in seen.items():
+            if tier >= Source.USER:
+                continue   # the highest tier: it lowers no cap and is never noted
             t = self._taint(ns.namespace, sid)
             t.observe(tier)
             if tier < t.noted:

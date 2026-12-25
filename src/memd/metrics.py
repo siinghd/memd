@@ -39,7 +39,7 @@ DEFAULT_BUCKETS = LATENCY_MS_BUCKETS
 
 
 def _labels_key(labels: dict[str, Any]) -> tuple:
-    return tuple(sorted((k, str(v)) for k, v in labels.items()))
+    return tuple(sorted([(k, str(v)) for k, v in labels.items()]))
 
 
 class _Series:

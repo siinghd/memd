@@ -197,17 +197,24 @@ def lone_surrogate(s: str) -> int:
 
 
 def _holds_lone_surrogate(value) -> bool:
+    # lone_surrogate() written out for the strings of a dict or a list: every
+    # write reads some ten of them per event, nearly all ASCII
     if isinstance(value, str):
         return lone_surrogate(value) >= 0
     if isinstance(value, dict):
         for k in value:
-            if isinstance(k, str) and lone_surrogate(k) >= 0:
+            if isinstance(k, str) and not k.isascii() and lone_surrogate(k) >= 0:
                 return True
         value = value.values()
     elif not isinstance(value, (list, tuple)):
         return False
     for v in value:
-        if v is not None and _holds_lone_surrogate(v):
+        if v is None:
+            continue
+        if isinstance(v, str):
+            if not v.isascii() and lone_surrogate(v) >= 0:
+                return True
+        elif _holds_lone_surrogate(v):
             return True
     return False
 
