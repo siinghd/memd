@@ -112,11 +112,14 @@ _ROLES = ("user", "assistant", "agent", "system", "tool")
 def candidate_from_record(rec: Any) -> Candidate:
     """The reranker's view of a record: when, who, what - nothing else (no
     ids, scopes or metadata leave the engine)."""
-    t = _dt.datetime.fromtimestamp(rec.time.t_event / 1000, _dt.timezone.utc)
+    try:
+        date = _dt.datetime.fromtimestamp(rec.time.t_event / 1000, _dt.timezone.utc).isoformat(timespec="minutes")
+    except (ValueError, OverflowError, OSError):
+        date = "unknown"   # a storable time outside the years 1-9999
     role = (rec.provenance.actor_id or "").split(":", 1)[0].lower()
     if role not in _ROLES:
         role = {"USER": "user", "AGENT": "assistant"}.get(rec.provenance.source.name, "tool")
-    return Candidate(date=t.isoformat(timespec="minutes"), role=role,
+    return Candidate(date=date, role=role,
                      text=rec.content[:CANDIDATE_TEXT_CHARS])
 
 

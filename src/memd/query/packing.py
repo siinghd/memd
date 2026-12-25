@@ -87,7 +87,10 @@ class PackedContext:
 
 
 def _fmt_ts(ms: int) -> str:
-    return _dt.datetime.fromtimestamp(ms / 1000, _dt.timezone.utc).strftime("%Y-%m-%d")
+    try:
+        return _dt.datetime.fromtimestamp(ms / 1000, _dt.timezone.utc).strftime("%Y-%m-%d")
+    except (ValueError, OverflowError, OSError):
+        return "unknown"   # a storable time outside the years 1-9999
 
 
 def _attr(s: str) -> str:
