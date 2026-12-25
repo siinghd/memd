@@ -357,9 +357,9 @@ namespace with a key that did not write its data. Examples are the key files or 
 key object of another deployment, or a replaced root key. memd can also open
 it with no key, or with encryption off. Then the open raises `KeyCustodyError` and changes nothing.
 memd never reads such a namespace as empty, and never compacts it away. memd
-never cuts off a complete log frame that does not read as a torn tail
-either. [SECURITY.md](SECURITY.md) has the recovery
-procedure for a damaged frame.
+cuts off a complete log frame that does not read only if it is a write that
+a power cut tore. [SECURITY.md](SECURITY.md) has the recovery
+procedure for a damaged frame, and tells what the power-loss test proves.
 
 A **lease** keeps one writer for each namespace, not a file lock (`flock`
 cannot see another machine). The first writer claims `ns/<ns>/.owner` with
