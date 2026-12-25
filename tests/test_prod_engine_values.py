@@ -453,3 +453,63 @@ def test_an_index_row_with_a_time_that_is_none_is_left_out_at_open(
         assert {i.id for i in m.search("coffee").items} == {good, half, new}
     finally:
         m.close()
+
+
+# --------------------------------------------------------- one check for each record, at every door
+
+def test_a_record_is_checked_once_on_the_write_path(tmp_path, monkeypatch):
+    from memd.storage import engine as st
+
+    m = _mem(tmp_path / "d")
+    calls = []
+    real_fault, real_dict = st._index_fault, MemoryRecord.to_dict
+    monkeypatch.setattr(st, "_index_fault", lambda r: calls.append("fault") or real_fault(r))
+    monkeypatch.setattr(MemoryRecord, "to_dict", lambda r: calls.append("dict") or real_dict(r))
+    try:
+        m.add_events([{"content": f"event {i}", "user_id": "u"} for i in range(20)])
+        assert calls.count("fault") <= 20
+        assert calls.count("dict") == 20, "one walk: the one that makes the log frame"
+    finally:
+        m.close()
+
+
+HIGH, LOW = "\ud83d", "\ude00"
+
+
+@pytest.mark.parametrize("text", [
+    HIGH, LOW, LOW + HIGH, HIGH + "x" + LOW, "\U0001f600" + LOW, HIGH + "\U0001f600",
+    # the escape written out as text, next to a real half
+    "\\ud83d" + LOW, HIGH + "\\ude00", "\\" + HIGH, "\\\\ud83d" + LOW])
+@pytest.mark.parametrize("where", ["content", "meta value", "meta key", "nested", "user", "entity", "lineage"])
+def test_the_storage_append_refuses_a_lone_surrogate_anywhere(tmp_path, where, text):
+    m = _mem(tmp_path / "d")
+    try:
+        rec = MemoryRecord.create(namespace=m.ns.namespace, kind="fact", content="fine")
+        if where == "content":
+            rec.content = text
+        elif where == "user":
+            rec.scope = Scope(user=text)
+        elif where == "entity":
+            rec.entity_keys = [text]
+        elif where == "lineage":
+            rec.provenance.lineage = [text]
+        else:
+            rec.meta = {"meta value": {"a": text}, "meta key": {text: 1}, "nested": {"a": [{"b": (text,)}]}}[where]
+        fine = MemoryRecord.create(namespace=m.ns.namespace, kind="fact", content="fine too")
+        seq = m.ns.manifest.seq
+        with pytest.raises(ValueError, match="lone surrogate"):
+            m.ns.append([fine, rec])
+        assert m.ns.manifest.seq == seq
+    finally:
+        m.close()
+
+
+@pytest.mark.parametrize("text", ["\U0001f600", "\\ud83d", "\\ud83d\\ude00", "\uac00\ud7a3", "\\\U0001f600"])
+def test_valid_text_that_resembles_a_surrogate_is_stored(tmp_path, text):
+    m = _mem(tmp_path / "d")
+    try:
+        rid = m.add_events([{"content": text, "meta": {text: text}}])[0]
+        got = m.get(rid)
+        assert got["content"] == text and got["meta"][text] == text
+    finally:
+        m.close()

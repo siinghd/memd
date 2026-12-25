@@ -98,8 +98,7 @@ def test_a_bad_record_already_in_the_log_is_skipped_at_replay(tmp_path, monkeypa
     m = _mem(root)
     m.add("good one", user_id="u")
     # a frame as an older build wrote it: the guard off, the index step fails
-    monkeypatch.setattr(se, "_require_unicode_records", lambda records: None, raising=False)
-    monkeypatch.setattr(se, "_require_unicode_ops", lambda ops: None, raising=False)
+    monkeypatch.setattr(se, "_encode_storable", se.records_to_jsonl)
     rec = MemoryRecord.create(namespace=m.ns.namespace, kind="raw_event", content=BAD, scope=Scope(user="u"))
     try:
         m.ns.append([rec])

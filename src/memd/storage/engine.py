@@ -30,6 +30,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -215,28 +216,6 @@ def _frame_encode(payload: bytes) -> bytes:
     return len(payload).to_bytes(4, "big") + payload
 
 
-def _require_unicode_records(records: list[MemoryRecord]) -> None:
-    """Refuse a record with a lone surrogate in any stored string, BEFORE
-    its frame is written. The frame's JSON escapes it, so it reached the
-    WAL; the index cannot hold it (UTF-8), and every replay raised: the
-    namespace could not open again. Every write path ends here (the three
-    doors, extraction, imports, a forwarded write served for another
-    process), so this is the backstop of Memory's own check.
-
-    The same goes for every other value the index cannot hold (_index_fault):
-    a time past signed 64 bits, a list as an id."""
-    for rec in records:
-        if not isinstance(rec.meta, dict):
-            raise ValueError(f"field 'meta' must be an object, not {type(rec.meta).__name__}")
-        textnorm.require_unicode(rec.to_dict(), "")
-        fault = _index_fault(rec)
-        if fault is not None:
-            raise ValueError(fault[1])
-        if not _is_expiry(rec.meta.get("quarantine_expires")):
-            raise ValueError("field 'meta.quarantine_expires' must be a time in integer milliseconds "
-                             "(signed 64 bits)")
-
-
 def _is_expiry(value: object) -> bool:
     """A quarantine expiry a fold can compare with the clock, or None."""
     return value is None or is_time(value)
@@ -244,10 +223,37 @@ def _is_expiry(value: object) -> bool:
 
 def require_storable(rec: MemoryRecord) -> None:
     """Refuse (ValueError) a record with a value the index cannot hold: a
-    scope id that is a number, a time beyond 64 bits. It reached the WAL
-    first, then the index raised, and so did every replay: the namespace
-    could not open again."""
+    scope id that is a number, a time beyond 64 bits, a lone surrogate in any
+    stored string. It reached the WAL first, then the index raised, and so
+    did every replay: the namespace could not open again."""
+    if not _plain(rec):
+        _require_values(rec)
+    textnorm.require_unicode(rec.to_dict(), "")
+
+
+# the types of an optional text field of a record that is as it should be
+_TEXT_OR_NONE = {str, type(None)}
+
+
+def _plain(rec: MemoryRecord) -> bool:
+    """Every value of `rec` clearly has the type and the range the index
+    needs. Only a shortcut: False means that _require_values() decides."""
+    s, p, t, meta = rec.scope, rec.provenance, rec.time, rec.meta
+    return (type(meta) is dict and _is_expiry(meta.get("quarantine_expires")) and rec.kind != Kind.LINK
+            and type(rec.id) is type(rec.kind) is type(rec.content) is str
+            and {type(k) for k in rec.entity_keys} <= {str}
+            and {type(s.org), type(s.agent), type(s.user), type(s.session), type(p.actor_id),
+                 type(p.session_id), type(t.superseded_by), type(rec.embedding_version)} <= _TEXT_OR_NONE
+            and is_time(t.t_event) and is_time(t.t_ingested)
+            and (t.valid_from is None or is_time(t.valid_from))
+            and (t.invalidated_at is None or is_time(t.invalidated_at)))
+
+
+def _require_values(rec: MemoryRecord) -> None:
+    """The types and ranges of require_storable(); the error names the field."""
     s, p, t = rec.scope, rec.provenance, rec.time
+    if not isinstance(rec.meta, dict):
+        raise ValueError(f"field 'meta' must be an object, not {type(rec.meta).__name__}")
     text = {"id": rec.id, "kind": rec.kind, "content": rec.content}
     optional = {"scope.org": s.org, "scope.agent": s.agent, "scope.user": s.user,
                 "scope.session": s.session, "provenance.actor_id": p.actor_id,
@@ -260,11 +266,40 @@ def require_storable(rec: MemoryRecord) -> None:
     for name, v in text.items():
         if not isinstance(v, str):
             raise ValueError(f"field {name!r} must be a string, not {type(v).__name__}")
+        textnorm.require_unicode(v, name)
     for name in ("t_event", "t_ingested", "valid_from", "invalidated_at"):
         v = getattr(t, name)
         if v is not None and not (isinstance(v, (int, float)) and -2**63 <= v < 2**63):
             raise ValueError(f"field 'time.{name}' must be a time in milliseconds")
-    _require_unicode_records([rec])
+    fault = _index_fault(rec)
+    if fault is not None:
+        raise ValueError(fault[1])
+    if not _is_expiry(rec.meta.get("quarantine_expires")):
+        raise ValueError("field 'meta.quarantine_expires' must be a time in integer milliseconds "
+                         "(signed 64 bits)")
+
+
+def _encode_storable(records: list[MemoryRecord]) -> bytes:
+    """The records as a log frame's JSON lines, each one checked once as
+    require_storable() does. Every write path ends here (the three doors,
+    extraction, imports, a forwarded write served for another process), so
+    this is the backstop of Memory's own checks.
+
+    The JSON is ASCII: a surrogate, one of a pair or a lone one, is an escape
+    in it. Only a record whose line has such an escape is read string by
+    string, not every record a second time."""
+    for rec in records:
+        if not _plain(rec):
+            _require_values(rec)
+    payload = records_to_jsonl(records)
+    if _SURROGATE_ESCAPE.search(payload):
+        for rec, line in zip(records, payload.split(b"\n")):   # (JSON escapes a newline)
+            if _SURROGATE_ESCAPE.search(line):
+                textnorm.require_unicode(rec.to_dict(), "")
+    return payload
+
+
+_SURROGATE_ESCAPE = re.compile(rb"\\ud[89a-f]")
 
 
 def _require_unicode_ops(ops: list[dict]) -> None:
@@ -880,7 +915,12 @@ def _acquire_owner(lock_path: str, holder: str | None = None) -> int | None:
 
 def _release_owner(fd: int | None, guard: "weakref.finalize | None" = None) -> None:
     """Release the lock `fd` holds. By fd, not by path: the path may name
-    the lock file of another store by now (a data directory created again)."""
+    the lock file of another store by now (a data directory created again).
+
+    A Ctrl-C in here leaves the lock either held, for the next call to
+    release, or released. `guard`: the finalizer that owns `fd`, spent
+    together with it. Once it is, the number may be another lock's fd, and
+    this does nothing."""
     try:
         import fcntl
     except ImportError:  # pragma: no cover
@@ -2411,7 +2451,7 @@ class NamespaceStore:
                           self.namespace, name)
                 continue
             if name.startswith(("index-", "vector-")) and name.endswith(".snap"):
-                g = _re.search(r"\.g(\d+)\.snap$", name)
+                g = re.search(r"\.g(\d+)\.snap$", name)
                 gen = int(g.group(1)) if g else 0
                 if gen >= m.checkpoint_gen:
                     continue  # published after the checkpoint: maybe in flight
@@ -3514,8 +3554,9 @@ class NamespaceStore:
         return plain
 
     def _apply_to_index(self, records: list[MemoryRecord], ops: list[dict], from_replay: bool = False) -> None:
-        if any(_index_fault(r) for r in records) or any(
-                textnorm.lone_surrogate(json.dumps(op, ensure_ascii=False)) >= 0 for op in ops if op):
+        # (a new record or op was checked before it was logged)
+        if from_replay and (any(_index_fault(r) for r in records) or any(
+                textnorm.lone_surrogate(json.dumps(op, ensure_ascii=False)) >= 0 for op in ops if op)):
             records, ops = self._skip_unindexable(records, ops)
         items = [(r, None, "") for r in records]
         qflags = {r.id: bool(r.meta.get("quarantined")) for r in records}
@@ -3690,9 +3731,7 @@ class NamespaceStore:
         self._refuse_if_read_only("an append")
         if not records:
             return self.manifest.wal_size
-        for rec in records:
-            require_storable(rec)
-        payload = records_to_jsonl(records)
+        payload = _encode_storable(records)
         with self._lock:
             self._ensure_open()
             self._heal_wal()
@@ -5946,9 +5985,7 @@ class StorageEngine:
         return entry
 
 
-import re as _re
-
-_NS_RE = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_NS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 def _validate_ns(ns: str) -> str:

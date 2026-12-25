@@ -377,13 +377,20 @@ def _guard_input(content: str, meta: dict[str, Any] | None, **fields: Any) -> No
     """Engine-boundary checks of a write, before anything is logged. Every
     stored string - the content, the meta keys and values, and `fields`
     (ids, scope, entity keys) - must be valid Unicode: a lone surrogate
-    made the WAL unreplayable (see storage.engine._require_unicode_records,
-    the backstop for the paths that do not come through here). `meta` must
-    be a dict: the log took a list, and no open could read it back."""
+    made the WAL unreplayable (see NamespaceStore.append, the backstop for
+    the paths that do not come through here)."""
+    textnorm.require_unicode({"content": content, "meta": meta, **fields}, "")
+    _guard_size(content, meta)
+
+
+def _guard_size(content: str, meta: dict[str, Any] | None) -> None:
+    """The checks of _guard_input that need no look at every string. `meta`
+    must be a dict: the log took a list, and no open could read it back."""
     if meta and not isinstance(meta, dict):
         raise ValueError(f"field 'meta' must be an object, not {type(meta).__name__}")
-    textnorm.require_unicode({"content": content, "meta": meta, **fields}, "")
-    if len(content.encode("utf-8", errors="replace")) > MAX_CONTENT_BYTES:
+    # (a character is at most 4 bytes: a short text is not encoded to count them)
+    if not (isinstance(content, str) and len(content) * 4 <= MAX_CONTENT_BYTES) and \
+            len(content.encode("utf-8", errors="replace")) > MAX_CONTENT_BYTES:
         raise ValueError(f"content exceeds {MAX_CONTENT_BYTES} byte cap")
     if meta:
         try:
@@ -1379,7 +1386,7 @@ class Memory:
         records: list[MemoryRecord] = []
         seen: dict[str, int] = {}   # the lowest tier each session reads here
         for i, e in enumerate(events):
-            _guard_input(e["content"], e.get("meta"))
+            _guard_size(e["content"], e.get("meta"))   # (its strings: above)
             _guard_kind(e.get("kind", Kind.RAW_EVENT))
             src = self._resolve_source(e.get("source"), e.get("role", "user"))
             session_id = id_text(e.get("session_id")) or None

@@ -196,10 +196,31 @@ def lone_surrogate(s: str) -> int:
     return m.start() if m else -1
 
 
+def _holds_lone_surrogate(value) -> bool:
+    if isinstance(value, str):
+        return lone_surrogate(value) >= 0
+    if isinstance(value, dict):
+        for k in value:
+            if isinstance(k, str) and lone_surrogate(k) >= 0:
+                return True
+        value = value.values()
+    elif not isinstance(value, (list, tuple)):
+        return False
+    for v in value:
+        if v is not None and _holds_lone_surrogate(v):
+            return True
+    return False
+
+
 def require_unicode(value, field: str) -> None:
     """Raise ValueError when a string in `value` (a str, or the dicts and
     lists that hold one, keys included) has a lone surrogate. The message
     names the field ("meta.tag", "events[2].content") and the index."""
+    if _holds_lone_surrogate(value):   # (a field name per element is half the cost of a write)
+        _name_lone_surrogate(value, field)
+
+
+def _name_lone_surrogate(value, field: str) -> None:
     if isinstance(value, str):
         i = lone_surrogate(value)
         if i >= 0:
@@ -209,10 +230,10 @@ def require_unicode(value, field: str) -> None:
             if isinstance(k, str) and lone_surrogate(k) >= 0:
                 raise ValueError(f"field {field!r} has a lone surrogate at index {lone_surrogate(k)} "
                                  f"of one of its keys; send valid Unicode")
-            require_unicode(v, f"{field}.{k}" if field else str(k))
+            _name_lone_surrogate(v, f"{field}.{k}" if field else str(k))
     elif isinstance(value, (list, tuple)):
         for i, v in enumerate(value):
-            require_unicode(v, f"{field}[{i}]")
+            _name_lone_surrogate(v, f"{field}[{i}]")
 
 
 def fold(text: str) -> str:
