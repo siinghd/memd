@@ -1926,7 +1926,7 @@ class NamespaceStore:
         # by seq (see _fold_events). Applying the ops log before the WAL
         # records re-created records whose delete had been acked.
         events = _merge_events(carried + ops, tail, after=applied)
-        self._drop_unlogged(versions, tail)
+        self._drop_unlogged(versions, tail, wal[:good_end])
         self._pending_hard = []
         self._pending_hard_ids = set()
         for o in carried + ops:
@@ -2156,7 +2156,7 @@ class NamespaceStore:
             yield "WAL", wal, True
         else:
             for i, (end, fr) in enumerate(_frames_with_offsets(wal)):
-                if not (self._has_log_writer() and unwritten(wal, _frame_start(end, fr), end)):
+                if not (self._has_log_writer() and self._hole(wal, _frame_start(end, fr), end)):
                     yield f"WAL frame {i}", fr, True   # (one a power cut tore proves nothing)
         ops = self._open_blob(self.ops_key)
         if ops[:1] == b"{":
@@ -2174,6 +2174,13 @@ class NamespaceStore:
             blob = self.store.get(f"{self.prefix}/{name}")
             if blob:
                 yield f"segment {name}", blob, True
+
+    def _hole(self, log: bytes, start: int, stop: int, prefix: int = 2) -> bool:
+        """unwritten() for a frame of the WAL or the ops log. While no key is
+        proven, one that does not read may be a healthy ciphertext of another
+        key: a few zero bytes at its end are then no sign of a power cut."""
+        sure = self._key_proven or log[start + 4 : start + 6] == b'{"'
+        return unwritten(log, start, stop, 1 if sure else 4, prefix)
 
     def _probe_key(self) -> None:
         """_verify_key for a manifest without a key check. The encrypted
@@ -3193,7 +3200,10 @@ class NamespaceStore:
 
         ends = [_frame_start_end(data, s) for s, _ in spans]
         for a, b in damaged + [(good_end, len(data))]:
-            if a >= b or not (unwritten(data, a, b) or (
+            # (a length that leads to the next record is right, and an op
+            # can be shorter than 256 bytes)
+            prefix = 3 if _frame_start_end(data, a) == b else 2
+            if a >= b or not (self._hole(data, a, b, prefix) or (
                     b == len(data) and next(_frames_with_offsets(data[a:b]), None) is None)):
                 continue
             later = [op for s, op in spans if s >= b]
@@ -3418,7 +3428,7 @@ class NamespaceStore:
                 return None   # cut short: the torn tail _scan_wal finds
             if not size or end == n or 0 <= zeros < end:
                 stop = end if size else min(n, ((i + 3) // 512 + 1) * 512)
-                if unwritten(wal, i, stop) and reads(wal[i + 4 : end]) is None:
+                if self._hole(wal, i, stop) and reads(wal[i + 4 : end]) is None:
                     break
                 if not size:
                     return None
@@ -3444,18 +3454,36 @@ class NamespaceStore:
                      "complete frame(s) behind the hole", self.namespace, i, n - i, whole)
         return i
 
-    def _drop_unlogged(self, versions: dict, tail: list[tuple[int, list[MemoryRecord]]]) -> None:
+    def _drop_unlogged(self, versions: dict, tail: list[tuple[int, list[MemoryRecord]]],
+                       wal: bytes) -> None:
         """(open) Remove the index rows newer than its watermark that no log
-        and no segment holds.
+        and no segment holds. `versions` and `tail` are what is past the
+        watermark, `wal` is the part of the WAL that reads.
 
         A write reaches the index before the fsync of its frame. After a
         power cut the index file can hold the row of a frame that the log
         lost - or a row whose record a fold has since deleted, with the
         delete that the index file lost. No replay removes either: the
-        index served a record that export, and every rebuild, did not have."""
-        durable = {rid for rid in versions} | {r.id for _seq, recs in tail for r in recs}
-        gone = self.index.drop_unlogged(durable)
+        index served a record that export, and every rebuild, did not have.
+
+        Rows of an older build can look newer than the watermark and are not
+        (see rows_past_mark), so a row goes only when all durable data was
+        read and none of it holds the id."""
+        logged = set(versions) | {r.id for _seq, recs in tail for r in recs}
+        gone = [rid for rid in self.index.rows_past_mark() if rid not in logged]
+        if gone:   # (rare: after a power cut, a kill or an older build)
+            skipped: list[dict] = []
+            logged = set(self._load_checkpoints(unreadable=skipped)[0])
+            try:
+                frames, end, _n, _seq = self._scan_wal(wal, self.manifest.wal_base_seq)
+            except KeyCustodyError:   # a damaged frame that the watermark is past
+                return
+            if skipped or end < len(wal):
+                return
+            logged |= {r.id for _seq, recs in frames for r in recs}
+            gone = [rid for rid in gone if rid not in logged]
         if gone:
+            self.index.drop_unlogged(gone)
             self._replayed_at_open = True
             _log.warning("namespace %s: removed %d record(s) from the local index that the log does "
                          "not hold (writes that a power cut interrupted)", self.namespace, len(gone))

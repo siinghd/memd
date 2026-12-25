@@ -344,7 +344,7 @@ def _write_all(f, data: bytes) -> None:
 _SECTOR = 512   # the unit a disk writes whole
 
 
-def unwritten(data: bytes, start: int, stop: int) -> bool:
+def unwritten(data: bytes, start: int, stop: int, least: int = 1, prefix: int = 2) -> bool:
     """Whether data[start:stop], a frame at that offset of a log FILE, holds
     a sector that never reached the disk.
 
@@ -353,12 +353,14 @@ def unwritten(data: bytes, start: int, stop: int) -> bool:
     So a frame can have its full length and not its bytes. Its part of a
     sector is all zeros in no frame memd wrote: JSON has no zero byte, and a
     ciphertext that ends in a sector by k bytes is zero there with a chance
-    of 256**-k. (The first two bytes of a length prefix are zero in most
-    frames and tell nothing.)"""
+    of 256**-k. So a caller that cannot tell whether the frame is a healthy
+    ciphertext asks for a part of `least` bytes. (The first `prefix` bytes
+    of a length prefix are zero in healthy frames and tell nothing: two in
+    most, three in one shorter than 256 bytes.)"""
     at = start
     while at < stop:
         end = min(stop, (at // _SECTOR + 1) * _SECTOR)
-        if end - start > 2 and not data[at:end].strip(b"\0"):
+        if end - start > prefix and end - at >= least and not data[at:end].strip(b"\0"):
             return True
         at = end
     return False
