@@ -53,6 +53,7 @@ import struct
 import threading
 import time
 import uuid
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
 
@@ -457,6 +458,22 @@ def _error_payload(ex: BaseException) -> dict:
     return {"code": "error", "retry": False, "type": type(ex).__name__, "message": str(ex)[:4000]}
 
 
+_SERVERS: "weakref.WeakSet[ForwardServer]" = weakref.WeakSet()
+
+
+def _close_inherited_sockets() -> None:
+    """(a forked child) Drop its copies of the parent's endpoint: nothing
+    accepts on them here, and while they are open the port stays taken and a
+    caller does not see the connection end when the parent dies."""
+    for server in list(_SERVERS):
+        for sock in [server._sock, *server._conns]:
+            sock.close()   # this process's descriptor only: no shutdown
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_close_inherited_sockets)
+
+
 class ForwardServer:
     """The endpoint of a process that may hold namespaces. `handler(op, ns,
     args, ids)` runs one forwarded call (see Memory._serve_forwarded) and
@@ -497,6 +514,7 @@ class ForwardServer:
         self._running: dict[str, threading.Event] = {}
         self._closing = False
         self._thread: threading.Thread | None = None
+        _SERVERS.add(self)
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._accept_loop, daemon=True, name="memd-forward")

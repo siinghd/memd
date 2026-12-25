@@ -613,6 +613,9 @@ class ReplicaStore(NamespaceStore):
         missing: list[dict] = []
         got = self._load_checkpoints(applied, where="replica-segment", segments=segs,
                                      missing=missing)
+        # (one the writer's compaction found missing too, and kept referenced,
+        # is lost, not folded away: skipped here as the writer skips it)
+        missing = [s for s in missing if not s.get("unreadable")]
         if missing:
             raise _Moved(f"segment {missing[0]['name']} is gone")
         return got
@@ -993,6 +996,7 @@ class ReplicaStore(NamespaceStore):
                         skipped = list(self.last_export_skipped)
                 finally:
                     del self._load_checkpoints
+                missing = [s for s in missing if not s.get("unreadable")]
                 again = self.store.get_versioned(self.manifest_key)
                 if not missing and (again is None) == (self._manifest_ver is None) and (
                         again is None or again[1] == self._manifest_ver):

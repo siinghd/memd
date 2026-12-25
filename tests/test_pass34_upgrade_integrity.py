@@ -375,6 +375,7 @@ def test_a_crash_inside_an_empty_compaction_does_not_readopt_its_input(tmp_path,
     with pytest.raises(KeyboardInterrupt):
         ns.compact()
     monkeypatch.undo()
+    ns._owner_guard()   # the crash ends the process, and its lock with it
     assert any(f.startswith("seg-") for f in os.listdir(os.path.join(root, "ns", "p")))
     e2 = StorageEngine(root, cache_dir=str(tmp_path / "cold"))
     try:
