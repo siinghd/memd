@@ -1870,6 +1870,10 @@ class NamespaceStore:
         # before anything is read, repaired or rewritten: the key in hand
         # must be the one the data was written with
         self._verify_key()
+        # up to where the last clean close saw each log fsynced: a hole before
+        # that is damage, whatever is behind it
+        self._proven = self._proven_durable(prior_lineage)
+        self._ops_cut_seq: int | None = None
         # repaired before this session can append an op behind a torn record
         ops = self._read_ops(repair=True, data=self._open_blobs.get(self.ops_key))
         if self.manifest.format < STORE_FORMAT:
@@ -1884,14 +1888,14 @@ class NamespaceStore:
             self._reset_index()
         elif not self.index.created and (why := self._stale_cache(prior_lineage)):
             self._discard_index(why)
+        elif self._ops_cut_seq is not None and self._applied_seq() >= self._ops_cut_seq:
+            # (an older build applied the part of a delete that a power cut left)
+            self._discard_index("it holds ops of an interrupted delete")
         # Index-applied watermark: the index records the highest manifest.seq it
         # has folded in. Replay covers segments + wal frames + ops with
         # seq > applied - so a fresh/restored cache rebuilds everything, while
         # a surviving cache only catches up on the tail. All idempotent.
-        try:
-            applied = int(self.index.get_meta("applied_seq") or 0)
-        except ValueError:
-            applied = 0
+        applied = self._applied_seq()
         if applied == 0 and self.manifest.snapshot_name:
             # Fresh local cache (node restore, wiped volume, first open on this
             # machine) and a folded image exists: install it - if it covers
@@ -1995,6 +1999,31 @@ class NamespaceStore:
             _log.info("namespace %s: migration done, local index rebuilt (%d records) in "
                       "%d ms", self.namespace, len(versions),
                       int((time.monotonic() - self._migrated_t0) * 1000))
+
+    def _applied_seq(self) -> int:
+        try:
+            return int(self.index.get_meta("applied_seq") or 0)
+        except ValueError:
+            return 0
+
+    def _proven_durable(self, lineage: str) -> dict[str, int]:
+        """The sizes of the logs at the clean close of the tenure `lineage`,
+        by key: the index of this node has them (see _note_durable). Nothing
+        if another tenure, or an older build, wrote the namespace since."""
+        try:
+            said = json.loads(self.index.get_meta("logs_durable") or "{}")
+            if lineage and said["lineage"] == lineage and said["base"] == self.manifest.wal_base_seq:
+                return {self.wal_key: int(said["wal"]), self.ops_key: int(said["ops"])}
+        except (ValueError, KeyError, TypeError):
+            pass
+        return {}
+
+    def _note_durable(self) -> None:
+        """(close: the log is sealed) Note how much of the logs is fsynced."""
+        if self._has_log_writer() and not self._wal_suspect:
+            m = self.manifest
+            self.index.set_meta("logs_durable", json.dumps(
+                {"lineage": m.lineage, "base": m.wal_base_seq, "wal": m.wal_size, "ops": m.ops_size}))
 
     def _index_lacks(self) -> set[str]:
         """The segments this index was built without: missing or damaged at
@@ -3136,9 +3165,12 @@ class NamespaceStore:
         ops, good_end = self._scan_ops(data, damaged, spans)
         torn = self._torn_batch(data, spans, damaged, good_end) if repair else None
         if torn is not None:
-            ops = [op for start, op in spans if start < torn]
-            damaged = [d for d in damaged if d[0] < torn]
-            good_end = torn
+            good_end, hole = torn
+            kept = sum(start < good_end for start, _ in spans)
+            if spans[kept:]:
+                self._ops_cut_seq = spans[kept][1]["seq"]
+            ops = ops[:kept]
+            damaged = [d for d in damaged if d[0] < hole]   # (no power cut did that)
         for a, b in damaged + ([(good_end, len(data))] if torn is None else []):
             if a < b:
                 self._refuse_unreadable(data, a, "ops", stop=b)
@@ -3174,45 +3206,65 @@ class NamespaceStore:
         return op if isinstance(op, dict) and isinstance(op.get("seq"), int) else None
 
     def _torn_batch(self, data: bytes, spans: list[tuple[int, dict]],
-                    damaged: list[tuple[int, int]], good_end: int) -> int | None:
-        """Where the last append to the ops log starts, if a power cut (or a
-        write cut short) tore it; None if none did.
+                    damaged: list[tuple[int, int]], good_end: int) -> tuple[int, int] | None:
+        """If a power cut (or a write cut short) tore the last append to the
+        ops log: (where to cut the log, where the torn part starts). None if
+        none did.
 
         One append is one fsync, and a delete of many records is one append
         of many ops: a part of them on the disk is a delete that was never
         acknowledged, half applied. Each op of such a batch names its first
-        and last seq ("batch"), so an incomplete one goes as a whole. A
-        damaged record behind which a LATER append reads was durable: that
-        is damage, for _refuse_unreadable."""
+        and last seq and the offset where it starts ("batch"), so an
+        incomplete one goes as a whole.
+
+        An op that reads behind the hole proves that all before its own
+        append was durable. If the hole starts there, it is damage, for
+        _refuse_unreadable. So is a complete record without a hole."""
         if not self._has_log_writer() or data[:1] == b"{":
             return None
+        n = len(data)
 
         def batch(op: dict) -> tuple[int, int]:
             b = op.get("batch")
-            return (int(b[0]), int(b[1])) if isinstance(b, list) and len(b) == 2 else (op["seq"], op["seq"])
+            return (int(b[0]), int(b[1])) if isinstance(b, list) and len(b) >= 2 else (op["seq"], op["seq"])
 
-        def begin(k: int) -> int:
-            """The start of the batch of spans[k], if ops of it are missing
-            behind it; else where the next record starts."""
+        def torn_from(op: dict, at: int) -> bool:
+            """Can `at` be in the same append as `op`, which is behind it?"""
+            b = op.get("batch")
+            return isinstance(b, list) and len(b) == 3 and int(b[2]) <= at
+
+        def begin(k: int, at: int) -> int:
+            """`at`, or the start of the batch of spans[k] if ops of it are
+            missing behind it."""
             if k < 0 or batch(spans[k][1])[1] == spans[k][1]["seq"]:
-                return ends[k] if k >= 0 else 0
+                return at
             return min(s for s, op in spans if batch(op) == batch(spans[k][1]))
 
-        ends = [_frame_start_end(data, s) for s, _ in spans]
-        for a, b in damaged + [(good_end, len(data))]:
-            # (a length that leads to the next record is right, and an op
-            # can be shorter than 256 bytes)
-            prefix = 3 if _frame_start_end(data, a) == b else 2
-            if a >= b or not (self._hole(data, a, b, prefix) or (
-                    b == len(data) and next(_frames_with_offsets(data[a:b]), None) is None)):
+        cut = None
+        for a, b in damaged + [(good_end, n)]:
+            if a >= b or not (self._first_torn(data, a, b)
+                              and all(torn_from(op, a) for s, op in spans if s >= b)):
                 continue
-            later = [op for s, op in spans if s >= b]
-            if later and (batch(later[0])[0] == later[0]["seq"] or len({batch(o) for o in later}) > 1):
-                continue
-            return min(a, begin(sum(s < a for s, _ in spans) - 1))
-        if spans and good_end == len(data) and begin(len(spans) - 1) < good_end:
-            return begin(len(spans) - 1)
-        return None
+            cut = begin(sum(s < a for s, _ in spans) - 1, a), a
+            break
+        else:
+            if spans and good_end == n and begin(len(spans) - 1, n) < n:
+                cut = begin(len(spans) - 1, n), n
+        return None if cut is None or cut[0] < self._proven.get(self.ops_key, 0) else cut
+
+    def _first_torn(self, data: bytes, a: int, b: int) -> bool:
+        """Whether the record at `a`, the first of data[a:b], which do not
+        read, is torn: cut short by the end of the log, or with a hole."""
+        size = int.from_bytes(data[a : a + 4], "big")
+        end = a + 4 + size
+        if end > b or a + 4 > b:
+            return b == len(data)
+        if not size:   # (the hole took the length)
+            return self._hole(data, a, min(b, ((a + 3) // 512 + 1) * 512))
+        # A length that leads to another record is right, and an op can be
+        # shorter than 256 bytes: three zero bytes are then no hole
+        leads = end == b or (data[end : end + 2] == b"\0\0" and any(data[end + 2 : end + 4]))
+        return self._hole(data, a, end, 3 if leads else 2)
 
     def _scan_ops(self, data: bytes, damaged: list[tuple[int, int]] | None = None,
                   spans: list[tuple[int, dict]] | None = None) -> tuple[list[dict], int]:
@@ -3406,8 +3458,9 @@ class NamespaceStore:
         that names none (an older build's). Then the hole is damage, and
         the open refuses to cut it (_refuse_unreadable). In the last group
         commit of the log - the frames that one fsync covered, which all
-        name the offset of the fsync before it - nothing tells them apart,
-        and all of it from the hole on counts as torn."""
+        name the offset of the fsync before it - nothing in the log tells
+        them apart, and all of it from the hole on counts as torn, unless
+        the last clean close noted that it was durable (_note_durable)."""
         n = len(wal)
         if not n or wal[:1] == b"{" or not self._has_log_writer():
             return None
@@ -3438,6 +3491,8 @@ class NamespaceStore:
             return None
         # does a frame behind it prove that it was durable? (its length may
         # be lost with the hole: look at every offset that can start one)
+        if i < self._proven.get(self.wal_key, 0):
+            return None   # (the last clean close saw it durable)
         whole = 0
         at = max(end, i + 4)
         while (got := find_frame(wal, at, self.envelope, self.namespace, reads)) is not None:
@@ -4228,12 +4283,14 @@ class NamespaceStore:
             self._cut_log_back(self.ops_key)
             frames = []
             first = self.manifest.seq + 1
+            batched = len(ops) > 1 and self._has_log_writer()
+            start = self.store.size(self.ops_key) if batched else 0
             for op in ops:
                 self.manifest.seq += 1
                 op["seq"] = self.manifest.seq
-                if len(ops) > 1 and self._has_log_writer():
+                if batched:
                     # all or none of them after a power cut (see _torn_batch)
-                    op["batch"] = [first, first + len(ops) - 1]
+                    op["batch"] = [first, first + len(ops) - 1, start]
                 payload = json.dumps(op, separators=(",", ":")).encode()
                 frames.append(_frame_encode(self.envelope.encrypt(self.namespace, payload)))
             try:
@@ -5082,6 +5139,7 @@ class NamespaceStore:
                     try:
                         self.index.flush()
                         self.index.mark_applied(self._index_mark())
+                        self._note_durable()
                     except Exception:  # noqa: BLE001 - closed/deleted index; replay covers it
                         pass
                 self._close_index(quiet=self._lost or failed is not None)

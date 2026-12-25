@@ -657,10 +657,16 @@ same for the audit ledger before the next entry. It rebuilds a local index
 
 If a later frame shows that an fsync covered the zeros, they are damage and
 not an unacknowledged write. Then memd refuses the open (refer to "Recovering
-from an unreadable log frame"). In the audit ledger, such damage stays and
-`verify()` reports it.
+from an unreadable log frame"). At a clean close, memd notes the size of each
+log in the local index. If zeros start before that size, they are damage too.
+A complete frame that does not read and has no such zeros is always damage.
 
-At the end of a log, memd cannot know the difference. If the disk loses a
+In the audit ledger, such damage stays and `verify()` reports it. `verify()`
+also reports entries that are gone from the end of the ledger, if its
+`.state` file is still there. Without that file, or if somebody changed it
+too, memd cannot see this.
+
+After a crash, memd cannot know the difference at the end of a log. If the disk loses a
 sector there after the fsync, memd removes the frame with the zeros and all
 the frames behind it. Some or all of them can be acknowledged writes. In the
 WAL, these are the frames of the last group commit, or the frames that end in
