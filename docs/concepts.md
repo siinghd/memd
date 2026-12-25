@@ -78,8 +78,11 @@ again because memd keeps the raw lane.
 The pattern extractor prefers no fact to a wrong fact. It keeps "always" and
 "never" in a rule. It ignores a question, and a job that you negate, wish for
 or had in the past. "always" and "never" make a rule only at the start of a
-clause, or after words such as "please" and "we". Thus, "tests never pass on
-CI" gives no fact. It reads a name only if the name starts with a capital
+sentence or clause (also after "and", "but", "just" or "ok"), or after words
+such as "please", "we", "I need you to", "try to" and "the team should".
+Thus, "tests never pass on CI" and "I always forget my keys" give no fact.
+"never X" replaces "always X", also with "anymore" or "since March" at the
+end. It reads a name only if the name starts with a capital
 letter: "my name is anna" gives no fact. The raw turn is always searchable.
 
 The LLM extractor sees each turn's speaker and time, so it attributes
@@ -89,6 +92,13 @@ That chunk's turns go through the pattern extractor instead, and
 `close_session` returns `extraction_errors` and `raw_failed`. The options:
 
 {% include-markdown "../README-engine.md" start="### Extraction options (`Memory(config={...})` or the env var)" end="- **What the model sees.**" %}
+
+memd 0.5.2 and older versions stored rules without "always" and "never", and
+used other entity keys for rules, tools, long preferences and the test and run
+commands. When the user states such a fact again, or changes it, the new fact
+supersedes the old one. memd reads the old turn to make sure that it is the
+same rule or purpose. An old rule that nobody states again does not change:
+"policy: deploy on Fridays" can come from "Never deploy on Fridays".
 
 **Supersedence.** memd consolidates a fact written on an entity key
 (`remember(..., entity_keys=["user.editor"])`) against the current facts on

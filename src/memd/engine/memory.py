@@ -2398,7 +2398,7 @@ class Memory:
             cscope = cluster_scope_of(f)
             facts_of.setdefault(cscope, []).append(f)
             by_key = clusters.setdefault(cscope, {})
-            for ek in f.entity_keys or [GENERIC_ENTITY_KEY]:
+            for ek in [*(f.entity_keys or [GENERIC_ENTITY_KEY]), *f.old_keys]:
                 by_key.setdefault(ek, [])
         for cscope, by_key in clusters.items():
             for ek in list(by_key):
@@ -2457,7 +2457,7 @@ class Memory:
             # one call per scope: a value that changes twice in a session is
             # consolidated against the session's own facts too
             res = consolidate_facts(list(cluster.values()), facts_of[cscope], make,
-                                    already_stored=already_stored)
+                                    already_stored=already_stored, turns_of=ns.index.get_many)
             kept_recs += res.kept
             pairs += res.superseded_pairs
             dropped += res.dropped_dupes

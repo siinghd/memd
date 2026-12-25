@@ -12,7 +12,7 @@ import pytest
 
 from memd import Memory
 from memd.core.schema import MemoryRecord, Scope, Source
-from memd.pipeline.extractor import HeuristicExtractor
+from memd.pipeline.extractor import HeuristicExtractor, _flat, _folded
 
 T0 = 1_780_000_000_000
 DAY = 86_400_000
@@ -66,6 +66,35 @@ def test_a_policy_keeps_its_polarity(text, fact):
     assert contents(text) == [fact]
 
 
+@pytest.mark.parametrize("text, fact", [
+    ("I need you to never use emojis.", "never use emojis"),
+    ("I'd like you to always use TypeScript.", "always use TypeScript"),
+    ("I would really like you to always use TypeScript.", "always use TypeScript"),
+    ("But never touch the billing module.", "never touch the billing module"),
+    ("And always write a changelog entry.", "always write a changelog entry"),
+    ("Fine. But always ask me first.", "always ask me first"),
+    ("Rules:\n- and never commit secrets", "never commit secrets"),
+    ("Just always use pnpm.", "always use pnpm"),
+    ("Ok always use pnpm", "always use pnpm"),
+    ("Okay, just always use pnpm", "always use pnpm"),
+    ("Yes always use pnpm", "always use pnpm"),
+    ("Do always run the tests.", "always run the tests"),
+    ("Try to always write tests.", "always write tests"),
+    ("Please try to always write tests.", "always write tests"),
+    ("You should also never use tabs.", "never use tabs"),
+    ("Also never use tabs.", "never use tabs"),
+    ("It is important to never log tokens.", "never log tokens"),
+    ("It's very important to never log tokens.", "never log tokens"),
+    ("The team should always rebase.", "always rebase"),
+    ("If the tests do not pass then always ask me", "always ask me"),
+    ("The cache is not reliable so never trust it.", "never trust it"),
+    ("Agents must always confirm deletes.", "always confirm deletes"),
+    ("All of our developers must never push to main.", "never push to main"),
+])
+def test_an_instruction_after_common_words_is_a_policy(text, fact):
+    assert contents(text) == [f"policy: {fact}"]
+
+
 @pytest.mark.parametrize("text", [
     "Do not always deploy on Fridays.",
     "We don't always deploy on Fridays.",
@@ -82,6 +111,23 @@ def test_a_policy_keeps_its_polarity(text, fact):
     "The build should never fail.",
     "We never used Jenkins for CI.",
     "I don't think we should always deploy on Fridays.",
+    "I don't need you to always ask me first.",
+    "I don't want you to always ask me first.",
+    "I wouldn't like you to always ask me first.",
+    "It is not important to always rebase.",
+    "Do not try to always rebase.",
+    "The team should not always rebase.",
+    "I try to always write tests.",
+    "I also never eat lunch.",
+    "I just never get it.",
+    "Tests also never pass on CI.",
+    "The build then always fails.",
+    "I like Vim, but never use it at work.",
+    "He writes code and never tests it.",
+    "The tests should always pass.",
+    "But never mind.",
+    "And never again.",
+    "And never did.",
 ])
 def test_a_remark_with_always_or_never_is_not_a_policy(text):
     assert not [c for c in contents(text) if c.startswith("policy")]
@@ -220,6 +266,53 @@ def test_a_reversed_rule_replaces_the_rule(mem):
     assert facts == [f"policy: never {rule}"]
 
 
+@pytest.mark.parametrize("update", [
+    "Never deploy with make anymore.", "Never deploy with make any more.", "Never deploy with make now.",
+    "From now on, never deploy with make.", "Never deploy with make from now on.",
+    "Never deploy with make since March.", "Never deploy with make since last week.",
+    "Never deploy with make since 2024.",
+])
+def test_a_time_word_at_the_end_is_not_part_of_the_rule(mem, update):
+    _, second = sessions(mem, "Always deploy with make.", update)
+    assert (second["facts_written"], second["superseded"]) == (1, 1)
+
+
+def test_other_words_at_the_end_of_a_rule_are_part_of_it():
+    # without them, one of the two rules would replace the other
+    for a, b in [("Always use const instead of var.", "Always use const instead of let."),
+                 ("Always count the errors since the last deploy.", "Always count the errors."),
+                 ("Never deploy today.", "Never deploy.")]:
+        x, y = extract(a, b)
+        assert x.entity_keys != y.entity_keys
+    # the text keeps all the words
+    assert contents("Never deploy with make anymore.") == ["policy: never deploy with make anymore"]
+
+
+@pytest.mark.parametrize("old, update, fact", [
+    ("We use Postgres for the analytics store.", "We use ClickHouse for the analytics store since March.",
+     "u1 uses ClickHouse for the analytics store"),
+    ("We use Slack for alerts and PagerDuty for on-call.", "We use Opsgenie for alerts.", "u1 uses Opsgenie for alerts"),
+    ("We use Slack for alerts, and PagerDuty for on-call.", "We use Opsgenie for alerts.",
+     "u1 uses Opsgenie for alerts"),
+    ("We use Terraform to manage infra and Ansible to configure hosts.", "We use Pulumi to manage infra.",
+     "u1 uses Pulumi for manage infra"),
+    ("We use slack for alerts and we use pagerduty for on-call.", "We use Opsgenie for alerts.",
+     "u1 uses Opsgenie for alerts"),
+])
+def test_the_purpose_of_a_tool_ends_before_a_date_or_another_tool(mem, old, update, fact):
+    _, second = sessions(mem, old, update)
+    assert second["superseded"] == 1
+    assert [i.content for i in mem.search("uses for", user_id="u1", kinds=["fact"]).items] == [fact]
+
+
+@pytest.mark.parametrize("text, fact", [
+    ("We use Make to build and run tests for the app.", "u1 uses Make for build and run tests for the app"),
+    ("We use Kafka for logs and metrics for the platform.", "u1 uses Kafka for logs and metrics for the platform"),
+])
+def test_a_purpose_with_and_is_not_cut(text, fact):
+    assert contents(text) == [fact]
+
+
 def test_long_statements_with_one_start_have_their_own_keys():
     head = "run the complete integration test suite of the service"
     a, b = extract(f"Always {head} before a merge.", f"Always {head} after a deploy.")
@@ -269,7 +362,8 @@ def test_a_value_that_comes_back_in_one_batch_is_kept():
 
 
 @pytest.mark.parametrize("unit", ["we use ", "we use for ", "for to ", "always a ", "call me Not ", "I live in a ",
-                                  "I prefer ", "i now ", "I work at x? "])
+                                  "I prefer ", "i now ", "I work at x? ", "and just always ", "always x since ",
+                                  "we use a for b and C "])
 def test_a_long_turn_is_read_in_linear_time(unit):
     text = "we use " + unit * (200_000 // len(unit)) + "\nend"
     t0 = time.process_time()
@@ -284,6 +378,48 @@ def test_a_long_gap_is_read_in_linear_time(start, gap):
     t0 = time.process_time()
     extract(start + gap * 100_000 + "x.")
     assert time.process_time() - t0 < 5
+
+
+def test_the_quick_check_skips_no_statement():
+    """A pattern is tried only if the turn has one of its words."""
+    turns = ["my name is Ada", "Call me Bo", "I am called Bo", "I now work at X1", "MY EMPLOYER IS Acme", "I live in Oslo",
+             "I relocated to Oslo", "I moved\nto Oslo", "we ship via make", "we release using make", "we deploy with make",
+             "the deployment command is x", "the run command is x", "my editor is now vim", "we moved our editor to vim",
+             "i still use vim as my editor", "We\nuse X1 for Y", "we  now\tuse X1 to Y", "we currently use X1 for Y",
+             "we still use X1 for Y", "I prefer x", "we\nlike x", "I hate x", "we dislike x", "i avoid x",
+             "I don\u2019t like x", "we do not like\nx", "ALWAYS lint", "never push", "my e-mail is now a@b.c",
+             "my tz is UTC", "my timezone is UTC", "I use a mac laptop", "i use linux machine", "i use x computer",
+             "we u\u017fe X1 for Y", "I li\u212ae x"]
+    for text in turns:
+        flat = _flat(text)
+        low = _folded(flat)
+        for (pat, _), words in zip(HeuristicExtractor._PATTERNS, HeuristicExtractor._WORDS_OF, strict=True):
+            if pat.search(flat):
+                assert any(w in low for w in words), (text, pat.pattern)
+    assert all(contents(t) for t in turns)
+
+
+def test_a_turn_without_a_statement_is_read_fast():
+    """close_session read each chat turn with 19 patterns, and each space with
+    a function call."""
+    calls = []
+
+    class Spy:
+        def __init__(self, pat):
+            self._pat, self.groups, self.pattern = pat, pat.groups, pat.pattern
+
+        def finditer(self, text):
+            calls.append(self.pattern)
+            return self._pat.finditer(text)
+
+    class Counted(HeuristicExtractor):
+        _PATTERNS = [(Spy(p), k) for p, k in HeuristicExtractor._PATTERNS]
+
+    rec = MemoryRecord.create(namespace="n", kind="raw_event", scope=Scope(user="u1"), source=Source.USER,
+                              content="the deploy went fine and I think we should look at cache latency because "
+                                      "queue workers are slow on Monday so please check it")
+    assert Counted().extract([rec]) == []
+    assert len(calls) <= 1
 
 
 @pytest.mark.parametrize("text", ["Do I work at Initech?", "Should we always deploy on Fridays?",

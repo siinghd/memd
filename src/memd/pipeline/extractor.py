@@ -45,6 +45,9 @@ class ExtractedFact:
     # the extractor that made it, when not the configured one (a failed LLM
     # call's turns go through the pattern extractor)
     extractor: ExtractorInfo | None = None
+    # the keys under which 0.5.2 filed this statement, when they are others:
+    # places to look for its old form (HeuristicExtractor.keys_of_old_form)
+    old_keys: list[str] = field(default_factory=list)
 
 
 class Extraction(list):
@@ -137,7 +140,15 @@ def _flat(text: str) -> str:
     """`text` with each run of whitespace as one space, or one line break. A
     run that several parts of a pattern can match ("\\s+.{1,100}?\\s+") took
     quadratic time: 10 s for a turn of 2 KB."""
-    return re.sub(r"\s+", lambda m: "\n" if "\n" in m.group() else " ", text.strip())
+    # a single space, by far the most frequent run, stays as it is: a function
+    # call for each one took a third of the time of the extractor
+    return re.sub(r"\s{2,}|[^\S ]", lambda m: "\n" if "\n" in m.group() else " ", text.strip())
+
+
+def _folded(flat: str) -> str:
+    """_flat text for the _WORDS_OF check: casefold as re.I compares (ſ is
+    s, the Kelvin sign is k), and one kind of space."""
+    return flat.casefold().replace("\n", " ")
 
 
 # The patterns read _flat text and the length of each value is bounded, so
@@ -173,9 +184,24 @@ _CLOCK_TIME = re.compile(r"\d+(?:am|pm)?", re.I)
 _PRONOUNS = frozenset("it this that them these those".split())
 # "... for CI now" states the same purpose as "... for CI": with the adverb in
 # the key, the update did not replace the old tool
+_TIME_WORDS = (r"(?:right )?now|currently|nowadays|these days|from now on|going forward|"
+               r"at (?:the moment|present)|any ?more")
 _QUALIFIER = re.compile(
-    r"(?:^|[ ,]+)(?:(?:right )?now|currently|nowadays|today|these days|from now on|going forward|"
-    r"at (?:the moment|present)|instead(?: of .+)?|rather than .+)$", re.I)
+    rf"(?:^|[ ,]+)(?:{_TIME_WORDS}|today|since .+|instead(?: of .+)?|rather than .+)$", re.I)
+# At the end of a rule, only words that cannot change which rule it is: "use
+# const instead of var" and "use const instead of let" are two rules, and so
+# are "never deploy" and "never deploy today"
+_SINCE_DATE = (r"since (?:(?:early|late|mid|last|this|the (?:start|beginning|end) of)[ -]){0,2}"
+               r"(?:(?:jan|febr?)(?:uary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|"
+               r"oct(?:ober)?|(?:nov|dec)(?:ember)?|(?:mon|tues|wednes|thurs|fri|satur|sun)day|"
+               r"spring|summer|autumn|fall|winter|week|month|quarter|year|yesterday|today|q[1-4]|v?\d[\w./-]*)"
+               r"(?:,? \d[\w./-]*){0,2}")
+_RULE_QUALIFIER = re.compile(rf"[ ,]+(?:{_TIME_WORDS}|{_SINCE_DATE})$", re.I)
+# "Slack for alerts and PagerDuty for on-call": the purpose of Slack ends at
+# the "and". A capital letter tells the second tool from a longer purpose
+# ("Kafka for logs and metrics for the platform")
+_NEXT_TOOL = re.compile(r"[ \n]+(?:and|but|while|plus|&)[ \n]+(?:(?i:(?:also[ \n]+)?we[ \n]+(?:also[ \n]+)?use)\b|"
+                        r"[A-Z][\w.+#-]*(?:[ \n]+[\w.+#-]+){0,3}?[ \n]+(?:for|to)\b)")
 _ENDED = re.compile(r"\b(?:no (?:more|longer)|any ?more)$", re.I)
 _NOT = r"\b(?:not|never|cannot|dont|doesnt|didnt)|n['’]t"
 _NEGATED_BEFORE = re.compile(rf"(?:{_NOT})\s+(?:\w+\s+)?$", re.I)
@@ -183,19 +209,65 @@ _NEGATED_BEFORE = re.compile(rf"(?:{_NOT})\s+(?:\w+\s+)?$", re.I)
 _DOUBT_BEFORE = re.compile(
     rf"(?:(?:{_NOT})\s+(?:\w+\s+)?(?:think|believe|say|said|claim|mean)(?:\s+that)?|"
     r"\b(?:if|unless|whether|wish|imagine|suppose|pretend))(?:\s+\w+){0,2}\s+$", re.I)
-# "always"/"never" is a rule at the start of a clause and after these words.
-# After another word it is a remark: "tests never pass on CI", "I always
-# forget my keys", "you can always call me"
+# "always"/"never" is a rule at the start of a clause and after the words
+# below. After another word it is a remark: "tests never pass on CI", "I
+# always forget my keys", "you can always call me". "and", "but" and similar
+# words start a rule only where a sentence starts: "I like Vim, but never use
+# it at work" is a remark.
+_MODAL = r"(?:should|must|shall|will|(?:need|have)\s+to)"
+_PEOPLE = (r"(?:team|(?:ai\s+|coding\s+)?agents?|assistants?|bots?|developers?|devs?|engineers?|contributors?|"
+           r"reviewers?|maintainers?|members?|everyone|everybody)")
 _RULE_BEFORE = re.compile(
-    r"(?:^|\n|[^\w\s'’]\s*|['’]|\b(?:please|let['’]?s|so|then|also|"
-    r"we(?:\s+(?:should|must|shall|will|(?:need|have)\s+to))?|you\s+(?:should|must|(?:need|have)\s+to)|"
-    r"(?:remember|sure|want\s+you)\s+to)\s+)$", re.I)
+    r"(?:"
+    # the start of a sentence, and words that can come first in it
+    r"(?:^|\n|[^\w\s'’,]\s*)(?:(?:and|but|just|ok|okay|yes|yeah|so|then|also|please),?\s+)*"
+    r"|,\s*(?:(?:so|then|also|please)\s+)*"
+    r"|['’]"
+    r"|\b(?:please|let['’]?s|so)\s+"
+    r"|\b(?:if|when)\b[^.,;:!?\n]*\sthen\s+"
+    rf"|\b(?:we(?:\s+{_MODAL})?|you\s+(?:should|must|(?:need|have)\s+to))\s+(?:(?:also|then|just)\s+)*"
+    r"|\b(?:remember|sure|want\s+you)\s+to\s+"
+    r"|\b(?:i|we)\s+(?:(?:also|just|really)\s+)?need\s+you\s+to\s+"
+    r"|(?:\bwould|['’]d)\s+(?:(?:also|just|really)\s+)?like\s+you\s+to\s+"
+    r"|\bit(?:\s+is|['’]s)\s+(?:(?:also|very|really|extremely)\s+)?important\s+to\s+"
+    rf"|(?:^|\n|[^\w\s'’]\s*)(?:(?:and|but|so|also|all|of|the|our|every|each)\s+)*{_PEOPLE}\s+(?:should|must)\s+"
+    r")(?:(?:do|try\s+to)\s+)?$", re.I)
+# "I don't want you to always ask", "it is not important to always rebase"; but
+# not "if they don't pass then always ask"
+_NOT_A_RULE_BEFORE = re.compile(rf"(?:{_NOT})\b(?:(?!\b(?:so|then)\b)[^.,;:!?\n])*$", re.I)
 # "we never used Jenkins", "we never had one": the past, not a rule
 _PAST = re.compile(r"(?:have|had|been|was|were|got|did|went|saw|said|made|found|knew|thought|heard|"
                    r"(?!embed\b|shed\b)\w*[^\We]ed)\b", re.I)
 
 # the clause of a match is a question: "do I work at Initech?" states nothing
 _QUESTION = re.compile(r"(?:[^.,;!?\n]|[.,;!?](?!\s|$)){0,400}\?(?:\s|$)")
+
+
+def _rule_key(rule: str) -> str:
+    """A policy is keyed on the whole rule, without "always"/"never": "never
+    X" replaces "always X", and no other rule. "never X anymore" too."""
+    return "policy." + _value_slug(HeuristicExtractor._without_qualifier(rule, _RULE_QUALIFIER), 40)
+
+
+def _old_value(value: str) -> str:
+    """`value` as 0.5.2 stored it: cut at the first punctuation."""
+    return re.sub(r"(?<=.)[.,;!].*", "", value, flags=re.S).strip()
+
+
+def _old_key(key: str, groups: list[str]) -> str | None:
+    """The key of a statement in 0.5.2, for the keys whose form changed."""
+    if key == "repo.":
+        return "repo.build_cmd"
+    if key == "tool.":
+        word = re.match(r"\w+", groups[1])
+        part, n = word.group() if word else "", 40
+    elif key == "policy.":
+        part, n = _old_value(groups[1]).split()[0], 16
+    elif key in ("user.pref.", "user.avoid."):
+        part, n = _old_value(groups[0]), 24
+    else:
+        return None
+    return (key + re.sub(r"[^a-z0-9]+", "_", part.lower()).strip("_")[:n]).strip("_")
 
 
 class HeuristicExtractor(Extractor):
@@ -236,34 +308,52 @@ class HeuristicExtractor(Extractor):
         (re.compile(rf"\b(?:i|we)\s+(?:prefer|like)\s+({_TEXT}){_END}", re.I), "user.pref."),
         (re.compile(rf"\b(?:i|we)\s+(?:hate|dislike|avoid|don['’]t like|do not like)\s+({_TEXT}){_END}", re.I),
          "user.avoid."),
-        (re.compile(rf"\b(always|never)\s+(?!mind\b)([a-z].{{0,400}}?){_END}", re.I), "policy."),
+        (re.compile(rf"\b(always|never)\s+(?!mind\b|again(?:[.,;!?]|$))([a-z].{{0,400}}?){_END}", re.I), "policy."),
         # contact / environment
         (re.compile(rf"\bmy\s+(?:email|e-mail)\s+is\s+{_NOW}(\S+@\S+)", re.I), "user.email"),
         (re.compile(rf"\bmy\s+(?:timezone|tz)\s+is\s+{_NOW}([\w/+_-]+)", re.I), "user.timezone"),
         (re.compile(r"\bi\s+use\s+(?:a\s+)?([\w-]+)\s+(?:laptop|machine|computer)", re.I), "user.machine"),
     ]
 
+    # For each pattern, words of which a match has at least one (_folded).
+    # Most turns state no fact: this check is much cheaper than the pattern.
+    _WORDS_OF: list[tuple[str, ...]] = [
+        ("my name is",), ("call me", " called"),
+        ("work",), ("my employer is",),
+        ("live ", "moved ", "relocated "),
+        ("we deploy ", "we ship ", "we release "), ("command is ",), ("command is ",),
+        ("my editor is",), ("editor to ",), ("as my editor",),
+        ("we use ", "we now use ", "we currently use ", "we still use "),
+        ("i prefer ", "we prefer ", "i like ", "we like "),
+        ("i hate ", "we hate ", "dislike ", "avoid ", "t like "),
+        ("always ", "never "),
+        ("mail is ",), ("timezone is ", "tz is "), (" laptop", " machine", " computer"),
+    ]
+
     def extract(self, records: list[MemoryRecord]) -> list[ExtractedFact]:
         facts: list[ExtractedFact] = []
         # resolve display names within the batch so facts read as standalone
         # third-person statements about the person, not opaque user ids
-        name_map = self._batch_names(records)
-        for rec in records:
-            text = _flat(rec.content)
+        texts = [_flat(rec.content) for rec in records]
+        name_map = self._batch_names(records, texts)
+        for rec, text in zip(records, texts):
             if not text or rec.kind not in ("raw_event", "procedure"):
                 continue
             subject_id = rec.scope.user or rec.scope.agent or rec.scope.org or "the user"
             subject = name_map.get(subject_id, subject_id)
-            for pat, key in self._PATTERNS:
-                groups = self._first_statement(pat, key, text)
+            low = _folded(text)
+            for (pat, key), words in zip(self._PATTERNS, self._WORDS_OF):
+                groups = self._first_statement(pat, key, text) if any(w in low for w in words) else None
                 if groups is None:
                     continue
+                old_key = _old_key(key, groups)
                 key = self._full_key(key, groups)
                 nkey = normalize_entity_key(key) if key else ""
                 ekeys = [nkey] if nkey else []
                 content = self._third_person(nkey, subject, groups)
                 facts.append(
-                    ExtractedFact(content=content, entity_keys=ekeys, lineage=[rec.id])
+                    ExtractedFact(content=content, entity_keys=ekeys, lineage=[rec.id],
+                                  old_keys=[old_key] if old_key and old_key != nkey else [])
                 )
         # a repeat of the latest value on its key adds nothing; a value that
         # comes back after another one is a change, and one user's statement
@@ -280,8 +370,8 @@ class HeuristicExtractor(Extractor):
         return out
 
     @staticmethod
-    def _without_qualifier(value: str) -> str:
-        while (m := _QUALIFIER.search(value)) is not None:
+    def _without_qualifier(value: str, qualifier: re.Pattern = _QUALIFIER) -> str:
+        while (m := qualifier.search(value)) is not None:
             value = value[:m.start()]
         return value
 
@@ -293,17 +383,22 @@ class HeuristicExtractor(Extractor):
         one (the raw turn is kept in any case)."""
         for m in pat.finditer(text):
             groups = [g.strip() for g in m.groups() if g and g.strip()]
+            ended = bool(groups) and key != "policy." and _ENDED.search(groups[-1]) is not None
+            if key == "tool." and len(groups) == 2 and (cut := _NEXT_TOOL.search(groups[1])) is not None:
+                groups[1] = groups[1][:cut.start()]
             if key in ("tool.", "user.city"):
                 groups = [cls._without_qualifier(g) for g in groups]
             if len([g for g in groups if g]) < pat.groups or _QUESTION.match(text, m.start()):
                 continue
             before = text[max(0, m.start() - 60):m.start()]
-            if _DOUBT_BEFORE.search(before) or (key != "policy." and _ENDED.search(groups[-1])):
+            if ended or _DOUBT_BEFORE.search(before) or (key != "policy." and _ENDED.search(groups[-1])):
                 continue
             first, *rest = groups[-1].split()
             word = first.strip(".,;:!?\"'`").lower()
             if key == "policy.":
-                if not _RULE_BEFORE.search(before) or _PAST.match(groups[1]):
+                # (searched in `text`, so that "^" is the start of the turn)
+                if not _RULE_BEFORE.search(text, max(0, m.start() - 60), m.start()) \
+                        or _NOT_A_RULE_BEFORE.search(before) or _PAST.match(groups[1]):
                     continue
             elif key == "user.name":
                 if word in _NOT_A_NAME or _NEGATED_BEFORE.search(before):
@@ -324,15 +419,16 @@ class HeuristicExtractor(Extractor):
         return None
 
     @classmethod
-    def _batch_names(cls, records: list[MemoryRecord]) -> dict[str, str]:
+    def _batch_names(cls, records: list[MemoryRecord], texts: list[str]) -> dict[str, str]:
         names: dict[str, str] = {}
-        for rec in records:
+        name_patterns = [(p, k, w) for (p, k), w in zip(cls._PATTERNS, cls._WORDS_OF) if k == "user.name"]
+        for rec, text in zip(records, texts):
             sid = rec.scope.user or rec.scope.agent
             if not sid:
                 continue
-            text = _flat(rec.content)
-            for pat, key in cls._PATTERNS:
-                groups = cls._first_statement(pat, key, text) if key == "user.name" else None
+            low = _folded(text)
+            for pat, key, words in name_patterns:
+                groups = cls._first_statement(pat, key, text) if any(w in low for w in words) else None
                 if groups:
                     names.setdefault(sid, groups[0])
                     break
@@ -376,11 +472,65 @@ class HeuristicExtractor(Extractor):
             return f"repo.{groups[0].lower()}_cmd"
         if key in ("user.pref.", "user.avoid."):
             return key + _value_slug(groups[0], 24)
-        if key in ("tool.", "policy."):
-            # a policy is keyed on the whole rule, without "always"/"never":
-            # "never X" replaces "always X", and no other rule
+        if key == "tool.":
             return key + _value_slug(groups[1], 40)
+        if key == "policy.":
+            return _rule_key(groups[1])
         return key
+
+    @classmethod
+    def keys_of_old_form(cls, fact: MemoryRecord, turns_of) -> set[str] | None:
+        """The keys that a fact stored by 0.5.2 has today, or None: its own.
+
+        0.5.2 filed a rule under its first verb, a tool under the first word
+        of its purpose, a long preference under its first 24 characters and
+        every command as the build command, so its key does not tell which
+        rule or purpose it is, and unrelated facts shared one. The turns of
+        its lineage do (`turns_of`: record ids -> records, called only for
+        such a key); without them, the text of a rule or preference does."""
+        ex = fact.provenance.extractor
+        if ex is None or ex.model != cls.name or len(fact.entity_keys) != 1:
+            return None
+        stored = fact.entity_keys[0]
+        family = next((f for f in ("policy.", "tool.", "user.pref.", "user.avoid.") if stored.startswith(f)),
+                      "repo." if stored == "repo.build_cmd" else None)
+        if family is None:
+            return None
+        content = _flat(fact.content)
+        if family == "policy." and re.match(r"policy: (?:always|never)\b", content):
+            return None  # the form of today
+        for turn in turns_of(fact.provenance.lineage):
+            if turn.deleted:
+                continue
+            text = _flat(turn.content)
+            for pat, key in cls._PATTERNS:
+                groups = cls._first_statement(pat, key, text) if key == family else None
+                if groups is None:
+                    continue
+                now = normalize_entity_key(cls._full_key(key, groups))
+                if now == stored:
+                    return None
+                if _old_key(key, groups) == stored and cls._is_old_form(content, key, groups):
+                    # "the build command is npm test" (said of the test command)
+                    # is also replaced by the build command: its text is wrong
+                    return {now, stored} if key == "repo." else {now}
+        verb = {"policy.": "policy: ", "user.pref.": " prefers ", "user.avoid.": " avoids "}.get(family)
+        value = content.partition(verb)[2] if verb else ""
+        if not value:
+            return None
+        now = _rule_key(value) if family == "policy." else family + _value_slug(value, 24)
+        now = normalize_entity_key(now)
+        return {now} if now and now != stored else None
+
+    @staticmethod
+    def _is_old_form(content: str, key: str, groups: list[str]) -> bool:
+        """Whether 0.5.2 made the text `content` from this statement."""
+        if key == "tool.":
+            return f" uses {groups[0]}" in content
+        if key == "repo.":  # (an adverb was part of the value)
+            return content in {f"the build command is {_old_value(adverb + groups[1])}"
+                               for adverb in ("", "now ", "currently ", "still ")}
+        return content.endswith(" " + _old_value(groups[-1]))
 
 
 class LLMExtractor(Extractor):
