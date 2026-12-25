@@ -80,7 +80,8 @@ probe, the build fails.
     The endpoint also does NOT give **availability** against a local process.
     Anyone can open connections (up to 256 at once). memd drops an
     unauthenticated connection after 5 s, before it reads more than a 4 KiB
-    hello. memd counts each refusal and logs it as one line. A caller that
+    hello. At 256, memd closes the authenticated connection that was idle
+    longest, and `memd_forward_idle_evictions_total` counts it. memd counts each refusal and logs it as one line. A caller that
     cannot get a connection waits up to `MEMD_FORWARD_WAIT_S`, and then fails
     with nothing applied.
 
