@@ -20,13 +20,14 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import threading
 from typing import Callable, NamedTuple
 
 from memd.core.schema import now_ms
-from memd.storage.crypto import find_frame
+from memd.storage.crypto import _SEALED_MIN, find_frame
 from memd.storage.objectstore import ObjectStore, PreconditionFailed, unwritten
 
 _log = logging.getLogger(__name__)
@@ -334,6 +335,7 @@ class AuditLog:
         cold path so the expensive full read is paid at most once per ledger."""
         size = self._size()
         raw = None
+        st: dict = {}
         durable, segs = 0, 0   # the sidecar: fsynced up to here, after so many rotations
         try:
             if hasattr(self.store, "get_versioned"):
@@ -374,7 +376,11 @@ class AuditLog:
         # (_repair fsyncs up to the cut before anything is written behind it)
         self._note_synced(len(data) if torn is not None or self._sync(data) else durable)
         self._tail_hash = self._last_hash(self._decode(data))
-        if self._segments and self._tail_hash == "0" * 64:
+        if durable and not data:
+            # the entries that the sidecar speaks of are gone: the gap must
+            # show in verify()
+            self._tail_hash = str(st.get("h") or self._tail_hash)
+        elif self._segments and self._tail_hash == "0" * 64:
             # sealed just before: the chain goes on from the last segment
             self._tail_hash = self._last_hash(self._decode(
                 self.store.get(self._seg_key(self._segments - 1)) or b""))
@@ -417,6 +423,14 @@ class AuditLog:
         first = self._segments - self.KEEP_SEGMENTS
         if first <= self._pruned:
             return
+        if any(self._pruned <= n < first - 1 for n in found):
+            # Nothing that retention leaves: a version before 0.6.0 that lost
+            # its sidecar began again at segment 0, so the low numbers can be
+            # the newest entries. All are read, and verify() is False.
+            _log.warning("memd: the sealed segments of the audit ledger %s are not one sequence (%d to %d, "
+                         "with a gap): all of them are read, and the chain does not verify",
+                         self.key, found[0], found[-1])
+            return
         if first - 1 in found:
             first -= 1
         anchor = self._first_prev(self._seg_key(first)) if first > self._pruned else None
@@ -437,52 +451,79 @@ class AuditLog:
         and verify() reports it."""
         if not data or not self._is_file():
             return None   # an append to an object store is whole or absent
-        framed = self.envelope is not None and self.envelope.enabled and data[:1] != b"{"
+        sealed = self.envelope is not None and self.envelope.enabled
+        ns = self._ns()
+        if sealed:
+            try:
+                if not self.envelope.has_key(ns):
+                    return None
+                self.envelope.data_key(ns)
+            except Exception:  # noqa: BLE001 - without the key nothing reads, and that proves nothing
+                return None
         n, i = len(data), 0
 
-        def reads(blob: bytes) -> dict | None:
+        def entry(text: bytes) -> dict | None:
             try:
-                e = json.loads(self.envelope.decrypt(self._ns(), blob) if framed else blob)
-            except Exception:  # noqa: BLE001 - no entry, whatever it raises
+                e = json.loads(text)
+            except ValueError:
                 return None
             return e if isinstance(e, dict) and "prev" in e else None
 
+        def reads(blob: bytes) -> dict | None:
+            try:
+                return entry(self.envelope.decrypt(ns, blob))
+            except Exception:  # noqa: BLE001 - no entry, whatever it raises
+                return None
+
+        def frames(at: int):
+            """The encrypted entries from `at` on, at any offset."""
+            while sealed and (got := find_frame(data, at, self.envelope, ns, reads)) is not None:
+                yield got
+                at = got[1]
+
+        def lines(at: int):
+            """The plaintext entries from `at` on, at any offset."""
+            while (at := data.find(b'{"ts":', at)) >= 0:
+                stop = data.find(b"\n", at) + 1 or n
+                e = entry(data[at:stop])
+                if e is not None:
+                    yield at, stop, e
+                at = stop if e is not None else at + 1
+
+        # One ledger can hold both: plaintext lines, then the frames that were
+        # written after encryption was turned on. Each says itself what it is.
+        proven = False   # (the key: a frame decrypted)
         while i < n:
-            if framed:
-                end = i + 4 + int.from_bytes(data[i : i + 4], "big")
-                hole = end > n or (
-                    unwritten(data, i, end if end > i + 4 else min(n, ((i + 3) // 512 + 1) * 512))
-                    # (a healthy entry can look like one: its last byte alone
-                    # in a sector, and zero)
-                    and reads(data[i + 4 : end]) is None)
-            else:
-                nl = data.find(b"\n", i)
-                end = n if nl < 0 else nl + 1
-                hole = nl < 0 or b"\0" in data[i:end]
-            if hole:
+            size = int.from_bytes(data[i : i + 4], "big")
+            end = i + 4 + size
+            if data[i] == 0x7B or not sealed:
+                if data[i] != 0x7B and _SEALED_MIN <= size <= n - i - 4 and not unwritten(data, i, end, 4):
+                    return None   # a ciphertext, and encryption is off
+                end = data.find(b"\n", i) + 1
+                if not end or b"\0" in data[i:end]:
+                    break
+                i = end
+                continue
+            if end <= n and reads(data[i + 4 : end]) is not None:
+                proven, i = True, end
+                continue
+            # (while no key is proven, a healthy entry can look like a hole:
+            # its last byte alone in a sector, and zero)
+            if end > n or unwritten(data, i, end if size else min(n, ((i + 3) // 512 + 1) * 512),
+                                    1 if proven else 4):
                 break
-            i = end
+            # damage, or an entry that an older version cut short and wrote
+            # behind: its length then ends inside a healthy entry
+            behind = [got[0] for got in (next(frames(i + 1), None), next(lines(i + 1), None)) if got]
+            if not behind:
+                return None
+            i = min(behind)
         else:
             return None
         if i < durable:
             return None
-        if framed:
-            try:
-                self.envelope.data_key(self._ns())
-            except Exception:  # noqa: BLE001 - without the key nothing reads, and that proves nothing
-                return None
-        at = max(i + 4, end if end <= n else 0) if framed else end
-        while at < n:
-            if framed:
-                got = find_frame(data, at, self.envelope, self._ns(), reads)
-                if got is None:
-                    break
-                _start, at, later = got
-            else:
-                nl = data.find(b"\n", at)
-                stop = n if nl < 0 else nl + 1
-                later, at = reads(data[at:stop]), stop
-            if later is not None and not (isinstance(later.get("synced"), int) and later["synced"] <= i):
+        for _start, _end, later in itertools.chain(frames(i + 1), lines(i + 1)):
+            if not (isinstance(later.get("synced"), int) and later["synced"] <= i):
                 return None
         return i
 

@@ -284,8 +284,9 @@ def test_a_pruned_audit_segment_that_comes_back_is_not_read(stale, tmp_path, mon
     store, _env, log = ledger(tmp_path, False, rotate=400)
     one = log()
     first = store._path("ns/n/audit.00000")
+    # (only the last delete can be undone: the next rotation makes it final)
     n, saved = 0, None
-    while saved is None or os.path.exists(first) or not store.list("ns/n/audit.00003"):
+    while saved is None or os.path.exists(first):
         one.append("u", "add", f"t{n}")
         n += 1
         if os.path.exists(first):
@@ -531,3 +532,204 @@ def test_a_dropped_group_commit_is_logged_with_what_it_held(tmp_path, caplog):
     with caplog.at_level("WARNING"):
         assert served(d, True) == ["aaaa"]
     assert "2 complete frame(s)" in caplog.text
+
+
+# ------------------------------------------------------------------ what older builds and other keys leave
+
+def in_index(ns) -> int:
+    return len(ns.index.get_many([r.id for r in ns.export_records()[0]]))
+
+
+@BOTH
+@pytest.mark.parametrize("folded", [False, True], ids=["wal", "segment"])
+def test_an_index_that_an_older_build_rebuilt_is_not_emptied(enc, folded, tmp_path):
+    """Its rebuild puts every row above the rowid mark, and stamps the same
+    watermark: no event was written."""
+    root, e, ns = written(tmp_path, enc)
+    if folded:
+        ns.rotate()
+    e.close()
+    e = opened(root, enc)
+    ns = e.namespace("n")
+    marks = {k: ns.index.get_meta(k) for k in ("applied_seq", "applied_rowid")}
+    ns.rebuild_index()
+    e.close()
+    con = sqlite3.connect(glob.glob(root + "/store/_cache/*.sqlite")[0])
+    con.executemany("UPDATE meta SET v=? WHERE k=?", [(v, k) for k, v in marks.items()])
+    con.commit()
+    con.close()
+    for _ in range(2):
+        assert served(root, enc) == ["aaaa", "bbbb", "cccc"]
+
+
+def test_a_rebuild_that_was_interrupted_is_done_at_the_next_open(tmp_path, monkeypatch):
+    root, e, _ = written(tmp_path, False)
+    e.close()
+    e = opened(root, False)
+    ns = e.namespace("n")
+    taken = []
+    monkeypatch.setattr(ns, "_replay_into_index",
+                        lambda *a, **k: taken.append(cut(e, root, tmp_path, cache=True)))
+    with pytest.raises(Exception):   # (cut() closed the engine: the process is gone)
+        ns.rebuild_index()
+    monkeypatch.undo()
+    assert served(taken[0], False) == ["aaaa", "bbbb", "cccc"]
+
+
+@pytest.mark.parametrize("opener", ["another key", "encryption off"])
+@pytest.mark.parametrize("log", ["wal", "ops"])
+def test_a_healthy_frame_that_looks_torn_is_not_cut_without_its_key(log, opener, tmp_path, monkeypatch):
+    """Its last byte is alone in a sector, and zero. No manifest has a key
+    check yet: the first session was killed."""
+    real = LocalKeyEnvelope.encrypt
+
+    def zero_at_the_end(self, ns, data):
+        while True:
+            blob = real(self, ns, data)
+            if blob[-1] == 0:
+                return blob
+    root = str(tmp_path / "d")
+    path = f"{root}/store/ns/n/{log}"
+    monkeypatch.setattr(LocalKeyEnvelope, "encrypt", zero_at_the_end)
+    pad = 0
+    for _ in range(4):   # (the length of an id or a time does not change)
+        shutil.rmtree(root, ignore_errors=True)
+        e = opened(root, True)
+        ns = e.namespace("n")
+        if log == "wal":
+            ns.append([rec("aaaa" + "y" * pad)])
+        else:
+            ns.append_ops([{"op": "tombstone", "id": "x" * (pad + 1), "at": now_ms()}])
+        size = os.path.getsize(path)
+        if size % 512 == 1:
+            break
+        pad += (1 - size) % 512
+        e.close()
+    assert size % 512 == 1
+    monkeypatch.setattr(LocalKeyEnvelope, "encrypt", real)
+    d = cut(e, root, tmp_path)
+    shutil.rmtree(d + "/keys")
+    if opener == "another key":
+        LocalKeyEnvelope(d + "/keys").encrypt("n", b"x")
+    with pytest.raises(KeyCustodyError):
+        served(d, opener == "another key")
+    assert os.path.getsize(f"{d}/store/ns/n/{log}") == size
+
+
+@BOTH
+def test_a_damaged_short_op_is_not_taken_for_a_torn_one(enc, tmp_path):
+    """The three bytes of its length prefix that end a sector are zero in
+    every frame shorter than 256 bytes."""
+    root, e, ns = written(tmp_path, enc)
+    path = f"{root}/store/ns/n/ops"
+
+    def op(n: int) -> int:
+        ns.append_ops([{"op": "tombstone", "id": "x" * n, "at": now_ms()}])
+        return os.path.getsize(path)
+    one = op(1)
+    size = op(1)
+    pad = (509 - size - one) % 512 + 1
+    size = op(pad)
+    assert size % 512 == 509
+    end = op(26)
+    assert end - size < 256
+    d = cut(e, root, tmp_path)
+    ops = f"{d}/store/ns/n/ops"
+    with open(ops, "r+b") as f:
+        f.seek((size + end) // 2)
+        b = f.read(1)
+        f.seek(-1, 1)
+        f.write(bytes([b[0] ^ (1 if enc else 0x80)]))
+    with pytest.raises(KeyCustodyError):
+        served(d, enc)
+    assert os.path.getsize(ops) == end
+
+
+def test_a_ledger_from_before_encryption_was_on_keeps_its_encrypted_entries(tmp_path):
+    store, env, encrypted = ledger(tmp_path, True)
+    plain = AuditLog(store, "ns/n/audit", None)
+    for i in range(3):
+        plain.append("u", "add", f"p{i}")
+    log = encrypted()
+    for i in range(6):
+        log.append("u", "add", f"e{i}")
+    path = store._path("ns/n/audit")
+    with open(path, "rb") as f:
+        before = f.read()
+    os.unlink(store._path("ns/n/audit.state"))
+    encrypted().append("u", "add", "after")
+    with open(path, "rb") as f:
+        assert f.read().startswith(before)
+
+
+def test_an_encrypted_ledger_is_not_cut_with_encryption_off(tmp_path):
+    store, _env, log = ledger(tmp_path, True)
+    one = log()
+    for i in range(3):
+        one.append("u", "add", f"t{i}")
+    path = store._path("ns/n/audit")
+    with open(path, "rb") as f:
+        before = f.read()
+    os.unlink(store._path("ns/n/audit.state"))
+    AuditLog(store, "ns/n/audit", None).append("u", "add", "after")
+    with open(path, "rb") as f:
+        assert f.read().startswith(before)
+
+
+@BOTH
+@pytest.mark.parametrize("rotated", [False, True])
+def test_an_emptied_audit_ledger_is_reported(enc, rotated, tmp_path):
+    store, _env, log = ledger(tmp_path, enc, rotate=1500 if rotated else None)
+    one, n = log(), 0
+    while n < 3 or (rotated and not store.list("ns/n/audit.0")):
+        one.append("u", "add", f"t{n}", {"x": "y" * 100})
+        n += 1
+    one.append("u", "add", "gone")
+    os.truncate(store._path("ns/n/audit"), 0)
+    log().append("u", "add", "after")
+    assert not log().verify()
+    assert not log().verify()
+
+
+def test_audit_segments_that_an_older_build_numbered_from_zero_again_are_read(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(AuditLog, "KEEP_SEGMENTS", 3)
+    store, _env, log = ledger(tmp_path, True, rotate=900)
+    one, n = log(), 0
+    while not store.list("ns/n/audit.00008"):
+        one.append("u", "add", f"old{n}")
+        n += 1
+    state = store._path("ns/n/audit.state")
+    os.unlink(state)
+    os.truncate(store._path("ns/n/audit"), 0)
+    monkeypatch.setattr(AuditLog, "_count_segments", lambda self: None)   # as 0.5.2: from the sidecar alone
+    two, n = log(), 0
+    while two._segments < 2:
+        two.append("u", "add", f"new{n}")
+        n += 1
+    monkeypatch.undo()
+    monkeypatch.setattr(AuditLog, "KEEP_SEGMENTS", 3)
+    os.unlink(state)
+    with caplog.at_level("WARNING"):
+        one = log()
+    got = {x["target"] for x in one.read()}
+    assert {f"new{i}" for i in range(n)} <= got
+    assert not one.verify() and "not one sequence" in caplog.text
+
+
+@BOTH
+def test_an_entry_behind_one_that_an_older_build_cut_short_is_kept(enc, tmp_path):
+    store, _env, log = ledger(tmp_path, enc)
+    one = log()
+    one._note_synced = lambda size: None   # (an older version's entries have no "synced")
+    one._synced = None
+    for i in range(3):
+        one.append("u", "add", f"t{i}", {"x": "y" * 300})
+    path = store._path("ns/n/audit")
+    os.truncate(path, os.path.getsize(path) - 100)
+    one.append("u", "add", "healthy", {"x": "y" * 300})
+    with open(path, "rb") as f:
+        before = f.read()
+    os.unlink(store._path("ns/n/audit.state"))
+    log().append("u", "add", "after")
+    with open(path, "rb") as f:
+        assert f.read().startswith(before)

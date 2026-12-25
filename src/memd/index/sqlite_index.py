@@ -788,34 +788,34 @@ class NamespaceIndex:
     def mark_applied(self, seq: int) -> None:
         """Stamp the watermark: every event up to `seq` is in this file (and
         durable in the log) - with the highest rowid so far, in the same
-        transaction. A row above that mark is newer than the watermark. The
-        mark names the watermark it belongs to: an older build moves
-        applied_seq alone, and its rows are above a mark that is not theirs."""
+        transaction. A row above that mark is newer than the watermark - or
+        an older build wrote it, which moves applied_seq alone (see
+        rows_past_mark)."""
         with self._lock:
             top = self._con.execute("SELECT MAX(rowid) FROM records").fetchone()[0] or 0
             self._con.executemany("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", [
-                ("applied_seq", str(int(seq))), ("applied_rowid", f"{int(seq)}:{max(int(top), self._rowid_hwm)}")])
+                ("applied_seq", str(int(seq))), ("applied_rowid", str(max(int(top), self._rowid_hwm)))])
             self._con.commit()
 
-    def drop_unlogged(self, durable: set[str]) -> list[str]:
-        """Remove the rows newer than the watermark whose ids are not in
-        `durable`, and return their ids. They are not remembered as hard
-        deleted (known_ids): the write that is retried must be written."""
+    def rows_past_mark(self) -> list[str]:
+        """The ids of the rows above the rowid mark of mark_applied (none
+        without a mark). That alone does not make a row unlogged: an older
+        build does not move the mark, and its index rebuild puts every row
+        above it."""
         with self._lock:
-            meta = dict(self._con.execute(
-                "SELECT k, v FROM meta WHERE k IN ('applied_seq','applied_rowid')").fetchall())
-            seq, _, top = str(meta.get("applied_rowid", "")).partition(":")
-            if not top or seq != meta.get("applied_seq"):
-                return []   # stamped by an older build
-            gone = [r[0] for r in self._con.execute(
-                "SELECT id FROM records WHERE rowid > ? ORDER BY rowid", (int(top),))
-                if r[0] not in durable]
-            for rid in gone:
+            return [r[0] for r in self._con.execute(
+                "SELECT id FROM records WHERE rowid > (SELECT CAST(v AS INTEGER) FROM meta "
+                "WHERE k='applied_rowid') ORDER BY rowid")]
+
+    def drop_unlogged(self, ids: list[str]) -> None:
+        """Remove the rows of writes that no log holds. They are not
+        remembered as hard deleted (known_ids): the write that is retried
+        must be written."""
+        with self._lock:
+            for rid in ids:
                 self.hard_delete(rid)
-            if gone:
-                self._con.executemany("DELETE FROM hard_deleted WHERE id=?", [(rid,) for rid in gone])
-                self._con.commit()
-            return gone
+            self._con.executemany("DELETE FROM hard_deleted WHERE id=?", [(rid,) for rid in ids])
+            self._con.commit()
 
     def get_meta(self, k: str) -> str | None:
         with self._lock:
@@ -2601,14 +2601,18 @@ class NamespaceIndex:
         return out
 
     def wipe(self) -> None:
+        """Delete every row, and the watermark with them: a process that dies
+        before the replay behind it left an empty index that claimed to hold
+        everything, and no later open filled it."""
         with self._lock:
             if self.lexical is not None:
                 self.lexical.reset()  # every row is replaced: the watermark is void
             self._note_rowid_hwm(self._con)
             # (executescript COMMITs first, so the mark is durable before the delete)
             self._con.executescript(
+                "BEGIN; UPDATE meta SET v='0' WHERE k='applied_seq'; "
                 "DELETE FROM vectors; DELETE FROM entities; "
-                "DELETE FROM entity_segments; DELETE FROM links; DELETE FROM records;"
+                "DELETE FROM entity_segments; DELETE FROM links; DELETE FROM records; COMMIT;"
             )
             self._bump_vec_wm_locked(self._con)
             self._con.commit()

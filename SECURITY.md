@@ -656,12 +656,17 @@ not an unacknowledged write. Then memd refuses the open (refer to "Recovering
 from an unreadable log frame"). In the audit ledger, such damage stays and
 `verify()` reports it.
 
-At the end of a log, memd cannot know the difference. This applies to all
-the frames of the last group commit, because one fsync covers them. With many
-concurrent writers, they can be many acknowledged writes. If the disk loses
-one sector there after the fsync, memd removes the frame with the zeros and
-all the frames behind it. It writes a warning with the number of bytes and of
-complete frames that it removes, and counts it (`memd_wal_torn_writes_total`).
+At the end of a log, memd cannot know the difference. If the disk loses a
+sector there after the fsync, memd removes the frame with the zeros and all
+the frames behind it. Some or all of them can be acknowledged writes. In the
+WAL, these are the frames of the last group commit, or the frames that end in
+the last sector. With many concurrent writers, they can be many writes. In the
+ops log, they are all the deletes and other operations that end in the last
+sector. An operation can be shorter than 100 bytes, thus one sector can hold
+some separate deletes. Those deletes are then undone. memd writes a warning
+with the number of bytes that it removes. It counts the event
+(`memd_wal_torn_writes_total`, `memd_ops_log_repairs_total`). For the WAL,
+the warning also gives the number of complete frames behind the zeros.
 If that number is not 0, look for damage of the disk.
 
 *What the tests prove.* `tests/test_power_loss.py` records each file system
