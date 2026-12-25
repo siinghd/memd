@@ -21,6 +21,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
 from memd.core import textnorm
+from memd.core.limits import REST_MAX_QUERY_CHARS
 from memd.core.schema import Kind
 from memd.engine.memory import (
     DEFAULT_BUDGET_TOKENS,
@@ -128,7 +129,7 @@ def _validate_kinds(v):
 
 
 class SearchIn(BaseModel):
-    query: str = Field(min_length=1, max_length=10_000)
+    query: str = Field(min_length=1, max_length=REST_MAX_QUERY_CHARS)
     budget_tokens: int = Field(default=DEFAULT_BUDGET_TOKENS, ge=64, le=128_000)
     as_of: int | None = None
     kinds: list[str] | None = Field(default=None, max_length=len(Kind.ALL))
@@ -152,7 +153,7 @@ class SearchIn(BaseModel):
 class FindIn(BaseModel):
     """Query-driven id resolution / deletion (forget flow). No packing
     budget: a destructive sweep must see every match."""
-    query: str = Field(min_length=1, max_length=10_000)
+    query: str = Field(min_length=1, max_length=REST_MAX_QUERY_CHARS)
     as_of: int | None = None
     kinds: list[str] | None = Field(default=None, max_length=len(Kind.ALL))
 
@@ -313,6 +314,9 @@ def _route_label(path: str) -> str:
             if len(shape) == len(rest) and all(
                     (seg != "") if want is None else seg == want for want, seg in zip(shape, rest)):
                 return label
+        # a session id may hold slashes ("slack/C1/99")
+        if len(rest) > 3 and rest[0] == "sessions" and rest[-1] == "close":
+            return _NS_ROUTE_SHAPES["sessions", None, "close"]
     return "other"
 
 
@@ -471,7 +475,8 @@ def create_app(
     async def instrument_requests(request: Request, call_next):
         # bucket paths: /v1/ns/{ns}/memories/{id} -> /v1/ns/:ns/memories/:id
         # (label cardinality guard - see _route_label)
-        route_label = _route_label(request.url.path)
+        # the routed path, not request.url: that one ends at a decoded "#" or "?"
+        route_label = _route_label(request.scope["path"])
         method_label = _method_label(request.method)
         cl = request.headers.get("content-length")
         if cl and cl.isdigit() and int(cl) > MAX_BODY_BYTES:
@@ -886,8 +891,12 @@ def create_app(
     def stats(ns: str, p: Principal = Depends(auth)):
         return engine.stats(namespace=ns)
 
-    @app.post("/v1/ns/{ns}/sessions/{session_id}/close")
+    # :path - the server decodes %2F before it matches a route, and a session
+    # id may hold a slash
+    @app.post("/v1/ns/{ns}/sessions/{session_id:path}/close")
     def close_session(ns: str, session_id: str, p: Principal = Depends(auth)):
+        if not session_id:  # (which {session_id} alone did not match)
+            raise HTTPException(404, "Not Found")
         # pinned keys constrain extraction to their user (blocks cross-user
         # session-id injection into the fact lane); override keys may target any
         heavy(ns, "close_session", p)

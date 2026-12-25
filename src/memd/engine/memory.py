@@ -2305,7 +2305,7 @@ class Memory:
         if impl is not None:
             # hosted door has no batch endpoint yet: keep correctness, accept
             # the per-id cost server-side
-            return sum(1 for rid in record_ids if impl.delete(rid, hard=hard, namespace=namespace))
+            return sum(1 for rid in record_ids if rid and impl.delete(rid, hard=hard, namespace=namespace))
         self._writable("delete_many")
         ids = [rid for rid in record_ids if rid]
         if not ids:

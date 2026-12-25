@@ -10,6 +10,11 @@ on an `s3://` root. `Memory(api_key=..., base_url=...)` is the same facade
 over the REST API (it sends its calls to `HostedMemory`). Thus, code can move
 between the two without changes.
 
+`HostedMemory` accepts only the parameters that the REST API has. Any other
+keyword causes a `TypeError`, and the client sends no request. An id or a
+namespace that is empty, or that has a `.` or `..` path segment, causes a
+`ValueError`.
+
 Every method accepts `namespace=`, to operate on a namespace that is not the
 default namespace of the facade. `Memory(path, read_only=True)` opens every
 namespace as a read replica that follows its writer (another process).
