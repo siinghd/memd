@@ -58,6 +58,11 @@ class ReplicaUnavailableError(RuntimeError):
     should go to the namespace's writer."""
 
 
+class ReplicaEvictedError(ReplicaUnavailableError):
+    """The replica was closed (idle, or the table was full) after the read
+    looked it up. Nothing was read: look it up again."""
+
+
 class _Moved(Exception):
     """The manifest changed under a read: retry from the new one."""
 
@@ -296,8 +301,8 @@ class ReplicaStore(NamespaceStore):
         derived vectors. Reads use reading()."""
         with self._serve.read():
             if self._closed:
-                raise RuntimeError(f"namespace {self.namespace!r} replica was evicted from the open "
-                                   "cache; re-resolve it via the engine")
+                raise ReplicaEvictedError(f"namespace {self.namespace!r} replica was evicted from the "
+                                          "open cache; re-resolve it via the engine")
             yield self
 
     def serving_info(self) -> dict:
@@ -383,7 +388,7 @@ class ReplicaStore(NamespaceStore):
                 if at is not None and at >= floor:
                     return
                 if self._closed:
-                    raise ReplicaUnavailableError(f"namespace {self.namespace!r}: the replica was closed")
+                    raise ReplicaEvictedError(f"namespace {self.namespace!r}: the replica was closed")
                 last = self._last_done
                 if self._done != done and last is not None and last[1] is not None and last[0] >= floor:
                     ex = last[1]

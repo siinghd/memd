@@ -25,7 +25,6 @@ import time
 import weakref
 from collections import OrderedDict
 from dataclasses import replace as _dc_replace
-from contextlib import ExitStack as _ExitStack
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -1766,8 +1765,7 @@ class Memory:
                 packing=packing or self.packing), write=False)
             if not run.here:
                 return _search_result(run.result)
-        ns_idx, info = self._reader(namespace, consistency, max_staleness_ms)
-        with self._serving(ns_idx, info):
+        with self._read(lambda: self._reader(namespace, consistency, max_staleness_ms)) as (ns_idx, info):
             return self._search(ns_idx, info, t0, query, user_id=user_id, session_id=session_id,
                                 agent_id=agent_id, org_id=org_id, budget_tokens=budget_tokens,
                                 as_of=as_of, kinds=kinds,
@@ -2150,8 +2148,7 @@ class Memory:
                 if read_info is not None:
                     read_info.update({"served_by": "leader"})
                 return run.result
-        ns, info = self._reader(namespace, consistency, max_staleness_ms)
-        with self._serving(ns, info):
+        with self._read(lambda: self._reader(namespace, consistency, max_staleness_ms)) as (ns, info):
             if read_info is not None:
                 read_info.update(info or {"served_by": "leader"})
             rec = ns.index.get_by_id(record_id, include_deleted=True)
@@ -2178,6 +2175,25 @@ class Memory:
         bound = None if max_staleness_ms is None else max(0.0, float(max_staleness_ms) / 1000.0)
         return self.engine.reader(namespace or self.namespace_name, bound,
                                   wrap_errors=not self.read_only)
+
+    @contextlib.contextmanager
+    def _read(self, look_up: "Callable[[], tuple[Any, dict | None]]"):
+        """Look up the store of a read and hold it (_serving) -> (store,
+        info). A replica can be evicted between the two: nothing was read
+        yet, so the read looks it up - opens it - again. Bounded: with more
+        namespaces in use than max_replicas, each open can evict another."""
+        from memd.storage.replica import ReplicaEvictedError
+
+        with contextlib.ExitStack() as held:
+            for left in (3, 2, 1, 0):
+                try:
+                    store, info = look_up()
+                    held.enter_context(self._serving(store, info))
+                    break
+                except ReplicaEvictedError:
+                    if not left:
+                        raise
+            yield store, info
 
     @staticmethod
     @contextlib.contextmanager
@@ -2242,8 +2258,7 @@ class Memory:
                             lambda: dict(session_id=session_id, user_id=user_id), write=False)
         if not run.here:
             return run.result
-        ns = self._ns_for(namespace)
-        with self._serving(ns):
+        with self._read(lambda: (self._ns_for(namespace), None)) as (ns, _):
             return ns.index.count_session_raw(session_id, user_id=user_id)
 
     @_while_open
@@ -2678,8 +2693,7 @@ class Memory:
             org_id=org_id, as_of=as_of, kinds=kinds), write=False)
         if not run.here:
             return run.result
-        ns = self._ns_for(namespace)
-        with self._serving(ns):
+        with self._read(lambda: (self._ns_for(namespace), None)) as (ns, _):
             return self._find_ids(ns, query, user_id=user_id, session_id=session_id,
                                   agent_id=agent_id, org_id=org_id, as_of=as_of, kinds=kinds)
 

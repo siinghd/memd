@@ -24,9 +24,40 @@ upgrade.
 - A write raises `OSError` if its fsync fails. A call after `close()` raises
   `NamespaceClosedError`.
 - The first open changes the index to schema version 4.
+- Over REST, an empty `user_id`, `session_id`, `agent_id` or `org_id` is a
+  422, also on writes. Leave the field out if there is no value.
+- 0.5.2 stored rules without "always" and "never". Thus "policy: deploy on
+  Fridays" can come from "Never deploy on Fridays". The upgrade does not
+  change stored facts. When the user states the rule again, or you close its
+  session again, the correct rule replaces the old one. If not, look for
+  facts that start with "policy: " without "always" or "never", and delete
+  the wrong ones.
 - The entries below mark each other change in behaviour.
 
 ### Security
+- **The cluster router could destroy a namespace when a client deleted a
+  record id.** `DELETE /v1/ns/acme/memories/..` at a node that did not hold
+  the namespace became `DELETE /v1/ns/acme`, the crypto-shred, because the
+  HTTP client of the router resolved the `..`. It needed a key with the
+  override capability or the operator key. 0.5.2 has the same defect. Now
+  each server refuses (404) a path with a `.` or `..` segment, also in the
+  encoded form. The router does not send a request if its HTTP client
+  changed the path.
+- **A node refuses a routing header that does not verify (behaviour
+  change).** A node ignored an `X-Memd-Route` header with a bad signature
+  and served the request as a direct one. Now it answers 403 with the code
+  `bad_route_header`. All nodes must have the same `MEMD_CLUSTER_SECRET`. To
+  change the secret, stop all nodes first.
+- **An empty scope id over REST is an error (behaviour change).** With a key
+  that is not pinned, `user_id: ""` meant "all users". Thus a search read
+  the memories of all users, and a confirmed `forget` deleted them. Now an
+  empty `user_id`, `session_id`, `agent_id` or `org_id` causes a 422 on
+  every route, also on writes. Leave the field out, or send `null`, to set
+  no scope. The embedded `Memory` does not change.
+- **A key pinned to an empty user is refused (behaviour change).** `memd key
+  create --pin-user ""` made a key that was not pinned. Now the command
+  fails, and a key of that type from an earlier version gets 403. `memd key
+  migrate --hosted` skips such a key and prints its id. Create a new key.
 - **A replaced `MEMD_ADMIN_KEY` stops working (behaviour change).** Each
   server start wrote the operator key to `keys.toml.json` under a new id,
   and the next start loaded all of them. Thus an old key kept full access to
@@ -217,6 +248,38 @@ upgrade.
 
 #### Engine
 
+- **`actor_id=0` is stored as the actor "0".** `add`, `add_events` and
+  `remember` accepted the integer 0 but stored the default actor (for
+  example `user:5` or `explicit`). The audit entries of `add` and `remember`
+  had the same defect. An empty `actor_id` still gives the default actor.
+- **Two `Memory` objects of one process that open the same S3 namespace at
+  the same time cannot both become its writer.** The lease names the
+  process, so the second one could read the lease of the first one as its
+  own. Now the second one is refused, as for any other holder.
+- **`close_session` and `session_raw_count` with `user_id=0` use only the
+  rows of user 0 and the rows without a user.** Before, they used the rows
+  of all users in the session, so facts of other users were extracted.
+  **Behaviour change:** `user_id=""` in these two calls now selects only the
+  rows without a user, as in `search`. Before, it selected all users.
+- **A boolean or a float as an id raises `ValueError` in every call.**
+  `False` and `0.0` were stored as a record without an owner, which the
+  searches of all users found. In `search`, `find_ids` and `forget`,
+  `user_id=True` matched the records of user "1".
+- **A Ctrl-C while `close()` releases the namespace lock no longer keeps the
+  lock.** Call `close()` again to complete it.
+- **A 0.5.2 index with a time that is not a time no longer makes searches
+  fail.** 0.5.2 put, for example, `t_event="2024-01-01"` in the index. After
+  an upgrade, each search that found this row raised an error until you ran
+  `memd rebuild-index`. Now the first open removes such rows from the index,
+  logs an error that names the records, and counts them in
+  `memd_replay_records_skipped_total{reason="time_out_of_range"}`. The log
+  and the export keep the records. memd also checks the rows that an older
+  version adds after a downgrade.
+- **A read from a replica opens it again if it was closed in the meantime.**
+  memd closes a replica that is idle, or when the table of replicas is full.
+  If this occurred between the lookup and the read, `search`, `get` and
+  `find_ids` raised `RuntimeError`. Now the read opens the replica again, at
+  most three times.
 - **One bad time or id could block a namespace permanently.** memd wrote a
   record with, for example, `t_event = 2**63`, an ISO date as a time, a list
   as an id, or a `meta` that is not an object to the log before the index
@@ -289,8 +352,9 @@ upgrade.
   only `search(user_id="7")` found the records. A record of user 0 (or agent
   0, org 0) was stored with no owner, so the searches of all other users
   found it. Now memd changes integer ids to text when it writes and when it
-  searches. An id of another type (a list, a boolean) causes a `ValueError`,
-  and memd writes nothing. Records that an older version stored for id 0
+  searches. An id of another type (a list, a
+  boolean, a float) causes a `ValueError` in writes, searches and
+  `close_session`. Records that an older version stored for id 0
   keep no owner.
 - **A time outside the years 1 to 9999 no longer fails a search.** One such
   record made each search with `packing="flat"` that found it raise
@@ -299,6 +363,22 @@ upgrade.
 
 #### Server
 
+- **A record id with a slash can be read and deleted over REST.** The server
+  answered 404 for such an id, thus `get()` returned `None` and `delete()`
+  returned `False` for a record that was there. A session id with a line
+  break can be closed again. A path with one more slash after the id
+  (`/memories/<id>/`) still finds the record; the server now answers it
+  directly and does not send a redirect. To address an id that ends with a
+  slash, send that slash as `%2F`, as the SDKs do.
+- **A cluster node on an IPv6 address gives its peers a correct URL.** The
+  default URL had no brackets, and the other nodes answered 500 for each
+  namespace of that node. **Behaviour change:** a node does not start if its
+  advertise URL is not valid (this includes a port that is not in 1 to
+  65535), or if `MEMD_HOST` is empty and there is no `--advertise`. If a
+  node of an earlier version registered such a URL, the other nodes answer
+  503.
+- **The MCP tool `memory_forget` deletes by id.** It used an id as a text
+  query and deleted nothing.
 - **A cut export no longer looks complete (behaviour change).** When an
   export failed after its start, the server ended the body normally, and the
   client got a short 200. This occurred on a single server, on a server that
@@ -322,6 +402,13 @@ upgrade.
 
 #### SDKs and command line
 
+- **`memd export` names the records that an import will refuse.** A store of
+  an earlier version can hold records that `memd import memd` refuses, and
+  the export did not tell you. Now it prints a warning with their number,
+  ids and reasons. The exit code stays 0.
+- **`memd import memd` restores a link whose target is an integer.** It
+  changes the integer to text. Before, one such record stopped the full
+  import.
 - **Security: a record id could destroy a namespace (Python and TypeScript
   SDK).** The clients did not keep an id in its part of the URL. With an
   admin key or a `--scope-override` key, `delete("../../victim")` in Python
@@ -365,7 +452,8 @@ upgrade.
     file must be writable. If something kills an export, a hidden `.tmp`
     file can stay in that directory. It does not stop the next export, but
     it contains memory data: delete it.
-  - `memd export` gives a warning if unreadable log frames were left out.
+  - `memd export` gives a warning if unreadable log frames were left out,
+    or if an import will refuse a record.
 - **`memd key` and `memd org` ignored `MEMD_STATE_DIR`.** In a cluster, the
   server refused a new key with 401. `memd key revoke` printed "not found",
   and the key stayed valid. Now these commands use `--data`, then
@@ -392,6 +480,36 @@ upgrade.
 
 #### Search, text and facts
 
+New entries for [Unreleased]:
+- **An update replaces a fact that 0.5.2 stored under an old key.** The keys
+  of rules, tools, long preferences and the test and run commands changed in
+  this release. Thus the new fact did not find the old one, and both stayed
+  current: "policy: deploy on Fridays" (0.5.2 lost the "never") beside
+  "policy: never deploy on Fridays". Now `close_session` also looks under
+  the old key. It reads the old raw turn, and supersedes the old fact only
+  if it is the same rule, purpose or command. An unrelated fact on the same
+  old key stays. If the old turn is deleted, the text of a rule or
+  preference decides, and an old tool or test command fact stays.
+- **More instructions with "always" and "never" give a rule.** "But never
+  touch the billing module", "Just always use pnpm", "I need you to never
+  use emojis", "I'd like you to always use TypeScript", "Try to always write
+  tests", "It is important to never log tokens", "The team should always
+  rebase" and "If unsure then always ask me" gave no fact. "and", "but",
+  "just", "ok" and "yes" count only at the start of a sentence.
+- **Some remarks no longer become a rule.** "I don't want you to always ask
+  me first" stored the rule "always ask me first", and "We do not (yet)
+  always deploy on Fridays" stored "always deploy on Fridays". "I also never
+  eat lunch", "Tests also never pass on CI" and "When I push the build then
+  always fails" became rules too.
+- **Words such as "anymore" and "since March" are not part of a key.**
+  "Never deploy with make anymore" now replaces "Always deploy with make".
+  The key of a tool also ends before a second tool: "We use Slack for alerts
+  and PagerDuty for on-call" has the key `tool.alerts`, and the fact keeps
+  the full text. The second tool must start with a capital letter and have
+  the same preposition ("for" or "to") as the first, or come after "we use".
+- **The pattern extractor uses less CPU.** 200 turns of 60 words without a
+  fact took 41 ms in 0.5.2 and take 10 ms now. `close_session` with 100 chat
+  turns takes about 15 ms of CPU (0.5.2: about 16 ms).
 - **A word keeps its vowel signs and tone marks.** The word class did not
   include combining marks. Thus "दिल्ली" was two terms of one letter, and
   vocalised Arabic, Hebrew and Thai words were cut in the same way.
@@ -578,6 +696,9 @@ upgrade.
   "Yesterday by the Thames, Anna proposed" still get a date.
 
 ### Changed
+- **`add_events` uses about 10% more CPU than 0.5.2** (100 events: 13.1 ->
+  14.3 ms, hash embedder, 10,000 records). A single `add` uses about 21%
+  more (0.92 -> 1.11 ms).
 - The index schema is now version 4, and the tantivy state is version 4. The
   first open of an older store, also one of the unreleased version 3,
   rebuilds the fts table and the folded terms. memd rebuilds the tantivy
