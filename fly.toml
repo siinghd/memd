@@ -45,7 +45,7 @@ kill_timeout = 30
   MEMD_SHUTDOWN_GRACE_S = "20"
   MEMD_LOCAL_DIR = "/data/local"
   MEMD_STATE_DIR = "/data/state"
-  MEMD_HOST = "::"
+  MEMD_HOST = "::"                    # IPv6 and IPv4: peers use the 6PN address, Fly's proxy IPv4
   MEMD_PORT = "8700"
 
 # The node id and the advertised address come from the machine itself:

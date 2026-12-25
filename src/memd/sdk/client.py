@@ -3,15 +3,14 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from urllib.parse import quote
 
 import httpx
 
 from memd.core.limits import REST_MAX_QUERY_CHARS
-
-if TYPE_CHECKING:
-    from memd.core.schema import Source
+from memd.core.schema import Source
+from memd.engine.memory import SearchHit, SearchResult
 
 _log = logging.getLogger(__name__)
 
@@ -150,9 +149,7 @@ class HostedMemory:
                as_of: int | None = None, kinds: list[str] | None = None,
                include_quarantined: bool | None = None, namespace: str | None = None,
                consistency: str | None = None, max_staleness_ms: int | None = None,
-               packing: str | None = None) -> Any:
-        from memd.engine.memory import SearchResult, SearchHit
-
+               packing: str | None = None) -> SearchResult:
         body = self._set({
             "query": query, "user_id": user_id, "session_id": session_id, "agent_id": agent_id,
             "org_id": org_id, "budget_tokens": budget_tokens, "as_of": as_of, "kinds": kinds,

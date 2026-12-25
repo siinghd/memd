@@ -54,7 +54,8 @@ def test_mcp_stdio_handshake_and_tools(server):
 
     status = _rpc(server, {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
                            "params": {"name": "memory_status", "arguments": {}}})
-    assert '"records": 1' in status["result"]["content"][0]["text"]
+    # parsed, not matched as text: mcp 2.4 writes compact JSON, 2.3 did not
+    assert json.loads(status["result"]["content"][0]["text"])["records"] == 1
 
 
 def test_mcp_persistence_across_restart(tmp_path):

@@ -6,7 +6,8 @@ name: Nightly crash oracle
 # through export, and for hard-deleted text left in any file
 # (tests/fuzz/test_crash_oracle.py). Too slow for every push (a few seconds
 # per seed), so the per-PR suite skips it; this job FAILS on any bad seed and
-# keeps the failing stores as an artifact.
+# keeps the failing stores as an artifact. A release calls it too
+# (release-pypi.yml).
 
 on:
   schedule:
@@ -16,6 +17,7 @@ on:
       seeds:
         description: "seeds, e.g. 0-30 or 3,9,12"
         default: "0-30"
+  workflow_call:
 
 jobs:
   crash-oracle:

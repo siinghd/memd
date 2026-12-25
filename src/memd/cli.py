@@ -84,10 +84,12 @@ def _cmd_serve(args) -> int:
 
         cluster = ClusterConfig.from_env(node_id=args.node_id, advertise=args.advertise,
                                          host=host, port=port)
+    from memd.server.http import listen_host
+
     app = create_app_from_env(hosted=True if args.hosted else None, cluster=cluster)
     # graceful: SIGTERM stops accepting, drains in-flight requests, then the
     # lifespan hook deregisters the node and releases its leases
-    uvicorn.run(app, host=host, port=port,
+    uvicorn.run(app, host=listen_host(host), port=port,
                 timeout_graceful_shutdown=int(os.environ.get("MEMD_SHUTDOWN_GRACE_S", "30")))
     return 0
 

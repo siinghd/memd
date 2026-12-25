@@ -1,0 +1,5 @@
+# setuptools adds tests/test_*.py on its own, without conftest.py, the helper
+# modules, scripts/ and examples/ that they need. The suite runs from the
+# repository; a partial copy of it does not run and lacks conftest.py's guard
+# against sending test data to a provider.
+prune tests

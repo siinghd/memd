@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import ipaddress
 import json
 import logging
 import math
@@ -1137,6 +1138,16 @@ def create_app(
     return app
 
 
+def listen_host(host: str) -> str | None:
+    """The host to give uvicorn. asyncio makes an IPv6-only listener of "::"
+    (in any spelling), which refuses every IPv4 connection; None makes it
+    listen on every interface, in both families."""
+    try:
+        return None if ipaddress.IPv6Address(host) == ipaddress.IPv6Address("::") else host
+    except ValueError:  # an IPv4 address or a hostname
+        return host
+
+
 def main():  # pragma: no cover
     import uvicorn
 
@@ -1145,7 +1156,8 @@ def main():  # pragma: no cover
         data_dir=os.environ.get("MEMD_DATA", "./memd-data"),
         admin_key=os.environ.get("MEMD_ADMIN_KEY"),
     )
-    uvicorn.run(app, host=os.environ.get("MEMD_HOST", "127.0.0.1"), port=port)
+    host = os.environ.get("MEMD_HOST", "127.0.0.1")
+    uvicorn.run(app, host=listen_host(host), port=port)
 
 
 if __name__ == "__main__":

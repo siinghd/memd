@@ -44,7 +44,9 @@ ENV MEMD_DATA=/data \
 VOLUME ["/data"]
 EXPOSE 8700
 
-HEALTHCHECK --interval=30s --timeout=3s CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8700/health')"
+# MEMD_PORT, not a fixed port: the check runs in its own process and cannot see
+# `serve --port`. 127.0.0.1 answers for MEMD_HOST=0.0.0.0 and MEMD_HOST=::.
+HEALTHCHECK --interval=30s --timeout=3s CMD python -c "import os,urllib.request;urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('MEMD_PORT','8700')+'/health')"
 
 ENTRYPOINT ["memd"]
 CMD ["serve", "--http"]
