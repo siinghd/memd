@@ -8,7 +8,8 @@ never closes cleanly at the end (os._exit).
 argv: src root journal params.json hooks-file ("" = no Python-level recorder)
 params: seed, enc, rounds, deadline, audit (flush_every), audit_rotate (a
         ledger segment's bytes), rotate_bytes, snap, session (> 0: the store
-        is what a power cut left of an earlier session), break (SABOTAGE)
+        is what a power cut left of an earlier session), lex (lexical_backend),
+        break (SABOTAGE)
 """
 import json
 import os
@@ -112,7 +113,7 @@ def rows(m) -> dict:
         return {i: [c, s] for i, c, s in cur.fetchall()}
 
 
-CFG = {"embedder": "hash", "rate_max_writes": 10**9, "dup_max_repeats": 10**9, "lexical_backend": "fts5",
+CFG = {"embedder": "hash", "rate_max_writes": 10**9, "dup_max_repeats": 10**9, "lexical_backend": P["lex"],
        "hard_delete_deadline_ms": P["deadline"], "audit_flush_every": P["audit"], "forwarding": "off"}
 live: list[str] = []
 facts: dict[str, list[str]] = {}

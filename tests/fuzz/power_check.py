@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 
 from memd.engine.memory import Memory
+from memd.index.sqlite_index import IndexFilter
 
 
 class Expect:
@@ -130,6 +131,15 @@ def _agree(m: Memory, what: str) -> tuple[dict, list[str]]:
     return exp, out
 
 
+def _unfound(m: Memory, texts: dict[str, str], what: str) -> list[str]:
+    """Live records that the bm25 lane (FTS5 or tantivy) does not find by
+    the word that only they have."""
+    f = IndexFilter(include_quarantined=True)
+    lost = [rid for rid, text in texts.items()
+            if rid not in {h.record.id for h in m.ns.index.search_bm25(text.split()[0], f, limit=50)}]
+    return [f"{what}: SEARCH does not find {len(lost)} of {len(texts)} live records: {lost[:3]}"] if lost else []
+
+
 def _index_sound(path: str, what: str) -> list[str]:
     con = sqlite3.connect(path)
     try:
@@ -166,7 +176,7 @@ def check(root: str, marks: list[str], P: dict, cold: bool) -> list[str]:
     write, and open once more (`cold`: without the local index)."""
     want = Expect(marks)
     cfg = {"embedder": "hash", "rate_max_writes": 10**9, "dup_max_repeats": 10**9,
-           "lexical_backend": "fts5", "hard_delete_deadline_ms": P["deadline"],
+           "lexical_backend": P["lex"], "hard_delete_deadline_ms": P["deadline"],
            "audit_flush_every": P["audit"], "forwarding": "off", "vector_selfheal": False}
 
     def opened() -> Memory:
@@ -188,6 +198,8 @@ def check(root: str, marks: list[str], P: dict, cold: bool) -> list[str]:
             if lost:
                 out.append(f"AUDIT ENTRIES lost: {sorted(lost)[:3]}")
         step = "search"
+        known = {i: c for i, c in want.live.items() if i in exp and exp[i][1] is None}
+        out += _unfound(m, known, "after the cut")
         for rid, text in list(want.live.items())[-2:]:
             if rid in exp and exp[rid][1] is None:
                 hits = m.search(text.split()[0], user_id="u", budget_tokens=100_000).items
@@ -222,6 +234,7 @@ def check(root: str, marks: list[str], P: dict, cold: bool) -> list[str]:
         m = opened()
         again, bad = _agree(m, "second open")
         out += bad
+        out += _unfound(m, {i: c for i, c in known.items() if i in again}, "second open")
         if set(again) != set(after):
             out.append(f"second open: LOST {sorted(set(after) - set(again))[:3]}, "
                        f"UNDONE {sorted(set(again) - set(after))[:3]}")

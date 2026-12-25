@@ -14,6 +14,8 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 
+from memd.index.tantivy_lexical import tantivy_available
+
 from .power_check import check
 from .powerloss import Disk, Trace, parse_strace, strace_argv, write_tree
 
@@ -59,10 +61,12 @@ def quick(P: dict):
 
 def params(seed: int, **kw) -> dict:
     """Seeds 0 and 1 are the plain and the encrypted default; the others
-    vary what folds, purges and rotates when."""
+    vary what folds, purges and rotates when. Half of the seeds run the bm25
+    lane on tantivy, where it is installed."""
     rng = random.Random(seed)
     P = {"seed": seed, "enc": bool(seed % 2), "rounds": 1, "deadline": 1, "audit": 1, "snap": True,
-         "audit_rotate": 0, "rotate_bytes": 1 << 20}
+         "audit_rotate": 0, "rotate_bytes": 1 << 20,
+         "lex": "tantivy" if seed % 4 in (1, 2) and tantivy_available() else "fts5"}
     if seed > 1:
         P.update(deadline=rng.choice((1, 1, 10**9)), audit=rng.choice((1, 4, 32)), snap=rng.random() < 0.7,
                  audit_rotate=rng.choice((0, 1500)), rotate_bytes=rng.choice((6000, 1 << 20)))

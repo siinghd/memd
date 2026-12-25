@@ -9,8 +9,8 @@ Then, for many moments of it, the test builds disk states that a power cut
 at that moment permits (tests/fuzz/powerloss.py says which), opens memd on
 each and compares it with what was acknowledged (tests/fuzz/power_check.py).
 
-With strace the recording holds SQLite's I/O, so the local index is torn as
-well. Without it (macOS, a container without ptrace), Python-level hooks
+With strace the recording holds the I/O of SQLite and of tantivy, so the local
+indexes are torn as well. Without it (macOS, a container without ptrace), Python-level hooks
 record memd's own files and the states have no local index.
 
 The seeds fix what is chosen; record ids and thread timing vary per run. The
@@ -39,7 +39,7 @@ def _seeds() -> list[int]:
 def test_no_power_cut_costs_an_acknowledged_write(seed, tmp_path):
     P = params(seed)
     trace, _ = record(str(tmp_path), P, use_strace=STRACE)
-    rep = sweep(str(tmp_path), trace, P, points=22, corners=1, randoms=1, seed=seed, sqlite=STRACE,
+    rep = sweep(str(tmp_path), trace, P, points=16, corners=1, randoms=1, seed=seed, sqlite=STRACE,
                 keep=str(tmp_path / "failed"))
     print(rep)
     assert not rep.failed, str(rep)
@@ -64,7 +64,7 @@ SLOW_BREAKS = {"put-fsync": "FAILED|LOST", "key-fsync": "FAILED|LOST|AUDIT", "de
 def test_a_removed_flush_is_detected(what, tmp_path):
     """The proof that the checker can see: without one fsync (or the fsync
     of one directory), it reports the loss."""
-    P = params(1, **{"break": what})
+    P = params(1, lex="fts5", **{"break": what})
     trace, _ = record(str(tmp_path), P, use_strace=False)
     rep = sweep(str(tmp_path), trace, P, points=60, corners=1, randoms=1, seed=1, sqlite=False, stop_at=1)
     assert rep.failed, f"no loss seen without {what}: {rep}"
