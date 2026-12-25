@@ -698,6 +698,12 @@ New entries for [Unreleased]:
   and "Next Friday is a movie" got a date. Now the resolver does not
   annotate them. The guard is narrow: "Yesterday was a great show" and
   "Yesterday by the Thames, Anna proposed" still get a date.
+- **An eval run removes its temporary stores.** Each run of
+  `python -m memd.harness` left its directories in `/tmp`. 43 of them used
+  327 MB on one machine. With `--data-dir`, the three compared systems also
+  used one store, so each baseline saw the records of the system before it.
+  Now each system has its own subdirectory. A run no longer deletes other
+  files in the directory that you give.
 
 ### Changed
 - **`add_events` uses about 10% more CPU than 0.5.2** (100 events: 13.1 ->
