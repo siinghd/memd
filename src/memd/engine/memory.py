@@ -63,7 +63,7 @@ from memd.query.rerank import (
 )
 from memd.storage.audit import AuditLog, BufferedAuditLog
 from memd.storage.crypto import envelope_from_config
-from memd.storage.engine import NamespaceBusyError, StorageEngine
+from memd.storage.engine import NamespaceBusyError, StorageEngine, refuse_after_fork
 from memd.storage.objectstore import LocalObjectStore, ReadOnlyError, count_io
 
 _log = logging.getLogger(__name__)
@@ -515,7 +515,8 @@ def forget_fingerprint(ids: list[str]) -> str:
 
 class ExportStream:
     """An export whose fold has run (Memory.export_stream). Iterating yields
-    its NDJSON lines. `skipped_frames`: the unreadable WAL frames it left out
+    its NDJSON lines. `skipped_frames`: the unreadable WAL frames, and the
+    damaged or missing segments, it left out
     (log, byte offset, fault); `skipped`: how many (also set where only the
     count is known - a hosted client). 0: the export is complete."""
 
@@ -2618,7 +2619,8 @@ class Memory:
                           detail={"key_shred": shred} if shred else None)
         return ok
 
-    # how many unreadable WAL frames the last export left out (0: complete) -
+    # how many unreadable WAL frames and segments the last export left out
+    # (0: complete) -
     # see export_stream
     last_export_skipped_frames = 0
 
@@ -2797,6 +2799,7 @@ class Memory:
     # ------------------------------------------------------------------ internals
 
     def _ns_for(self, namespace: str | None):
+        refuse_after_fork(self.engine._pid)
         if self.read_only:
             # a replica, refreshed first if it is staler than the bound: a
             # read never sees a replica mid-rebuild (or one that failed one)
@@ -2906,6 +2909,7 @@ class Memory:
         impl = self._hosted()
         if impl is not None:
             return None  # hosted mode: nothing buffered locally
+        refuse_after_fork(self.engine._pid)   # (its worker threads are the parent's)
         budget = self._embed_flush_drain_s
         deadline = time.monotonic() + budget
         left = self._embed_worker.drain(timeout_s=budget)
@@ -2950,6 +2954,8 @@ class Memory:
         impl = self._hosted()
         if impl is not None:
             return impl.close()
+        if self.engine._pid != os.getpid():
+            return None   # a forked child: all of it is the parent's to close
         # first: forwarded calls already running finish while this process
         # still holds their namespaces; new ones are answered "not the
         # writer" and their callers take the namespaces once released below
@@ -2974,14 +2980,18 @@ class Memory:
             with self._holding(ns):
                 ns.index.flush()
         self._flush_all_audits()
-        if ns is not None:
-            ns.close()
-        self.engine.close()
-        if self._fwd is not None:
-            self._fwd.close()
-        # a clean close collects what a crash orphaned (segment_gc /
-        # snapshot_gc entries): make those entries durable too
-        self._flush_all_audits()
+        try:
+            if ns is not None:
+                ns.close()
+        finally:
+            # also when the facade's namespace could not commit its manifest:
+            # the other namespaces must still be closed and released
+            self.engine.close()
+            if self._fwd is not None:
+                self._fwd.close()
+            # a clean close collects what a crash orphaned (segment_gc /
+            # snapshot_gc entries): make those entries durable too
+            self._flush_all_audits()
 
 
 # ---------------------------------------------------------------- forwarding

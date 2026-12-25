@@ -61,25 +61,19 @@ def test_second_process_is_refused_not_silently_destructive(tmp_path):
         m.close()
 
 
-def test_owner_lock_is_refcounted_within_the_process(tmp_path):
-    """The lock guards against a second OS PROCESS. In-process, a second
-    NamespaceStore over the same namespace (LRU churn, maintenance paths,
-    the pattern test_pass6_purge uses) must still open - the refcount, not a
-    second flock, is what makes that work.
-
-    (Two full Memory instances on one root remain unsupported for an unrelated
-    and pre-existing reason: they contend on the shared derived-index SQLite
-    cache. That is unchanged by the owner lock.)"""
+def test_a_second_store_in_the_process_is_refused_too(tmp_path):
+    """The lock used to be refcounted within the process, on the belief that
+    in-process locks made a second NamespaceStore safe. Each store has its own
+    manifest, seq counter and WAL handle, so its acked writes went to a log
+    the other had unlinked (tests/test_prod_storage_one_writer.py)."""
     root = str(tmp_path / "d")
     m = Memory(root, encrypt=False, namespace="shared")
     try:
         m.add("one", user_id="u")
-        second = NamespaceStore("shared", m.engine.store, str(tmp_path / "c2"), None)
-        try:
-            assert second.namespace == "shared"
-        finally:
-            second.close()
-        m.add("two", user_id="u")  # original still usable after the second closed
+        with pytest.raises(NamespaceBusyError):
+            NamespaceStore("shared", m.engine.store, str(tmp_path / "c2"), None)
+        m.add("two", user_id="u")  # the refused open did not take the lock along
+        assert len(m.export_jsonl().splitlines()) == 2
     finally:
         m.close()
 

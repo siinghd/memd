@@ -43,9 +43,11 @@ from __future__ import annotations
 
 import concurrent.futures as _futures
 import json
+import os
 import re
 import threading
 import time
+import weakref
 import zlib
 
 from memd.metrics import METRICS
@@ -94,6 +96,26 @@ def _err_response(ex: BaseException) -> dict:
     return r if isinstance(r, dict) else {}
 
 
+class DeleteRefused(RuntimeError):
+    """DeleteObjects left some keys in place. It answers 200 and lists them
+    in the reply; `response` has the form botocore's ClientError gives it."""
+
+    def __init__(self, errors: list[dict]):
+        first = errors[0]
+        code = str(first.get("Code") or "Unknown")
+        super().__init__(f"S3 did not delete {len(errors)} object(s); the first is "
+                         f"{first.get('Key')!r}: {code}: {first.get('Message', '')}")
+        self.response = {"Error": {"Code": code, "Message": str(first.get("Message", ""))}}
+
+
+# per-key DeleteObjects errors: already gone, and worth another try
+_DELETE_GONE = frozenset({"NoSuchKey", "NoSuchVersion"})
+_DELETE_TRANSIENT = frozenset({"InternalError", "SlowDown", "ServiceUnavailable"})
+_DELETE_ATTEMPTS = 4
+# every store of this process, to see a lease another one holds (_held_beside)
+_STORES: "weakref.WeakSet[S3ObjectStore]" = weakref.WeakSet()
+
+
 class S3ObjectStore(ObjectStore):
     """Object store over the S3 API.
 
@@ -123,6 +145,8 @@ class S3ObjectStore(ObjectStore):
             raise RuntimeError(
                 "S3ObjectStore needs boto3: pip install 'memd-engine[s3]'") from ex
 
+        self._pid = os.getpid()   # see _forked
+        _STORES.add(self)
         self.bucket = bucket
         self.prefix = prefix.strip("/")
         self.lease_ttl_s = float(lease_ttl_s)
@@ -318,11 +342,25 @@ class S3ObjectStore(ObjectStore):
         `delete()` looped serially - 502 requests and 2.3s to drop a 500-part
         log - while `remove_prefix` in the same file already batched. Same
         physical work, two orders of magnitude fewer round trips.
+
+        The request succeeds even when keys were refused: they are listed in
+        the reply. Not reading that list reported a crypto-shred, and a
+        destroyed namespace, whose objects were all still readable. Raises
+        DeleteRefused for them (transient errors: after a few tries).
         """
-        if not batch:
-            return
-        _count_op("delete_batch")
-        self._client.delete_objects(Bucket=self.bucket, Delete={"Objects": batch})
+        for attempt in range(1, _DELETE_ATTEMPTS + 1):
+            if not batch:
+                return
+            _count_op("delete_batch")
+            reply = self._client.delete_objects(Bucket=self.bucket, Delete={"Objects": batch}) or {}
+            errors = [e for e in reply.get("Errors") or [] if e.get("Code") not in _DELETE_GONE]
+            if not errors:
+                return
+            if attempt == _DELETE_ATTEMPTS or any(
+                    e.get("Code") not in _DELETE_TRANSIENT for e in errors):
+                raise DeleteRefused(errors)
+            batch = [{k: e[k] for k in ("Key", "VersionId") if e.get(k)} for e in errors]
+            time.sleep(0.1 * 2 ** attempt)
 
     def _client_for(self, full: str):
         """The control-plane client for lease and registry objects."""
@@ -670,8 +708,9 @@ class S3ObjectStore(ObjectStore):
             if status:   # Enabled, Suspended - or we cannot tell
                 raise RuntimeError(
                     f"cannot remove old versions of {key!r} (bucket versioning: {status}): "
-                    "grant s3:ListBucketVersions and s3:DeleteObjectVersion, or crypto-shred "
-                    "leaves the wrapped key readable") from ex
+                    "grant s3:ListBucketVersions and s3:DeleteObjectVersion, and remove any legal "
+                    "hold or retention from it, or crypto-shred leaves the wrapped key "
+                    "readable") from ex
         self._raw_delete(full)
 
     def get(self, key: str) -> bytes | None:
@@ -1167,7 +1206,23 @@ class S3ObjectStore(ObjectStore):
                         help="lease heartbeats that failed")
             return None
 
+    def _forked(self) -> bool:
+        """This store took leases before a fork and this is the child: they
+        are the parent's, which renews them. A store that holds none is
+        simply the child's own from here on."""
+        if self._pid == os.getpid():
+            return False
+        if self._leases:
+            return True
+        self._pid = os.getpid()
+        self._lease_thread = None   # (threads do not survive a fork)
+        return False
+
     def _check_fence(self, key: str) -> None:
+        if self._forked():
+            raise LeaseLostError(
+                "this S3 store was opened before a fork, and its leases belong to the parent "
+                "process: open a new Memory in the child")
         ns = self._ns_of(key)
         if ns is None:
             return
@@ -1234,6 +1289,8 @@ class S3ObjectStore(ObjectStore):
         is locked by a frozen peer's in-flight write, the endpoint is slow)
         answers "not acquired" - the caller's busy/retry path - instead of an
         opaque transport error."""
+        if self._forked() or self._held_beside(namespace, holder):
+            return False
         try:
             return self._try_acquire_owner(namespace, holder)
         except Exception as ex:
@@ -1244,6 +1301,23 @@ class S3ObjectStore(ObjectStore):
                             help="lease acquisitions that timed out on the control plane")
                 return False
             raise
+
+    def _held_beside(self, namespace: str, holder: str) -> bool:
+        """Another store of this process holds the lease under the same
+        holder name (host:pid, without a forwarding endpoint). The lease
+        object alone reads as our own, to be refreshed - and two writers of
+        one process then shared it."""
+        def place(s: "S3ObjectStore"):
+            return s.bucket, s.prefix, s._client.meta.endpoint_url
+
+        for other in list(_STORES):
+            if other is not self and other._leases.get(namespace) == holder:
+                try:
+                    if place(other) == place(self):
+                        return True
+                except AttributeError:   # an injected client without `meta`
+                    continue
+        return False
 
     def _try_acquire_owner(self, namespace: str, holder: str) -> bool:
         """Claim single-writer ownership of a namespace.
@@ -1387,6 +1461,8 @@ class S3ObjectStore(ObjectStore):
         ETag, by an unconditional put over the tombstone. The next node then
         waited out the TTL and took over a cleanly closed namespace as stale.
         """
+        if self._forked():
+            return
         with self._lease_lock(namespace):
             self._release_owner_locked(namespace, clean=clean, discard=discard)
 
