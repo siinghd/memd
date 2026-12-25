@@ -28,6 +28,7 @@ import re
 import sqlite3
 import threading
 import time
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -67,7 +68,8 @@ def _hard_deleted_keep_max(default: int) -> int:
 # bigrams, see _FTS_SCHEMA)
 # 4: the folded terms changed: a word keeps its combining marks (v3 cut
 # दिल्ली into द and ल), and the column holds each word that ASCII punctuation
-# joins to a folded one
+# joins to a folded one; and entity_segments is written again from entities (a
+# hard delete of an older version took rows that other records need)
 SCHEMA_VERSION = 4
 
 # Vectors are stored as float16. A 384-dim float32 vector costs 1536 bytes on
@@ -462,6 +464,9 @@ class NamespaceIndex:
             for stmt in _FTS_DDL:
                 c.execute(stmt)
             c.execute("INSERT INTO fts(rowid, content, folded) SELECT rowid, content, folded FROM records")
+            keys = [k for (k,) in c.execute("SELECT DISTINCT entity_key FROM entities")]
+            c.execute("DELETE FROM entity_segments")
+            self._add_segments(c, keys)
             if int(v[0]) < 2:
                 # v1 -> v2 also halves stored vectors. Convert in place rather
                 # than dropping them: a rebuild would be correct (they are
@@ -493,7 +498,6 @@ class NamespaceIndex:
             bad = [t for t, v in zip(times, values)
                    if v is not None and not (isinstance(v, (int, float)) and -2.0 ** 63 <= v < 2.0 ** 63)]
             if bad:
-                c.execute("DELETE FROM records WHERE rowid=?", (rowid,))
                 self._hard_delete_rows(c, rid)
                 self.left_out.append((rid, bad[0]))
             else:
@@ -700,6 +704,9 @@ class NamespaceIndex:
                 rowid = self._next_rowid_locked(c)
                 for rec, vec, model in items:
                     p = rec.provenance
+                    if rec.id in has_row:
+                        self._drop_entity_rows(c, rec.id, keep=rec.entity_keys)
+                    has_row.add(rec.id)   # an id can come twice in one batch
                     c.execute(
                         """INSERT INTO records(rowid,id,kind,content,scope_org,scope_agent,scope_user,scope_session,
                              source,actor_id,prov_session,lineage,extractor,t_event,t_ingested,valid_from,
@@ -731,23 +738,12 @@ class NamespaceIndex:
                     )
                     if rowid is not None:
                         rowid += 1  # (an overwrite leaves a gap: harmless)
-                    if rec.id in has_row:
-                        # (only then: `entities` has no index by record, so
-                        # this reads all of it)
-                        c.execute("DELETE FROM entities WHERE record_id=?", (rec.id,))
-                    has_row.add(rec.id)   # an id can come twice in one batch
                     if rec.entity_keys:
                         c.executemany(
                             "INSERT OR IGNORE INTO entities(entity_key, record_id) VALUES(?,?)",
                             [(k, rec.id) for k in rec.entity_keys],
                         )
-                        # a key's segments never change, so none is deleted
-                        # first: that read the whole table for every record
-                        segs = {(part, k) for k in rec.entity_keys for part in k.split(".") if part}
-                        c.executemany(
-                            "INSERT OR IGNORE INTO entity_segments(segment, entity_key) VALUES(?,?)",
-                            list(segs),
-                        )
+                        self._add_segments(c, rec.entity_keys)
                     if rec.kind == "link":
                         lt = rec.meta.get("link_type", "refers_to")
                         dst = rec.meta.get("target")
@@ -1245,15 +1241,14 @@ class NamespaceIndex:
             self._lex_touch([record_id])
             self._note_rowid_hwm(self._con)
             gone = self._rowids_of(self._con, [record_id]) if self.ann is not None else []
-            cur = self._con.execute("DELETE FROM records WHERE id=?", (record_id,))
-            self._hard_delete_rows(self._con, record_id)
+            had_row = self._hard_delete_rows(self._con, record_id)
             self._note_hard_deleted(self._con, [record_id])
             self._bump_vec_wm_locked(self._con)
             queued = self._vec_note_locked(self._con, [], removed_rowids=gone, removed_ids=[record_id])
             self._con.commit()
             self._invalidate_stats()
         self._ann_apply(queued)
-        return cur.rowcount > 0
+        return had_row
 
     # how long a hard-deleted id is remembered (known_ids): far past any
     # retry of the write that created it
@@ -1293,21 +1288,46 @@ class NamespaceIndex:
         return out
 
     @staticmethod
-    def _hard_delete_rows(c: sqlite3.Connection, record_id: str) -> None:
-        """Row removals for a hard delete, no commit (shared by the single-id
-        path and apply_ops_batch)."""
+    def _segments_of(key: str) -> set[str]:
+        return {part for part in key.split(".") if part}
+
+    @classmethod
+    def _add_segments(cls, c: sqlite3.Connection, keys: Iterable[str]) -> None:
+        """The entity_segments rows of `keys` (a key's segments never change)."""
+        c.executemany("INSERT OR IGNORE INTO entity_segments(segment, entity_key) VALUES(?,?)",
+                      list({(part, k) for k in keys for part in cls._segments_of(k)}))
+
+    @classmethod
+    def _drop_entity_rows(cls, c: sqlite3.Connection, record_id: str, keep: Collection[str] = ()) -> None:
+        """Take a record out of `entities` for each of its keys that is not in
+        `keep`, and the segments of a key with it only when no other record
+        has that key: they are shared, and without them the entity lane finds
+        none of the others.
+
+        Reads the keys from the record's own row, so call it BEFORE that row
+        changes or goes. `entities` has no index by record: a delete by
+        record_id alone reads the whole table."""
+        row = c.execute("SELECT entity_keys FROM records WHERE id=?", (record_id,)).fetchone()
+        for key in set(json.loads(row[0])).difference(keep) if row else ():
+            c.execute("DELETE FROM entities WHERE entity_key=? AND record_id=?", (key, record_id))
+            if c.execute("SELECT 1 FROM entities WHERE entity_key=? LIMIT 1", (key,)).fetchone() is None:
+                c.executemany("DELETE FROM entity_segments WHERE segment=? AND entity_key=?",
+                              [(part, key) for part in cls._segments_of(key)])
+
+    @classmethod
+    def _hard_delete_rows(cls, c: sqlite3.Connection, record_id: str) -> bool:
+        """Every row of a record, for a hard delete, no commit (shared by the
+        single-id path, apply_ops_batch and _drop_bad_times). False when the
+        record had no row."""
+        cls._drop_entity_rows(c, record_id)
         # fts is external-content with triggers: deleting the record row
         # removes its index entry (both columns: content and the derived
         # folded, which is part of the row), so touching fts here would
         # double-delete
+        had_row = c.execute("DELETE FROM records WHERE id=?", (record_id,)).rowcount > 0
         c.execute("DELETE FROM vectors WHERE id=?", (record_id,))
-        c.execute(
-            "DELETE FROM entity_segments WHERE entity_key IN "
-            "(SELECT entity_key FROM entities WHERE record_id=?)",
-            (record_id,),
-        )
-        c.execute("DELETE FROM entities WHERE record_id=?", (record_id,))
         c.execute("DELETE FROM links WHERE src=? OR dst=?", (record_id, record_id))
+        return had_row
 
     def apply_ops_batch(self, ops: list[dict]) -> None:
         """Apply mutation ops for many records in ONE transaction: one commit,
@@ -1364,7 +1384,6 @@ class NamespaceIndex:
                         )
                         c.execute("UPDATE records SET embedding_version=? WHERE id=?", (op.get("model", ""), rid))
                     elif kind == "hard_delete":
-                        c.execute("DELETE FROM records WHERE id=?", (rid,))
                         self._hard_delete_rows(c, rid)
                         self._note_hard_deleted(c, [rid])
                 self._bump_vec_wm_locked(c)
