@@ -19,10 +19,12 @@ seeds ("0-6", "3,9"), MEMD_POWER_POINTS the crash points of each. A failing
 seed leaves its first disk states in the test's tmp_path under failed/.
 """
 import os
+import re
 
 import pytest
 
 from .fuzz.power_sweep import params, record, second_cut, strace_works, sweep
+from .fuzz.powerloss import Trace, differences, parse_strace
 
 STRACE = strace_works()
 
@@ -50,10 +52,54 @@ def test_no_power_cut_costs_an_acknowledged_write(seed, tmp_path):
 def test_the_hooks_and_strace_record_the_same_calls(tmp_path):
     """The Python-level hooks miss no call on memd's own files."""
     trace, hooked = record(str(tmp_path), params(1), use_strace=True, hooks=True)
-    real, seen = trace.by_file(), hooked.by_file()
-    assert len(real) > 15
-    assert {k: v for k, v in real.items() if seen.get(k) != v} == {}
-    assert set(seen) == set(real)
+    calls = hooked.calls()
+    own = [k for k, call in enumerate(calls) if call]
+    assert len({calls[k][0] for k in own}) > 15   # (files and directories)
+    assert differences(trace, hooked) == []
+    # and the comparison is not blind: it sees each call that a hook misses
+    for k in own:
+        assert differences(trace, hooked.without(k)), f"nobody misses {calls[k][:2]}"
+
+
+def _strace(tmp_path, *lines: str) -> Trace:
+    """The trace of these lines; {root} is the data root, and "..." a string
+    that strace prints in hex."""
+    def hexed(m):
+        return '"' + "".join(f"\\x{b:02x}" for b in m[1].replace("{root}", str(tmp_path / "root")).encode()) + '"'
+    log = tmp_path / "log"
+    log.write_text("".join(re.sub(r'"([^"]*)"', hexed, line) + "\n" for line in lines))
+    return parse_strace(str(log), Trace(str(tmp_path / "root")))
+
+
+def test_a_file_that_gets_the_number_of_a_closing_one_is_recorded(tmp_path):
+    """The kernel frees the number before close() returns, so on a busy host
+    another thread has it, from an open that returns first."""
+    t = _strace(tmp_path,
+                '1 openat(AT_FDCWD, "{root}/a", O_WRONLY|O_CREAT, 0600) = 5',
+                '1 close(5 <unfinished ...>',
+                '2 openat(AT_FDCWD, "{root}/b", O_WRONLY|O_CREAT, 0600) = 5',
+                '1 <... close resumed>) = 0',
+                '2 write(5, "data", 4) = 4',
+                '2 fsync(5) = 0')
+    assert [(call[0], call[1]) for call in t.calls()] == [("", "creat"), ("", "creat"), ("b", "write"), ("b", "fsync")]
+
+
+OPEN = '1 openat(AT_FDCWD, "{root}/wal", O_WRONLY|O_CREAT|O_APPEND, 0600) = 5'
+
+
+def test_only_calls_that_overlap_may_change_places(tmp_path):
+    """An fsync of one thread and an append of another: when they overlap,
+    either may return first. When they do not, the order is a fact."""
+    def trace(*lines):
+        return _strace(tmp_path, OPEN, *lines)
+    fsync_first = trace('1 fsync(5) = 0', '2 write(5, "x", 1) = 1')
+    overlap = trace('1 fsync(5 <unfinished ...>', '2 write(5, "x", 1) = 1', '1 <... fsync resumed>) = 0')
+    write_first = trace('2 write(5, "x", 1) = 1', '1 fsync(5) = 0')
+    assert differences(fsync_first, overlap) == differences(overlap, write_first) == []
+    assert differences(fsync_first, write_first)
+    # one thread has no overlap: any other order of its calls is a difference
+    assert differences(trace('1 fsync(5) = 0', '1 write(5, "x", 1) = 1'),
+                       trace('1 write(5, "x", 1) = 1', '1 fsync(5) = 0'))
 
 
 QUICK_BREAKS = {"wal-fsync": "LOST", "wal-dir-fsync": "LOST", "ops-fsync": "UNDONE"}
