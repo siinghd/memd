@@ -303,14 +303,61 @@ class LogWriter(ABC):
     def close(self) -> None: ...
 
 
+def _fsync_dir(path: str) -> None:
+    """Make the entries of directory `path` durable (best effort: not every
+    filesystem can fsync a directory)."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def make_dirs(path: str) -> None:
+    """os.makedirs whose new directories survive a power loss: fsync of a
+    file does not persist the entries of the directories above it, so the
+    parent of every directory created here is fsynced too."""
+    missing = []
+    p = os.path.abspath(path)
+    while not os.path.isdir(p):
+        missing.append(p)
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    os.makedirs(path, exist_ok=True)
+    for d in reversed(missing):
+        _fsync_dir(os.path.dirname(d))
+
+
+def _write_all(f, data: bytes) -> None:
+    """Write every byte to an UNBUFFERED file: a raw write may be short (a
+    disk that fills up writes what fits, and only the next one raises)."""
+    view = memoryview(data)
+    while view:
+        view = view[f.write(view):]
+
+
 class LocalLogWriter(LogWriter):
+    """Unbuffered on purpose: a failed write used to leave its remainder in
+    Python's buffer, and the next flush - or the close - put it in the log
+    behind frames that were acked meanwhile."""
+
     def __init__(self, path: str):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        self.fd = open(path, "ab")
+        make_dirs(os.path.dirname(path))
+        self.fd = open(path, "ab", buffering=0)
+        # a fold deletes the log and this creates it again: without its
+        # directory entry on disk, a power loss takes the whole new log, and
+        # every write acked in it. Once per fold, never per write
+        _fsync_dir(os.path.dirname(path))
 
     def write(self, data: bytes) -> int:
-        self.fd.write(data)
-        self.fd.flush()  # OS-visible immediately (read-your-writes via any reader)
+        """OS-visible at once (read-your-writes via any reader). One that
+        raises may have written a part of `data`: the caller cuts it off."""
+        _write_all(self.fd, data)
         return self.fd.tell()
 
     def sync(self) -> None:
@@ -320,16 +367,28 @@ class LocalLogWriter(LogWriter):
         return self.fd.tell()
 
     def close(self) -> None:
+        """Fsync, then close. The file is closed either way, but a failed
+        fsync raises: the caller may be about to call the bytes durable."""
         try:
-            self.fd.flush()
             os.fsync(self.fd.fileno())
-        except OSError:
-            pass
-        self.fd.close()
+        finally:
+            self.fd.close()
 
 
 _LOCAL_CAS_LOCKS: dict[str, threading.Lock] = {}
 _LOCAL_CAS_GUARD = threading.Lock()
+
+
+def _new_locks_in_child() -> None:
+    """A thread of the parent may have held any of these at a fork; no
+    thread of the child would ever release them."""
+    global _LOCAL_CAS_GUARD, _TALLY_LOCK
+    _LOCAL_CAS_LOCKS.clear()
+    _LOCAL_CAS_GUARD, _TALLY_LOCK = threading.Lock(), threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_new_locks_in_child)
 
 
 def _local_cas_lock(root: str) -> threading.Lock:
@@ -344,33 +403,23 @@ class LocalObjectStore(ObjectStore):
     """Filesystem-backed object store. Each key = one file under root.
 
     Durability: put() writes to a temp file then atomic rename + fsync of
-    file and parent dir. append() opens O_APPEND, writes, fsyncs.
+    file and parent dir. append() opens O_APPEND, writes, fsyncs - and the
+    parent dir too when it creates the file; one that fails leaves nothing.
     """
 
     def __init__(self, root: str):
         self.root = os.path.abspath(root)
-        os.makedirs(self.root, exist_ok=True)
+        make_dirs(self.root)
 
     def _path(self, key: str) -> str:
         if ".." in key.split("/") or key.startswith("/"):
             raise ValueError(f"invalid object key: {key!r}")
         return os.path.join(self.root, *key.split("/"))
 
-    @staticmethod
-    def _fsync_dir(path: str) -> None:
-        try:
-            fd = os.open(path, os.O_RDONLY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        except OSError:
-            pass
-
     def put(self, key: str, data: bytes) -> None:
         _count_op("put")
         path = self._path(key)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        make_dirs(os.path.dirname(path))
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=_TMP_TAG)
         try:
             with os.fdopen(fd, "wb") as f:
@@ -378,7 +427,7 @@ class LocalObjectStore(ObjectStore):
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, path)
-            self._fsync_dir(os.path.dirname(path))
+            _fsync_dir(os.path.dirname(path))
         except BaseException:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -395,7 +444,7 @@ class LocalObjectStore(ObjectStore):
         """
         _count_op("put_hint")
         path = self._path(key)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        make_dirs(os.path.dirname(path))
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=_TMP_TAG)
         try:
             with os.fdopen(fd, "wb") as f:
@@ -433,7 +482,7 @@ class LocalObjectStore(ObjectStore):
         which fails if the name exists (rename would silently replace it)."""
         _count_op("put_if_absent")
         path = self._path(key)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        make_dirs(os.path.dirname(path))
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=_TMP_TAG)
         try:
             with os.fdopen(fd, "wb") as f:
@@ -444,7 +493,7 @@ class LocalObjectStore(ObjectStore):
                 os.link(tmp, path)
             except FileExistsError:
                 return False
-            self._fsync_dir(os.path.dirname(path))
+            _fsync_dir(os.path.dirname(path))
             return True
         finally:
             try:
@@ -519,11 +568,21 @@ class LocalObjectStore(ObjectStore):
     def append(self, key: str, data: bytes) -> int:
         _count_op("append")
         path = self._path(key)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "ab") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
+        make_dirs(os.path.dirname(path))
+        with open(path, "ab", buffering=0) as f:
+            start = f.tell()
+            try:
+                _write_all(f, data)
+                os.fsync(f.fileno())
+            except BaseException:
+                # not acked, so it must not stay: a torn record would hide
+                # whatever is appended - and acked - behind it
+                with contextlib.suppress(OSError):
+                    f.truncate(start)
+                    os.fsync(f.fileno())
+                raise
+            if start == 0:
+                _fsync_dir(os.path.dirname(path))   # possibly created just now
             return f.tell()
 
     def size(self, key: str) -> int:
