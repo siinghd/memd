@@ -128,14 +128,20 @@ class ConsolidationResult:
 class _Clusters:
     """The current facts of one scope, by cluster key."""
 
-    def __init__(self, records: list[MemoryRecord]):
+    def __init__(self, records: list[MemoryRecord], turns_of=None):
         self._by_key: dict[str, dict[str, MemoryRecord]] = {}
+        self._keys_now: dict[str, set[str]] = {}  # record id -> its keys, when not the stored ones
         for r in records:
+            keys = HeuristicExtractor.keys_of_old_form(r, turns_of) if turns_of else None
+            if keys is not None:
+                self._keys_now[r.id] = keys
             self.add(r)
 
-    @staticmethod
-    def _keys(rec: MemoryRecord) -> set[str]:
-        keys = _cluster_keys(rec)
+    def cluster_keys(self, rec: MemoryRecord) -> set[str]:
+        return self._keys_now.get(rec.id) or _cluster_keys(rec)
+
+    def _keys(self, rec: MemoryRecord) -> set[str]:
+        keys = self.cluster_keys(rec)
         return keys | {GENERIC_ENTITY_KEY} if GENERIC_ENTITY_KEY in rec.entity_keys else keys
 
     def add(self, rec: MemoryRecord) -> None:
@@ -149,7 +155,7 @@ class _Clusters:
 
     def sharing_key(self, rec: MemoryRecord) -> list[MemoryRecord]:
         out: dict[str, MemoryRecord] = {}
-        for k in sorted(_cluster_keys(rec)):
+        for k in sorted(self.cluster_keys(rec)):
             out.update(self._by_key.get(k, {}))
         out.pop(rec.id, None)
         return list(out.values())
@@ -159,6 +165,9 @@ class _Clusters:
             return []
         return [r for r in self._by_key.get(GENERIC_ENTITY_KEY, {}).values() if r.id != rec.id]
 
+    def hold_all_keys(self, records: list[MemoryRecord], rec: MemoryRecord) -> bool:
+        return bool(records) and self.cluster_keys(rec) <= set().union(*(self.cluster_keys(r) for r in records))
+
 
 def consolidate_facts(
     existing_cluster: list[MemoryRecord],
@@ -167,6 +176,7 @@ def consolidate_facts(
     *,
     keep_repeats: bool = False,
     already_stored=None,  # callable(MemoryRecord) -> bool
+    turns_of=None,  # callable(record ids) -> list[MemoryRecord]
 ) -> ConsolidationResult:
     """Cluster-local consolidation at segment close.
 
@@ -179,9 +189,11 @@ def consolidate_facts(
     current fact (an explicit write must return an id); one of the two then
     supersedes the other, so that one stays current. `already_stored` tells
     whether an earlier extraction of the same turns stored this fact, asked
-    only for a fact that is about to supersede or be superseded."""
+    only for a fact that is about to supersede or be superseded. `turns_of`
+    reads the turns of an existing fact: they tell which statement a fact
+    under a key of 0.5.2 is (HeuristicExtractor.keys_of_old_form)."""
     res = ConsolidationResult()
-    clusters = _Clusters(existing_cluster)
+    clusters = _Clusters(existing_cluster, turns_of)
     batch: set[str] = set()  # the records kept in this call
     for fact in new_facts:
         rec = make_record(fact)
@@ -226,7 +238,7 @@ def consolidate_facts(
             res.dropped_dupes += 1
             continue
         winner = None
-        if _hold_all_keys(newer + standing, rec):
+        if clusters.hold_all_keys(newer + standing, rec):
             winner = _newest(newer) if newer else standing[0]
         if winner is None or not newer:
             # a record that lost to another statement supersedes nothing: the
@@ -252,10 +264,6 @@ def _same_origin(a: MemoryRecord, b: MemoryRecord) -> bool:
     return a.content == b.content and _same_turns(a, b)
 
 
-def _hold_all_keys(records: list[MemoryRecord], rec: MemoryRecord) -> bool:
-    return bool(records) and _cluster_keys(rec) <= set().union(*(_cluster_keys(r) for r in records))
-
-
 def _newest(records: list[MemoryRecord]) -> MemoryRecord:
     return max(records, key=lambda r: (_said_at(r), r.time.t_ingested))
 
@@ -277,7 +285,7 @@ def _finish_supersedence(stored: MemoryRecord, others: list[MemoryRecord], clust
             continue
         elif not _same_statement(old.content, stored.content) or _rank(old) >= _rank(stored):
             rest.append(old)  # but a less trusted repeat does not take its place
-    if _hold_all_keys(rest, stored):
+    if clusters.hold_all_keys(rest, stored):
         res.superseded_pairs.append((stored.id, _newest(rest).id))
         clusters.remove(stored)
 
