@@ -283,11 +283,14 @@ class NamespaceIndex:
         # freed cell and page, and keep the freelist vacuumable (auto_vacuum
         # only takes effect before the first table exists - see scrub()).
         self._con.execute("PRAGMA secure_delete=ON")
+        # before the first statement that needs a lock: another process may be
+        # migrating this file, and the 5 s default failed the open here on a
+        # busy host. _migrate() sets the normal timeout at its end
+        self._con.execute(f"PRAGMA busy_timeout={int(self.MIGRATE_BUSY_MS)}")
         self._con.execute("PRAGMA auto_vacuum=INCREMENTAL")
         self._con.execute("PRAGMA journal_mode=WAL")
         self._con.execute("PRAGMA synchronous=NORMAL")
         self._con.execute("PRAGMA temp_store=MEMORY")
-        self._con.execute("PRAGMA busy_timeout=5000")
         self._migrate()
         # rowids are never reused (see _note_rowid_hwm): the highest rowid
         # ever handed out, and whether MAX(rowid) may have fallen below it
