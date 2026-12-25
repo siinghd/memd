@@ -80,6 +80,8 @@ The docs build generates this page from the docstrings in `src/memd`.
 
 ::: memd.storage.engine.NamespaceBusyError
 
+::: memd.storage.engine.ForkedProcessError
+
 ::: memd.storage.crypto.KeyCustodyError
 
 ::: memd.storage.objectstore.ReadOnlyError

@@ -91,6 +91,17 @@ mem.add("we ship on Fridays", user_id="u1")  mem.add("...", user_id="u1")  # run
                                              mem.search("when do we ship?", user_id="u1")  # so does this
 ```
 
+- **Two `Memory` objects in one process follow the same rule.** The first
+  one that opens a namespace holds it. The second one forwards to the first.
+  With forwarding off, the second one gets `NamespaceBusyError`. For the best
+  speed, share one `Memory` in a process. It is safe to use from many
+  threads.
+- **Open `Memory` after a fork, not before.** This is important for
+  `gunicorn --preload` and for `multiprocessing` with the `fork` start
+  method. In the child process, a `Memory` that the parent opened raises
+  `ForkedProcessError` (a `RuntimeError`) and applies nothing. Its `close()`
+  does nothing in the child. Open a new `Memory` in the child: it forwards to
+  the parent.
 - **Writes and strong reads run in the holder.** Every process that may
   write runs a small endpoint (TCP, `127.0.0.1`, an ephemeral port). It puts
   its address in the lock file or lease it holds. A process that finds a

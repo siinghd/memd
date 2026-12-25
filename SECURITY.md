@@ -23,10 +23,13 @@ probe, the build fails.
 
 - **Single writer per namespace.** Only the one process that holds the lock
   (or lease) of a namespace writes to it. A second process that opens the
-  namespace forwards its calls to that process (next item). With
-  `forwarding="off"`, the second process fails immediately with
-  `NamespaceBusyError`. `MEMD_ALLOW_MULTI_PROCESS=1` disables the check and
-  makes silent data loss possible again; it exists for recovery tools.
+  namespace forwards its calls to that process (next item). A second
+  `Memory` in the same process does the same. With
+  `forwarding="off"`, the second one fails immediately with
+  `NamespaceBusyError`. After a fork, the child process cannot use a
+  `Memory` that the parent opened (`ForkedProcessError`).
+  `MEMD_ALLOW_MULTI_PROCESS=1` disables the check and makes silent data loss
+  possible again; it exists for recovery tools.
 
 - **The write-forwarding endpoint.** Every process that can write a data root
   listens on a TCP port (forwarding is on by default). This is `127.0.0.1`
@@ -238,7 +241,9 @@ probe, the build fails.
 - **Crypto-shred with a SHARED CMK / transit key** (the normal deployment)
   deletes the wrapped key object of the namespace. This includes every
   noncurrent version on a versioned bucket. (If memd cannot use the versions
-  API of a versioned bucket, the destroy fails with an error.) The shred
+  API of a versioned bucket, or if S3 refuses to delete a version, the
+  destroy fails with an error. A legal hold causes this, or
+  a role without the `s3:DeleteObjectVersion` permission.) The shred
   cannot delete the CMK (customer master key), because every other
   namespace needs it. Thus, a copy of the wrapped key made BEFORE the shred,
   together with `kms:Decrypt` on the CMK, still recovers the data key. Such
@@ -583,7 +588,40 @@ lose the frame:
 
 A damaged segment never blocks an open. Reads skip it, and compaction keeps
 it (`"unreadable": true` in the manifest, `memd_segments_quarantined_total`).
-When you restore its bytes from a backup, memd serves it again.
+When you restore its bytes from a backup, memd serves it again after the next
+open or compaction.
+
+The same applies if the segment is not in the store at all (a partial
+restore, a lost S3 object). memd logs a warning that names the segment, and counts it
+(`memd_storage_parse_errors_total{detail="missing"}`). It keeps the reference
+in the manifest, and holds the deletes that apply to the segment. Restore the
+object to its path, `ns/<namespace>/<segment>`, and open the namespace again.
+
+If you have no copy of the segment, tell memd to drop the reference. The method
+returns the names that it dropped, and then runs a compaction, which completes
+those deletes. WARNING: You cannot undo this. If you restore the
+segment later, memd deletes it as garbage.
+
+```python
+mem.engine.namespace("<namespace>").drop_missing_segments()
+```
+
+### When the disk is full or fails
+
+memd acknowledges a write only after an fsync of the log succeeds:
+
+- *A write to the log fails* (for example, a full disk). The call raises
+  `OSError`, and memd cuts the partial frame off the log. If memd cannot cut
+  it off, it accepts no more writes until it can.
+- *An fsync of the log fails.* The call raises `OSError`, and memd counts it
+  (`memd_wal_sync_failures_total`). The result of that write is unknown: reads
+  can serve it, but a crash can lose it. Read the namespace before you send
+  the write again. memd then moves the log into a new segment before it
+  accepts the next write.
+- *A manifest commit fails.* memd deletes nothing until a commit succeeds.
+  If the commit at a close fails, `close()` raises the error after it
+  releases the namespace. You lose no acknowledged write, because the next
+  open reads the log.
 
 ## Hardening checklist for a real deployment
 
