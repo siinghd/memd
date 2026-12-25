@@ -4264,7 +4264,9 @@ class NamespaceStore:
             self._seal_wal_writer_locked()
             self._drop_log(self.wal_key, bounds[0])
             self._drop_log(self.ops_key, bounds[1])
-            for key in sorted(self._unswept):   # (none of them is in the manifest just committed)
+            # (none of them is in the manifest just committed; segments first:
+            # a snapshot that cannot be deleted does not fail the fold)
+            for key in sorted(self._unswept, key=lambda k: (k.endswith(".snap"), k)):
                 try:
                     self.store.delete(key)
                 except Exception:  # noqa: BLE001
