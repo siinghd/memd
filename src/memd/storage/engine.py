@@ -223,6 +223,31 @@ def _require_unicode_records(records: list[MemoryRecord]) -> None:
         textnorm.require_unicode(rec.to_dict(), "")
 
 
+def require_storable(rec: MemoryRecord) -> None:
+    """Refuse (ValueError) a record with a value the index cannot hold: a
+    scope id that is a number, a time beyond 64 bits. It reached the WAL
+    first, then the index raised, and so did every replay: the namespace
+    could not open again."""
+    s, p, t = rec.scope, rec.provenance, rec.time
+    text = {"id": rec.id, "kind": rec.kind, "content": rec.content}
+    optional = {"scope.org": s.org, "scope.agent": s.agent, "scope.user": s.user,
+                "scope.session": s.session, "provenance.actor_id": p.actor_id,
+                "provenance.session_id": p.session_id, "time.superseded_by": t.superseded_by,
+                "embedding_version": rec.embedding_version}
+    text.update((f"entity_keys[{i}]", k) for i, k in enumerate(rec.entity_keys))
+    if rec.kind == "link":  # (columns of the links table)
+        optional.update({"meta.target": rec.meta.get("target"), "meta.link_type": rec.meta.get("link_type")})
+    text.update((k, v) for k, v in optional.items() if v is not None)
+    for name, v in text.items():
+        if not isinstance(v, str):
+            raise ValueError(f"field {name!r} must be a string, not {type(v).__name__}")
+    for name in ("t_event", "t_ingested", "valid_from", "invalidated_at"):
+        v = getattr(t, name)
+        if v is not None and not (isinstance(v, (int, float)) and abs(v) < 2**63):
+            raise ValueError(f"field 'time.{name}' must be a time in milliseconds")
+    _require_unicode_records([rec])
+
+
 def _require_unicode_ops(ops: list[dict]) -> None:
     for op in ops:
         textnorm.require_unicode(op, "op")
@@ -3355,7 +3380,8 @@ class NamespaceStore:
         self._refuse_if_read_only("an append")
         if not records:
             return self.manifest.wal_size
-        _require_unicode_records(records)
+        for rec in records:
+            require_storable(rec)
         payload = records_to_jsonl(records)
         with self._lock:
             self._ensure_open()

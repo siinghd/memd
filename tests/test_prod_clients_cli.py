@@ -5,6 +5,8 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
+import sys
 import uuid
 
 import pytest
@@ -169,6 +171,40 @@ def test_export_writes_through_a_path_that_is_not_a_regular_file(tmp_path):
     assert not os.path.isfile(os.devnull)
 
 
+def test_a_temporary_file_of_a_killed_export_does_not_block_the_next_one(tmp_path):
+    # a container's `memd` always has the same pid
+    root = _store(tmp_path / "real", 2)
+    stale = f".b.jsonl.{os.getpid()}.tmp"
+    with open(stale, "w") as f:
+        f.write("half")
+    old = os.umask(0o027)
+    try:
+        assert main(["export", "--data", root, "--out", "b.jsonl"]) == 0
+    finally:
+        os.umask(old)
+    assert len(_lines("b.jsonl")) == 2
+    assert stat.S_IMODE(os.stat("b.jsonl").st_mode) == 0o640  # as a plain open() makes it
+    assert sorted(os.listdir(".")) == [stale, "b.jsonl"]
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/stdout"), reason="needs /dev/stdout")
+@pytest.mark.parametrize("to_file", [False, True])
+def test_export_to_dev_stdout_reaches_a_pipe_and_a_redirect(tmp_path, to_file):
+    root = _store(tmp_path / "real", 2)
+    src = os.path.dirname(os.path.dirname(memd.__file__))
+    cmd = [sys.executable, "-m", "memd.cli", "export", "--data", root, "--out", "/dev/stdout"]
+    env = {**os.environ, "PYTHONPATH": src}
+    if to_file:  # the shell's file stays the same file: later output lands in it too
+        with open("redirected", "wb") as f:
+            assert subprocess.run(cmd, env=env, stdout=f, timeout=120).returncode == 0
+            assert os.fstat(f.fileno()).st_ino == os.stat("redirected").st_ino
+        assert len(_lines("redirected")) == 2
+    else:
+        r = subprocess.run(cmd, env=env, capture_output=True, timeout=120)
+        assert r.returncode == 0, r.stderr
+        assert len(r.stdout.splitlines()) == 2
+
+
 # ------------------------------------------------- MEMD_STATE_DIR: API keys
 
 def _status_of(app_data, state, key) -> int:
@@ -269,6 +305,66 @@ def test_a_mem0_import_keeps_agent_session_and_org(tmp_path, row):
         m.close()
 
 
+def _kept(root) -> list[dict]:
+    assert main(["export", "--data", root, "--out", "kept.jsonl"]) == 0
+    return _lines("kept.jsonl")
+
+
+def test_numeric_scope_ids_are_imported_as_strings(tmp_path):
+    # an integer went to the log, the index refused it, and the namespace
+    # could not be opened again
+    root = _store(tmp_path / "d", 1)
+    _mem0(tmp_path, {"memory": "likes tea", "user_id": 7, "agent_id": 8, "run_id": 9, "org_id": 0})
+    recs = _kept(root)
+    assert [r["content"] for r in recs][:1] == ["fact number 0"] and len(recs) == 2
+    assert recs[1]["scope"] == {"user": "7", "agent": "8", "session": "9", "org": "0"}
+    assert main(["rebuild-index", "--data", root]) == 0
+
+
+@pytest.mark.parametrize("bad", [{"user_id": ["u"]}, {"agent_id": {"id": "a"}}, {"run_id": True},
+                                 {"org_id": 1.5}, {"created_at": 10**30}, {"user_id": "\ud800"}])
+def test_a_mem0_row_the_store_cannot_hold_is_refused_before_anything_is_written(tmp_path, capsys, bad):
+    root = _store(tmp_path / "d", 1)
+    f = tmp_path / "mem0.json"
+    f.write_text(json.dumps([{"memory": "good", "user_id": "u"}, {"memory": "bad", **bad}]))
+    for target in (root, str(tmp_path / "new")):
+        capsys.readouterr()
+        assert main(["import", "mem0", "--export", str(f), "--data", target]) == 1
+        line = _one_error_line(capsys)
+        assert "record 2" in line and "nothing was imported" in line
+    assert not (tmp_path / "new").exists()
+    assert len(_kept(root)) == 1
+
+
+@pytest.mark.parametrize("bad", [
+    {"scope": {"user": 7}}, {"scope": {"session": ["s"]}}, {"id": 5}, {"content": None}, {"kind": {}},
+    {"entity_keys": [1]}, {"time": {"valid_from": {}}}, {"time": {"t_event": 10**30}},
+    {"time": {"t_event": float("inf")}}, {"provenance": {"actor_id": 3}},
+    {"kind": "link", "meta": {"target": {"a": 1}}}])
+def test_a_native_record_the_store_cannot_hold_is_refused_before_anything_is_written(tmp_path, capsys, bad):
+    root = _store(tmp_path / "d", 1)
+    good = _kept(root)[0]
+    f = tmp_path / "e.jsonl"
+    f.write_text("\n".join(json.dumps(r) for r in ({**good, "id": "a"}, {**good, "id": "b", **bad})))
+    capsys.readouterr()
+    assert main(["import", "memd", "--export", str(f), "--data", root]) == 1
+    line = _one_error_line(capsys)
+    assert "record 2" in line and "nothing was imported" in line
+    assert len(_kept(root)) == 1
+
+
+def test_a_scope_id_that_is_not_a_string_never_reaches_the_log(tmp_path):
+    # the same loss through the Python API: the check is in the store
+    root = _store(tmp_path / "d", 1)
+    m = Memory(root)
+    try:
+        with pytest.raises(ValueError, match="scope.user"):
+            m.remember("likes tea", user_id=7)
+    finally:
+        m.close()
+    assert len(_kept(root)) == 1
+
+
 # ------------------------------------------------------- mistakes, --version
 
 def test_version(capsys):
@@ -311,9 +407,6 @@ def test_an_invalid_namespace_is_one_line(tmp_path, cmd, capsys):
 
 @pytest.mark.parametrize("cmd", [["import", "mem0", "--export", "f.json"], ["rebuild-index"]])
 def test_a_namespace_another_process_holds_says_to_stop_it(tmp_path, monkeypatch, capsys, cmd):
-    import subprocess
-    import sys
-
     with open("f.json", "w") as f:
         json.dump([{"memory": "x"}], f)
     root = _store(tmp_path / "real", 1)

@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 
 
 class _CliError(Exception):
@@ -263,17 +264,26 @@ def _replacing(path: str):
     """A file to write `path` through: it takes the place of `path` when all
     of it is on disk, so a failed export never costs the previous backup. An
     unwritable directory fails here, before any work."""
-    path = os.path.realpath(path)  # through a symlink, not over it
-    if os.path.exists(path) and not os.path.isfile(path):
+    # /dev/stdout, or /dev/fd/63 of a shell's >(...), is an open file of this
+    # process: write to it. (Tested before realpath, which turns a pipe into
+    # a name that does not exist.)
+    is_open_file = os.path.abspath(path).startswith(("/dev/std", "/dev/fd/", "/proc/"))
+    if is_open_file or (os.path.exists(path) and not os.path.isfile(path)):
         with open(path, "wb") as f:  # a pipe or a device: nothing to replace
             yield f
         return
-    tmp = os.path.join(os.path.dirname(path), f".{os.path.basename(path)}.{os.getpid()}.tmp")
-    f = open(tmp, "xb")
+    path = os.path.realpath(path)  # through a symlink, not over it
+    # a unique name: a killed export leaves its file, and in a container the
+    # next one has the same pid
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=f".{os.path.basename(path)}.", suffix=".tmp")
     try:
-        with f:
+        with os.fdopen(fd, "wb") as f:
             if os.path.exists(path):
                 shutil.copymode(path, tmp)
+            else:  # mkstemp makes 0600; a new file gets the mode open() gives
+                umask = os.umask(0)
+                os.umask(umask)
+                os.chmod(tmp, 0o666 & ~umask)
             yield f
             f.flush()
             os.fsync(f.fileno())
@@ -310,6 +320,17 @@ def _export(args) -> bytes:
     return blob
 
 
+def _check_storable(rec, i: int, args) -> None:
+    """Refuse a file with a record the store cannot hold, before a Memory is
+    opened: an import is all or nothing."""
+    from memd.storage.engine import require_storable
+
+    try:
+        require_storable(rec)
+    except ValueError as ex:
+        raise _CliError(f"{args.file}: record {i}: {ex}; nothing was imported") from ex
+
+
 def _import_native(records_in: list[dict], args, ns_name: str) -> int:
     """Full-fidelity restore of a memd export: kind, provenance tiers,
     bitemporal fields, scopes and entity keys preserved verbatim."""
@@ -320,9 +341,10 @@ def _import_native(records_in: list[dict], args, ns_name: str) -> int:
     for i, r in enumerate(records_in, 1):
         try:
             recs.append(MemoryRecord.from_dict(r))
-        except (KeyError, TypeError, ValueError, AttributeError) as ex:
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as ex:
             raise _CliError(f"{args.file}: record {i} is not a memd record "
                             f"({type(ex).__name__}: {ex}); nothing was imported") from ex
+        _check_storable(recs[-1], i, args)
     for r in recs:
         r.namespace = ns_name  # retarget to the import namespace
     mem = Memory(args.data, namespace=ns_name)
@@ -373,7 +395,9 @@ def _cmd_import(args) -> int:
         places = (item, md if isinstance(md, dict) else {})
 
         def first(*names: str):
-            return next((src[n] for src in places for n in names if src.get(n)), None)
+            v = next((src[n] for src in places for n in names if src.get(n) not in (None, "")), None)
+            # a number is an id too; anything else is left for _check_storable to refuse
+            return str(v) if type(v) is int else v
 
         return Scope(user=first("user_id"), agent=first("agent_id"),
                      session=first("session_id", "run_id"), org=first("org_id"))
@@ -384,7 +408,10 @@ def _cmd_import(args) -> int:
             if v is None:
                 continue
             if isinstance(v, (int, float)):
-                return int(v * 1000 if v < 10**12 else v)
+                try:
+                    return int(v * 1000 if v < 10**12 else v)
+                except (OverflowError, ValueError):  # Infinity or NaN: not a time
+                    continue
             try:
                 import datetime as dt
 
@@ -419,7 +446,7 @@ def _cmd_import(args) -> int:
     if not items:
         raise _CliError(f"no importable records found in {args.file}; expected a mem0-style export")
 
-    for it in items:
+    for i, it in enumerate(items, 1):
         text = it.get("memory") or it.get("text") or it.get("content") or it.get("data")
         if not text:
             continue
@@ -435,6 +462,7 @@ def _cmd_import(args) -> int:
             t_event=te,
             meta={"imported_from": args.source, "raw_import": {k: str(v)[:200] for k, v in it.items() if k not in ("memory", "text", "content", "data")}},
         )
+        _check_storable(rec, i, args)
         records.append(rec)
 
     mem = Memory(args.data, namespace=ns_name)
