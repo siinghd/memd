@@ -12,12 +12,25 @@ memd key create --namespace acme        # {"key": "memd_acme_..."}: give this on
 **Authentication.** Send `Authorization: Bearer <key>`. A namespace key gives
 access to its own namespace only. `MEMD_ADMIN_KEY` is the operator key and
 gives access to every namespace. WARNING: Never give the operator key to an
-application. `/health` does not need a key.
+application. `/health` does not need a key. After 30 failed authentications
+in 60 seconds from one address, memd answers 429 to more bad keys (and to the
+operator key) from that address. Other valid keys continue to work.
 
 **Errors** have a JSON body with `detail` and a
 machine-readable `code` (for example `not_found`, `rate_limited`,
 `preview_mismatch`). The response to a rate-limited request also has
 `Retry-After`.
+
+**Limits.** A request body can have a maximum of 8 MiB (413), also when the
+client sends it in chunks. Numbers must be finite: memd refuses `NaN`,
+`Infinity` and a number that is too large for a float (400). A time
+(`as_of`, `t_event`, `valid_from`) must fit in a signed 64-bit integer (422).
+
+**Export.** `POST /v1/ns/{ns}/export` needs a key that is not pinned to a
+user, or a pinned key that has the override capability (403). If the server
+fails during the response, the connection closes before the end of the body.
+Thus the client gets a protocol error, not a short file. The server counts
+these responses in `memd_http_truncated_responses_total`.
 
 **Read consistency.** Reads are strong (the writer of the namespace serves
 them), unless a search or get sends `X-Memd-Read-Consistency: eventual` (or

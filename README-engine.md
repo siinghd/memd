@@ -54,6 +54,10 @@ curl -sX POST localhost:8700/v1/ns/acme/search \
 ```
 `/docs` and `/openapi.json` are **off by default** (they enumerate every route
 of an otherwise authenticated API). Set `MEMD_ENABLE_DOCS=1` for development.
+Behind a proxy that does not connect from `127.0.0.1`, set `FORWARDED_ALLOW_IPS`
+to the address of the proxy (see the hardening checklist in
+[SECURITY.md](SECURITY.md)). To replace `MEMD_ADMIN_KEY`, change it and start the
+server again: the old key stops.
 
 ### 3. MCP (Claude Desktop, Cursor, any MCP client)
 ```json
@@ -419,6 +423,12 @@ Point clients (or a plain load balancer) at ANY node:
   claims the lease again). memd fences a frozen node (GC pause, VM freeze)
   when it resumes. Its writes fail and do not go into the log of
   the new owner.
+- **One operator key.** Set the same `MEMD_ADMIN_KEY` on every node. While you
+  replace it node by node, the nodes have different keys. Each node then
+  refuses (401) the key of the others, also in a request from a peer.
+- **A node that dies during a response** (a long export): the entry node closes
+  the connection before the end of the body. The client gets a protocol error,
+  not a short 200 (`memd_router_truncated_responses_total`).
 - **Hosted billing** works through the router: the node that executes a request
   authenticates and meters it, once. The admin database is SQLite in
   `MEMD_STATE_DIR`, so a hosted fleet runs on one host (or a volume where

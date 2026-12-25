@@ -1,6 +1,8 @@
 """REST server - the substrate; SDK and MCP are thin over it."""
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import json
 import logging
 import math
@@ -8,19 +10,23 @@ import os
 import re
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
-from memd.core import textnorm
+from memd.core import jsonsafe
 from memd.core.schema import Kind
 from memd.engine.memory import (
     DEFAULT_BUDGET_TOKENS,
@@ -30,10 +36,19 @@ from memd.engine.memory import (
     forget_fingerprint,
 )
 from memd.metrics import METRICS
-from memd.server.auth import FailureLimiter, KeyStore, Principal, RateLimiter
+from memd.server.auth import FailureLimiter, KeyStore, Principal, RateLimiter, client_identity
 from memd.storage.engine import NamespaceBusyError
 
 _log = logging.getLogger("memd.http")
+
+MAX_BODY_BYTES = 8 * 1024 * 1024  # request-body DoS cap
+# Session closes that run at once. A close can wait minutes for an LLM, so it
+# has threads of its own (as many as the pool every other route shares).
+CLOSE_THREADS = 40
+
+# epoch ms in the signed 64 bits the index can hold: a larger value was a 500
+# from the SQLite driver on a read, and unreplayable on a write
+TimeMs = Annotated[int, Field(ge=-2**63, le=2**63 - 1)]
 
 # Read replicas: a read opts into eventual consistency with
 # this header (or ?consistency=eventual), optionally bounding how stale the
@@ -90,7 +105,7 @@ class EventIn(BaseModel):
     org_id: str | None = None
     source: str | None = None
     actor_id: str | None = None
-    t_event: int | None = None
+    t_event: TimeMs | None = None
     kind: str = Kind.RAW_EVENT
     meta: dict[str, Any] | None = None
 
@@ -109,8 +124,8 @@ class MemoryIn(BaseModel):
     org_id: str | None = None
     source: str = "agent"
     actor_id: str | None = None
-    t_event: int | None = None
-    valid_from: int | None = None
+    t_event: TimeMs | None = None
+    valid_from: TimeMs | None = None
 
 
 def _validate_kinds(v):
@@ -130,7 +145,7 @@ def _validate_kinds(v):
 class SearchIn(BaseModel):
     query: str = Field(min_length=1, max_length=10_000)
     budget_tokens: int = Field(default=DEFAULT_BUDGET_TOKENS, ge=64, le=128_000)
-    as_of: int | None = None
+    as_of: TimeMs | None = None
     kinds: list[str] | None = Field(default=None, max_length=len(Kind.ALL))
     user_id: str | None = None
     session_id: str | None = None
@@ -153,7 +168,7 @@ class FindIn(BaseModel):
     """Query-driven id resolution / deletion (forget flow). No packing
     budget: a destructive sweep must see every match."""
     query: str = Field(min_length=1, max_length=10_000)
-    as_of: int | None = None
+    as_of: TimeMs | None = None
     kinds: list[str] | None = Field(default=None, max_length=len(Kind.ALL))
 
     _ck = field_validator("kinds")(_validate_kinds)
@@ -191,34 +206,65 @@ class ApiError(HTTPException):
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
-class _UnicodeSafeRequest(Request):
+# a JSON body up to this size is parsed on the event loop (about a millisecond)
+PARSE_INLINE_BYTES = 64 * 1024
+
+
+def _parse_json(raw: bytes) -> Any:
+    """See _SafeRequest.json."""
+    body = json.loads(raw)
+    if isinstance(body, dict) and isinstance(body.get("query"), str):
+        body["query"] = _LONE_SURROGATE.sub("\ufffd", body["query"])
+    try:
+        jsonsafe.require_json_safe(body)
+    except ValueError as ex:
+        raise HTTPException(400, str(ex)) from None
+    return body
+
+
+class _SafeRequest(Request):
+    async def stream(self):
+        """The body, counted as it is READ (body() and json() read through
+        here): a chunked request has no Content-Length for the check in
+        _Instrument, and the body is read before the key is checked,
+        so any client could fill the server's memory."""
+        n = 0
+        async for chunk in super().stream():
+            n += len(chunk)
+            if n > MAX_BODY_BYTES:
+                METRICS.inc("memd_oversized_requests_total", route=_route_label(self.url.path))
+                raise HTTPException(413, "request body too large")
+            yield chunk
+
     async def json(self) -> Any:
         """The JSON body, checked for lone surrogates BEFORE the request
         models see it: pydantic refused the string, and the error response
         itself then failed to encode (a 400 that named a codec). In a query
         (`query`: search, find_ids, forget) a lone surrogate reads as U+FFFD,
         as a UTF-8 decoder reads it: a query is never stored. In any other
-        field - stored text, ids, keys - it is a 400 that names the field."""
+        field - stored text, ids, keys - it is a 400 that names the field.
+
+        So is NaN or an infinity (1e999 parses as one): Python's parser takes
+        them, but JSON cannot hold them, so the stored record could not be
+        served by id.
+
+        A large body is parsed on a thread: this runs before the key is
+        checked, and the event loop also answers /health."""
         if not hasattr(self, "_json"):
-            body = json.loads(await self.body())
-            if isinstance(body, dict) and isinstance(body.get("query"), str):
-                body["query"] = _LONE_SURROGATE.sub("\ufffd", body["query"])
-            try:
-                textnorm.require_unicode(body, "")
-            except ValueError as ex:
-                raise HTTPException(400, str(ex)) from None
-            self._json = body
+            raw = await self.body()
+            self._json = (await run_in_threadpool(_parse_json, raw) if len(raw) > PARSE_INLINE_BYTES
+                          else _parse_json(raw))
         return self._json
 
 
-class _UnicodeSafeRoute(APIRoute):
-    """Every route reads its JSON body through _UnicodeSafeRequest."""
+class _SafeRoute(APIRoute):
+    """Every route reads its body through _SafeRequest."""
 
     def get_route_handler(self):
         handler = super().get_route_handler()
 
         async def route_handler(request: Request) -> Response:
-            return await handler(_UnicodeSafeRequest(request.scope, request.receive))
+            return await handler(_SafeRequest(request.scope, request.receive))
         return route_handler
 
 
@@ -228,6 +274,81 @@ def _error(status: int, detail: Any, code: str | None = None,
     if extra:
         content.update({k: v for k, v in extra.items() if k not in content})
     return JSONResponse(status_code=status, headers=headers, content=content)
+
+
+class _Instrument:
+    """The request metrics, the declared-size check and the answers to
+    unhandled errors. Pure ASGI, not @app.middleware("http"): that one ends
+    the body normally when the app fails after the response start, so a cut
+    export looked like a complete one."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        # bucket paths: /v1/ns/{ns}/memories/{id} -> /v1/ns/:ns/memories/:id
+        # (label cardinality guard - see _route_label)
+        route_label = _route_label(scope["path"])
+        method_label = _method_label(scope["method"])
+        cl = Headers(scope=scope).get("content-length")
+        if cl and cl.isdigit() and int(cl) > MAX_BODY_BYTES:
+            METRICS.inc("memd_oversized_requests_total", route=route_label)
+            return await _error(413, "request body too large")(scope, receive, send)
+        t0 = time.monotonic()
+        started = False
+
+        def observe():
+            METRICS.observe("memd_http_request_ms", (time.monotonic() - t0) * 1000,
+                            help="HTTP request duration (ms)", route=route_label, method=method_label)
+
+        async def send_metered(msg):
+            nonlocal started
+            if msg["type"] == "http.response.start":
+                started = True
+                observe()
+                METRICS.inc("memd_http_requests_total", route=route_label, method=method_label,
+                            status=str(msg["status"]))
+            await send(msg)
+
+        try:
+            return await self.app(scope, receive, send_metered)
+        except Exception as ex:
+            if started:
+                # The status is out. Leave the body unfinished and raise: the
+                # server then drops the connection, the one way left to tell
+                # the client that the response is not complete.
+                if not isinstance(ex, ClientDisconnect):
+                    cause = ex
+                    # starlette wraps an error that has a handler, once per layer
+                    while type(cause) is RuntimeError and cause.__cause__ is not None:
+                        cause = cause.__cause__
+                    METRICS.inc("memd_http_truncated_responses_total", route=route_label,
+                                help="responses that failed after their start")
+                    _log.error("%s %s failed mid-response: %s", method_label, route_label,
+                               type(cause).__name__)
+                raise
+            response = self._answer(ex, route_label, method_label)
+        observe()
+        await response(scope, receive, send)
+
+    @staticmethod
+    def _answer(ex: Exception, route_label: str, method_label: str) -> JSONResponse:
+        if isinstance(ex, ValueError):
+            # engine-boundary guards (size caps, bad enum-ish values) are
+            # caller errors: 400 with the guard's message
+            METRICS.inc("memd_http_errors_total", route=route_label, method=method_label, kind="value")
+            return _error(400, str(ex))
+        if isinstance(ex, sqlite3.Error):
+            # lifecycle races surface as driver errors (namespace destroyed /
+            # index closed mid-request): clean 503, no internals leaked
+            METRICS.inc("memd_http_errors_total", route=route_label, method=method_label, kind="storage")
+            return _error(503, "namespace unavailable (destroyed or rebuilding)")
+        METRICS.inc("memd_http_errors_total", route=route_label, method=method_label)
+        # sanitized 500: tracebacks go to the server log, never the client
+        _log.error("internal error on %s %s", method_label, route_label, exc_info=ex)
+        return _error(500, "internal error")
 
 
 class _Unmetered:
@@ -368,6 +489,7 @@ def create_app(
     else:
         keys_path = keys_path or os.path.join(state_dir, "keys.toml.json")
         keystore = KeyStore(keys_path, admin_key=admin_key)
+        keystore.drop_legacy_admin_records()
     limiter = RateLimiter()
     failures = FailureLimiter()
     # tenancy-level ceiling: per-KEY budgets alone let a tenant multiply its
@@ -446,6 +568,7 @@ def create_app(
             if hosted_ctx is not None:
                 hosted_ctx.close()
             engine.close()
+            close_pool.shutdown(wait=False)
             if node is not None:
                 await node.aclose()
 
@@ -458,49 +581,16 @@ def create_app(
                   docs_url="/docs" if _docs else None,
                   redoc_url="/redoc" if _docs else None,
                   openapi_url="/openapi.json" if _docs else None)
-    app.router.route_class = _UnicodeSafeRoute  # before the routes below
+    app.router.route_class = _SafeRoute  # before the routes below
     app.state.engine = engine
     app.state.keystore = keystore
     app.state.hosted = hosted_ctx
 
     from memd.metrics import METRICS
 
-    MAX_BODY_BYTES = 8 * 1024 * 1024  # request-body DoS cap
+    close_pool = ThreadPoolExecutor(CLOSE_THREADS, thread_name_prefix="memd-close")
 
-    @app.middleware("http")
-    async def instrument_requests(request: Request, call_next):
-        # bucket paths: /v1/ns/{ns}/memories/{id} -> /v1/ns/:ns/memories/:id
-        # (label cardinality guard - see _route_label)
-        route_label = _route_label(request.url.path)
-        method_label = _method_label(request.method)
-        cl = request.headers.get("content-length")
-        if cl and cl.isdigit() and int(cl) > MAX_BODY_BYTES:
-            METRICS.inc("memd_oversized_requests_total", route=route_label)
-            return _error(413, "request body too large")
-        t0 = time.monotonic()
-        try:
-            response = await call_next(request)
-        except ValueError as ex:
-            # engine-boundary guards (size caps, bad enum-ish values) are
-            # caller errors: 400 with the guard's message
-            METRICS.inc("memd_http_errors_total", route=route_label, method=method_label, kind="value")
-            return _error(400, str(ex))
-        except sqlite3.Error:
-            # lifecycle races surface as driver errors (namespace destroyed /
-            # index closed mid-request): clean 503, no internals leaked
-            METRICS.inc("memd_http_errors_total", route=route_label, method=method_label, kind="storage")
-            return _error(503, "namespace unavailable (destroyed or rebuilding)")
-        except Exception:
-            METRICS.inc("memd_http_errors_total", route=route_label, method=method_label)
-            # sanitized 500: tracebacks go to the server log, never the client
-            _log.exception("internal error on %s %s", method_label, route_label)
-            return _error(500, "internal error")
-        finally:
-            METRICS.observe("memd_http_request_ms", (time.monotonic() - t0) * 1000,
-                            help="HTTP request duration (ms)", route=route_label, method=method_label)
-        METRICS.inc("memd_http_requests_total", route=route_label, method=method_label,
-                    status=str(response.status_code))
-        return response
+    app.add_middleware(_Instrument)
 
     @app.exception_handler(NamespaceBusyError)
     async def namespace_busy_handler(request: Request, exc: NamespaceBusyError):
@@ -619,39 +709,41 @@ def create_app(
     bearer = HTTPBearer(auto_error=False)
 
     def _client_id(request: Request) -> str:
-        # Best available pre-auth identity. Direct connections: the peer IP.
-        # Behind a trusted proxy: the forwarded-for first hop is spoofable, so
-        # we use it only when a proxy header exists AND the socket peer is
-        # loopback (a deployment that terminates untrusted traffic locally).
         routed = getattr(request.state, "memd_client", None)
         if routed:
             return routed  # a cluster peer proxied it: the client it verified
-        client_host = request.client.host if request.client else "unknown"
-        fwd = request.headers.get("x-forwarded-for")
-        if fwd and client_host in ("127.0.0.1", "::1"):
-            return "fwd:" + fwd.split(",")[0].strip()
-        return client_host
+        return client_identity(request.client.host if request.client else "unknown",
+                               request.headers.get("x-forwarded-for"))
+
+    def _authenticate(request: Request, creds: HTTPAuthorizationCredentials | None,
+                      missing: str = "missing", invalid: str = "invalid") -> Principal:
+        """The key's principal, or 401 - 429 once the client's address has
+        too many failures. The key is checked FIRST: the clients behind one
+        proxy or NAT share an address, and 30 anonymous requests used to
+        lock out all of them, valid keys included. Only the operator key
+        still waits for the block to end: a person chose it, so guesses at
+        it must stay limited (a right one looks like a wrong one)."""
+        client = _client_id(request)
+        blocked = failures.blocked(client)
+        p = keystore.authenticate(creds.credentials) if creds is not None else None
+        if p is not None and not (blocked and p.operator):
+            if not blocked:  # a neighbour's success must not end the block
+                failures.record_success(client)
+            return p
+        if blocked:
+            METRICS.inc("memd_auth_failures_total", reason="throttled")
+            raise _rate_limited("too many authentication failures; retry later",
+                                failures.retry_after(client))
+        failures.record_failure(client)
+        METRICS.inc("memd_auth_failures_total", reason=missing if creds is None else invalid)
+        raise HTTPException(401, "missing bearer key" if creds is None else "invalid key")
 
     def auth(
         request: Request,
         ns: str | None = None,
         creds: HTTPAuthorizationCredentials | None = Depends(bearer),
     ) -> Principal:
-        client = _client_id(request)
-        if failures.blocked(client):
-            METRICS.inc("memd_auth_failures_total", reason="throttled")
-            raise _rate_limited("too many authentication failures; retry later",
-                                failures.retry_after(client))
-        if creds is None:
-            failures.record_failure(client)
-            METRICS.inc("memd_auth_failures_total", reason="missing")
-            raise HTTPException(401, "missing bearer key")
-        p = keystore.authenticate(creds.credentials)
-        if p is None:
-            failures.record_failure(client)
-            METRICS.inc("memd_auth_failures_total", reason="invalid")
-            raise HTTPException(401, "invalid key")
-        failures.record_success(client)
+        p = _authenticate(request, creds)
         if ns is not None and p.namespace not in ("*", ns):
             # AUTHZ, not authn: this key authenticated fine. Booking it as an
             # auth failure fed the anti-credential-stuffing limiter, whose
@@ -832,7 +924,8 @@ def create_app(
         rec_scope = got.get("scope") or {}
         if p.pinned_user and not p.scope_override and rec_scope.get("user") not in (None, p.pinned_user):
             raise HTTPException(404, "not found")
-        return got
+        # an earlier version could store a NaN, which no JSON response holds
+        return jsonsafe.finite_or_null(got)
 
     @app.delete("/v1/ns/{ns}/memories/{record_id}")
     def delete_memory(ns: str, record_id: str, hard: bool = False, p: Principal = Depends(auth)):
@@ -867,6 +960,10 @@ def create_app(
 
     @app.post("/v1/ns/{ns}/export")
     def export_ns(ns: str, p: Principal = Depends(auth)):
+        # the whole namespace, superseded records included. Refused, not
+        # filtered: a client takes an export for a complete copy
+        if p.pinned_user and not p.scope_override:
+            raise HTTPException(403, "export needs a key that is not pinned to a user")
         heavy(ns, "export", p)
         # streaming NDJSON: lines are serialized as they leave - bulk egress
         # must not buffer O(namespace) bytes in RAM
@@ -887,15 +984,23 @@ def create_app(
         return engine.stats(namespace=ns)
 
     @app.post("/v1/ns/{ns}/sessions/{session_id}/close")
-    def close_session(ns: str, session_id: str, p: Principal = Depends(auth)):
+    async def close_session(ns: str, session_id: str, p: Principal = Depends(auth)):
         # pinned keys constrain extraction to their user (blocks cross-user
         # session-id injection into the fact lane); override keys may target any
         heavy(ns, "close_session", p)
-        with bill.admit(p, ns, extract=True, session_id=session_id, user_id=p.pinned_user) as meter:
-            res = engine.close_session(session_id, user_id=p.pinned_user, namespace=ns,
-                                       extract_limit=meter.extract_limit, max_facts=meter.max_facts)
-            meter.record(extraction=res)
-        return res
+
+        def close():
+            with bill.admit(p, ns, extract=True, session_id=session_id, user_id=p.pinned_user) as meter:
+                res = engine.close_session(session_id, user_id=p.pinned_user, namespace=ns,
+                                           extract_limit=meter.extract_limit, max_facts=meter.max_facts)
+                meter.record(extraction=res)
+            return res
+
+        # On its own threads: enough closes that waited for a slow LLM took
+        # every thread of the shared pool, and no other route answered. One
+        # past the limit waits here without a thread.
+        return await asyncio.get_running_loop().run_in_executor(
+            close_pool, contextvars.copy_context().run, close)
 
     @app.post("/v1/ns/{ns}/compact")
     def compact(ns: str, force: bool = False, p: Principal = Depends(auth)):
@@ -962,7 +1067,10 @@ def create_app(
         return engine.reembed(namespace=ns)
 
     @app.get("/health")
-    def health():
+    async def health():
+        # on the event loop: a liveness check must not wait for a thread that
+        # slow requests hold. Nothing here blocks (maintenance_failing copies
+        # a dict under a short lock)
         # how many open namespaces' automatic maintenance (rotate/compaction)
         # is failing - writes succeed meanwhile. A count only: /health is
         # unauthenticated, and namespace names are tenant data
@@ -980,17 +1088,7 @@ def create_app(
         from memd.metrics import METRICS
 
         if not _os.environ.get("MEMD_METRICS_PUBLIC"):
-            client = _client_id(request)
-            if failures.blocked(client):
-                METRICS.inc("memd_auth_failures_total", reason="throttled")
-                raise _rate_limited("too many authentication failures; retry later",
-                                    failures.retry_after(client))
-            p = keystore.authenticate(creds.credentials if creds else None)
-            if p is None:
-                failures.record_failure(client)
-                METRICS.inc("memd_auth_failures_total", reason="metrics")
-                raise HTTPException(401, "missing or invalid bearer key")
-            failures.record_success(client)
+            p = _authenticate(request, creds, missing="metrics", invalid="metrics")
             bill.require_memory(p)  # hosted: operational data is `memory`-scoped
             # rendering the registry is O(series); leaving the one route
             # without a budget made it the cheapest way to burn server CPU

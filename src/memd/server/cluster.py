@@ -62,6 +62,7 @@ import time
 from dataclasses import dataclass, field
 
 from memd.metrics import METRICS
+from memd.server.auth import client_identity
 
 _log = logging.getLogger("memd.cluster")
 
@@ -418,6 +419,12 @@ def _json(status: int, detail: str, code: str, headers: list | None = None):
     return {"type": "http.response.start", "status": status, "headers": hdrs + (headers or [])}, body
 
 
+class OwnerDiedMidStream(RuntimeError):
+    """A proxied response broke after its start was sent. Raised out of the
+    app, so that the ASGI server drops the connection without the end of the
+    body and the client sees a protocol error."""
+
+
 class ClusterMiddleware:
     """Pure ASGI (not BaseHTTPMiddleware): the body is buffered once and
     replayed to the local app or a peer, and the local app's response can be
@@ -517,12 +524,9 @@ class ClusterMiddleware:
     @staticmethod
     def _client_of(scope) -> str:
         """The same pre-auth identity rule as the REST server's _client_id."""
-        client = (scope.get("client") or ("unknown", 0))[0]
-        if client in ("127.0.0.1", "::1"):
-            for k, v in scope.get("headers") or []:
-                if k == b"x-forwarded-for":
-                    return "fwd:" + v.decode("latin-1").split(",")[0].strip()
-        return client
+        fwd = next((v.decode("latin-1") for k, v in scope.get("headers") or []
+                    if k == b"x-forwarded-for"), None)
+        return client_identity((scope.get("client") or ("unknown", 0))[0], fwd)
 
     # ----------------------------------------------------------------- ASGI
 
@@ -703,8 +707,15 @@ class ClusterMiddleware:
             try:
                 async for chunk in resp.aiter_raw():
                     await send({"type": "http.response.body", "body": chunk, "more_body": True})
-            except httpx.HTTPError:
-                pass     # the owner died mid-stream: end what we have
+            except httpx.HTTPError as ex:
+                # The owner died mid-stream. The status is out, so the one
+                # way to say it is to leave the response unfinished: a normal
+                # end made a cut export look like a complete one.
+                METRICS.inc("memd_router_truncated_responses_total",
+                            help="proxied responses the owner did not finish")
+                _log.warning("node %s failed mid-response on %s %s: %s", d.node, scope["method"], ns,
+                             type(ex).__name__)
+                raise OwnerDiedMidStream(f"node {d.node} failed mid-response") from None
             await send({"type": "http.response.body", "body": b"", "more_body": False})
             return "done"
         finally:
