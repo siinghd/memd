@@ -37,14 +37,19 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from memd.storage.objectstore import make_dirs
 
 KEY_LEN = 32
 # a `local` wrapped data key: 12-byte nonce || AES-GCM(32-byte key) || 16-byte tag
 _WRAPPED_KEY_LEN = 12 + KEY_LEN + 16
+# the shortest envelope ciphertext: a 12-byte nonce and a 16-byte AES-GCM tag
+_SEALED_MIN = 12 + 16
 # how long a key file read keeps retrying one that is still being written
 _SECRET_SETTLE_S = 1.0
 _log = logging.getLogger(__name__)
@@ -475,6 +480,14 @@ class KeyEnvelope:
                 "key: the key is not the one it was written with (lost, replaced, restored from "
                 "another deployment) or the ciphertext is damaged") from None
 
+    def peek(self, namespace: str, blob: bytes) -> bytes:
+        """The first two bytes that `blob`, or a prefix of it, decrypts to -
+        NOT authenticated: only good to reject what is no ciphertext of ours
+        without reading all of it (find_frame). AES-GCM is AES-CTR from
+        counter block 2 on."""
+        start = Cipher(algorithms.AES(self.data_key(namespace)), modes.CTR(blob[:12] + b"\0\0\0\2"))
+        return start.decryptor().update(blob[12:14])
+
     def read_view(self, store: Any = None, **timeouts) -> "KeyEnvelope":
         """This envelope for a read replica: one that reads
         `store` (a view of the object store with short timeouts) and calls
@@ -501,6 +514,34 @@ class KeyEnvelope:
         that unwraps fine but is not this data's (another deployment's
         wrapped key object restored over this one's)."""
         return hmac.new(self.data_key(namespace), _KEY_CHECK_LABEL, hashlib.sha256).hexdigest()[:32]
+
+
+def find_frame(data: bytes, start: int, envelope: "KeyEnvelope | None", namespace: str,
+               read: Callable[[bytes], Any]) -> tuple[int, int, Any] | None:
+    """The first `[4-byte length][blob]` frame at or behind `start` of a log
+    whose framing is lost -> (its offset, its end, what `read` made of the
+    blob); None when `read` accepts none.
+
+    Every offset can start one. In a ciphertext many look like a length that
+    fits, and to authenticate each such candidate costs its whole length:
+    the open of an 8 MB log took 24 s. Every payload in a memd log is a JSON
+    object, so two decrypted bytes reject nearly all of them, and the search
+    is O(len(data))."""
+    n = len(data)
+    sealed = envelope is not None and envelope.enabled
+    # (the first byte of a length that fits; four zeros are no length)
+    first = re.compile(b"(?!\\0\\0\\0\\0)[\\x00-\\x%02x]" % min(max(n - start, 0) >> 24, 255), re.S)
+    for m in first.finditer(data, start):
+        at = m.start() + 4
+        end = at + int.from_bytes(data[at - 4 : at], "big")
+        if at >= n or end > n:
+            continue
+        if data[at] == 0x7B or (sealed and end - at >= _SEALED_MIN
+                                and envelope.peek(namespace, data[at : at + 14]) == b'{"'):
+            got = read(data[at:end])
+            if got is not None:
+                return at - 4, end, got
+    return None
 
 
 class LocalKeyEnvelope(KeyEnvelope):
@@ -622,7 +663,9 @@ class LocalKeyEnvelope(KeyEnvelope):
         place, which does not replace an existing file: it is never
         visible without all of its bytes."""
         d = os.path.dirname(path) or "."
-        os.makedirs(d, exist_ok=True)
+        # (with their parents' entries fsynced: a power cut that took the new
+        # keys directory took every key in it, and all data written under them)
+        make_dirs(d)
         tmp = f"{path}.tmp-{secrets.token_hex(6)}"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:

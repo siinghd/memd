@@ -72,7 +72,7 @@ from memd.storage.engine import (
     StorageEngine,
     refuse_after_fork,
 )
-from memd.storage.objectstore import LocalObjectStore, ReadOnlyError, count_io
+from memd.storage.objectstore import LocalObjectStore, ReadOnlyError, count_io, make_dirs
 
 _log = logging.getLogger(__name__)
 
@@ -1051,7 +1051,7 @@ class Memory:
                        or os.path.join(".memd-local", bucket, s3_prefix or "_"))
         read_only = bool(read_only or cfg.get("read_only"))
         self.read_only = read_only
-        os.makedirs(path, exist_ok=True)
+        make_dirs(path)   # (its own entry in the parent directory is durable, too)
         remote = store is not None
         if store is None:
             store = LocalObjectStore(os.path.join(path, "store"))

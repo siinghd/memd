@@ -48,7 +48,13 @@ Correctness model - FTS5 stays the synchronous source of truth:
     (a 60-row `rowid IN` bm25) against 0.6 ms for the window itself.
   - open: a missing, corrupt, foreign (different SQLite file or an older
     STATE_VERSION) or uncleanly closed index is rebuilt in the background;
-    until it has caught up the lane is served by FTS5.
+    until it has caught up the lane is served by FTS5. "Clean" ties three
+    things to one close: the state file names a digest of tantivy's
+    meta.json (the commit), and a random token that SQLite holds too, until
+    its next open takes it away before any row changes. A power cut can keep
+    one of the files and lose the others, none of which is fsynced here:
+    whatever does not match is rebuilt. (With a clean flag alone, a newer
+    state beside an older commit hid the records in between for good.)
   - failures: an error that means the index is damaged (I/O, missing or
     corrupt files, a tantivy panic) schedules a rebuild into a fresh
     directory; any other error only sends that query (or delays that batch)
@@ -75,11 +81,13 @@ such rows send the query to FTS5.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import logging
 import os
 import shutil
+import sqlite3
 import threading
 import time
 import uuid
@@ -342,16 +350,20 @@ class TantivyLexical:
             rebuild_why = "missing"
         elif state.get("version") != STATE_VERSION or state.get("uid") != self._uid:
             rebuild_why = "foreign"
-        elif not state.get("clean"):
+        elif not (state.get("clean") and state.get("token") and state["token"] == index.lex_clean):
             rebuild_why = "unclean"
         self._index = None
         if rebuild_why is None:
             try:
+                commit = self._commit_digest()
                 self._index = self._open_index(reuse=True)
                 self._index.reload()
                 self._searcher = self._index.searcher()
-                self._w = int(state.get("watermark", 0))
-                self._ready = True
+                if state.get("commit") != commit:
+                    rebuild_why = "unclean"   # it reads, but is another commit
+                else:
+                    self._w = int(state.get("watermark", 0))
+                    self._ready = True
             except Exception as e:  # noqa: BLE001 - corrupt index: rebuild
                 rebuild_why = "corrupt"
                 _log.warning("memd: tantivy index for %r unreadable (%s); rebuilding", self.ns,
@@ -396,14 +408,28 @@ class TantivyLexical:
         except (OSError, ValueError):
             return None
 
+    def _commit_digest(self) -> str | None:
+        """Which commit the directory holds: tantivy writes meta.json last,
+        after it fsynced the segments that it names."""
+        try:
+            with open(os.path.join(self.path, "meta.json"), "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            return None
+
     def _write_state(self, *, clean: bool) -> None:
         tmp = os.path.join(self.path, STATE_FILE + ".tmp")
         try:
             with open(tmp, "w") as f:
-                json.dump({"version": STATE_VERSION, "uid": self._uid,
-                           "watermark": self._w, "clean": bool(clean)}, f)
+                st = {"version": STATE_VERSION, "uid": self._uid,
+                      "watermark": self._w, "clean": bool(clean)}
+                if clean:
+                    st |= {"token": uuid.uuid4().hex, "commit": self._commit_digest()}
+                json.dump(st, f)
             os.replace(tmp, os.path.join(self.path, STATE_FILE))
-        except OSError:
+            if clean:
+                self.index.set_meta("lex_clean", st["token"])
+        except (OSError, sqlite3.Error):
             pass  # no state = rebuild on the next open, which is always correct
 
     # ------------------------------------------------------------ hooks

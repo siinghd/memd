@@ -125,8 +125,9 @@ probe, the build fails.
     or if nothing encrypted exists yet. A complete WAL (write-ahead log) or
     ops frame can fail to read: it does not decrypt, or it does not parse.
     memd never cuts off or folds away such a frame. This is true under any
-    key, with encryption on or off. Only a frame cut short by its length
-    prefix is a torn tail.
+    key, with encryption on or off. A frame cut short by its length
+    prefix is a torn tail. In a local log file, a write that a power cut tore
+    is one too (refer to "What a power cut can do").
 
     Under the proven key, reads skip a damaged segment, but memd keeps it on
     disk. The deletes that a compaction could not apply to it wait
@@ -219,8 +220,9 @@ probe, the build fails.
     A remote provider resolves the key when the namespace opens. It refuses
     to mint a key for a namespace that already has a manifest. (Use
     `MEMD_KEYS_ALLOW_MINT_EXISTING=1` only for a namespace that memd never
-    encrypted.) If a log frame is complete but does not read, memd never
-    truncates it as a "torn tail". It refuses the open instead.
+    encrypted.) If a log frame is complete but does not read, memd refuses the
+    open. It does not truncate the frame as a "torn tail". The one exception
+    is a write that a power cut tore (refer to "What a power cut can do").
 
 - **Plaintext data keys are in node memory** while a namespace is open (this
   is necessary for encryption). An LRU (least recently used) cache holds
@@ -639,6 +641,51 @@ memd acknowledges a write only after an fsync of the log succeeds:
   If the commit at a close fails, `close()` raises the error after it
   releases the namespace. You lose no acknowledged write, because the next
   open reads the log.
+
+### What a power cut can do
+
+A power cut keeps only what an fsync covered. The file can end before the
+other bytes. It can also have its full length, with zeros in the disk sectors
+that did not get to the disk. An open of a local namespace removes such
+an unacknowledged write from the end of the WAL and the ops log. memd does the
+same for the audit ledger before the next entry. It rebuilds a local index
+(SQLite or tantivy) that is damaged or older than the data.
+
+If a later frame shows that an fsync covered the zeros, they are damage and
+not an unacknowledged write. Then memd refuses the open (refer to "Recovering
+from an unreadable log frame"). In the audit ledger, such damage stays and
+`verify()` reports it.
+
+At the end of a log, memd cannot know the difference. This applies to all
+the frames of the last group commit, because one fsync covers them. With many
+concurrent writers, they can be many acknowledged writes. If the disk loses
+one sector there after the fsync, memd removes the frame with the zeros and
+all the frames behind it. It writes a warning with the number of bytes and of
+complete frames that it removes, and counts it (`memd_wal_torn_writes_total`).
+If that number is not 0, look for damage of the disk.
+
+*What the tests prove.* `tests/test_power_loss.py` records each file system
+call of a workload, with and without encryption. This includes the calls of
+SQLite and, if you installed it, of tantivy. The test builds the disk states
+that a power cut permits at many moments of the workload. memd must open on
+each state and serve each acknowledged write, and search must find it. No
+acknowledged delete or supersede can come back, and no unacknowledged delete
+of many records can be there in part. The audit chain must verify, and new
+writes must survive a second open. The test also removes single fsyncs from
+memd and makes sure that it finds the loss.
+
+*What the tests do not prove.*
+
+- The test uses a model of a disk, not a real power cut. It takes a sample of
+  the possible states, not all of them.
+- In the model, an fsync is true. If a drive or a hypervisor reports a flush
+  that it did not do, you can lose acknowledged writes.
+- In the model, a disk writes a sector of 512 bytes fully or not at all.
+  Bytes that an fsync covered do not change later.
+- An unacknowledged `remember` or hard delete can be two log writes. A power
+  cut, or a kill of the process, can keep only the first.
+- The test does not include the S3 backend, read replicas and the usearch
+  sidecar.
 
 ## Hardening checklist for a real deployment
 

@@ -294,6 +294,16 @@ class NamespaceIndex:
         # what this open removed: [(record id, column)] (_drop_bad_times).
         # The store that opened the index reports it
         self.left_out: list[tuple[str, str]] = []
+        # what a clean close of the tantivy index left here (see
+        # tantivy_lexical, "open"). Taken away before any row can change: a
+        # file that still has it is as that close left it
+        self.lex_clean: str | None = None
+        if self._con.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone():
+            row = self._con.execute("SELECT v FROM meta WHERE k='lex_clean'").fetchone()
+            if row is not None:
+                self.lex_clean = str(row[0])
+                self._con.execute("DELETE FROM meta WHERE k='lex_clean'")
+                self._con.commit()
         self._migrate()
         # rowids are never reused (see _note_rowid_hwm): the highest rowid
         # ever handed out, and whether MAX(rowid) may have fallen below it
@@ -775,6 +785,38 @@ class NamespaceIndex:
             self._con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (k, v))
             self._con.commit()
 
+    def mark_applied(self, seq: int) -> None:
+        """Stamp the watermark: every event up to `seq` is in this file (and
+        durable in the log) - with the highest rowid so far, in the same
+        transaction. A row above that mark is newer than the watermark. The
+        mark names the watermark it belongs to: an older build moves
+        applied_seq alone, and its rows are above a mark that is not theirs."""
+        with self._lock:
+            top = self._con.execute("SELECT MAX(rowid) FROM records").fetchone()[0] or 0
+            self._con.executemany("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", [
+                ("applied_seq", str(int(seq))), ("applied_rowid", f"{int(seq)}:{max(int(top), self._rowid_hwm)}")])
+            self._con.commit()
+
+    def drop_unlogged(self, durable: set[str]) -> list[str]:
+        """Remove the rows newer than the watermark whose ids are not in
+        `durable`, and return their ids. They are not remembered as hard
+        deleted (known_ids): the write that is retried must be written."""
+        with self._lock:
+            meta = dict(self._con.execute(
+                "SELECT k, v FROM meta WHERE k IN ('applied_seq','applied_rowid')").fetchall())
+            seq, _, top = str(meta.get("applied_rowid", "")).partition(":")
+            if not top or seq != meta.get("applied_seq"):
+                return []   # stamped by an older build
+            gone = [r[0] for r in self._con.execute(
+                "SELECT id FROM records WHERE rowid > ? ORDER BY rowid", (int(top),))
+                if r[0] not in durable]
+            for rid in gone:
+                self.hard_delete(rid)
+            if gone:
+                self._con.executemany("DELETE FROM hard_deleted WHERE id=?", [(rid,) for rid in gone])
+                self._con.commit()
+            return gone
+
     def get_meta(self, k: str) -> str | None:
         with self._lock:
             row = self._con.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
@@ -1149,7 +1191,7 @@ class NamespaceIndex:
                     c.execute("VACUUM")
                     # it may renumber the rowids these marks compare with;
                     # without its mark a closed session's taint applies again
-                    c.execute("DELETE FROM meta WHERE k LIKE 'session_closed:%'")
+                    c.execute("DELETE FROM meta WHERE k LIKE 'session_closed:%' OR k='applied_rowid'")
                     c.commit()
                 else:
                     c.execute("PRAGMA incremental_vacuum").fetchall()
