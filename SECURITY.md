@@ -50,6 +50,10 @@ probe, the build fails.
     call. That directory already holds the data and, with the `local`
     provider, its keys. Instead of the file, the secret can be
     `MEMD_FORWARD_SECRET`. Then you must protect it like `MEMD_CLUSTER_SECRET`.
+    memd creates the file whole, under the lock file `forward.secret.lock`.
+    If a crash or a power cut left the file with no secret in it, the next
+    open replaces it. If the file system has no hard links and no file
+    locks, memd creates no secret, and forwarding is off.
 
     memd does not follow a symbolic link when it opens the file. It uses the
     file only if it is a regular file of the process's own user, with mode

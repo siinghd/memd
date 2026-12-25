@@ -38,6 +38,8 @@ call.
 """
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -59,6 +61,7 @@ from dataclasses import dataclass
 
 from memd.metrics import METRICS
 from memd.storage.engine import NamespaceBusyError, NamespaceClosedError, owner_lock_path, read_owner_lock
+from memd.storage.objectstore import sync_dir
 
 _log = logging.getLogger(__name__)
 
@@ -224,53 +227,122 @@ def _read_secret(path: str) -> bytes | None:
         os.close(fd)
 
 
+# how long a file with no secret in it is taken for one that a 0.5.2 process
+# is writing (it creates the file first), and how long an open waits for
+# another process that creates the secret
+SECRET_SETTLE_S = 2.0
+SECRET_LOCK_WAIT_S = 30.0
+
+
+def _secret_in(raw: bytes | None) -> str | None:
+    """The secret in what _read_secret read, or None. A file that a power
+    cut kept from being written can be empty, short, or all zero bytes."""
+    if raw is None or len(raw) < 32 or b"\0" in raw:
+        return None
+    return raw.decode("ascii", errors="replace")
+
+
 def load_secret(cfg: ForwardConfig, data_dir: str) -> str:
     """The forwarding secret: the configured one, else `<data_dir>/
     forward.secret` - created on first use (mode 0600), so every process of
     the user that can read the data directory shares it. ForwardSecretError
-    when the file is not one to trust (see _read_secret)."""
+    when the file is not one to trust (see _read_secret), another OSError
+    when it cannot be created: forwarding is off then."""
     if cfg.secret:
         return cfg.secret
     path = os.path.join(data_dir, SECRET_FILE)
-    for _ in range(100):
-        got = _read_secret(path)
-        if got is not None:
-            if len(got) >= 32:
-                return got.decode("ascii", errors="replace")
-            time.sleep(0.02)      # being written by the process creating it
-            continue
-        # created whole or not at all: written to a temp file, then linked
-        # into place - which fails if another process got there first
-        tmp = f"{path}.{os.getpid()}-{secrets.token_hex(4)}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    return _secret_in(_read_secret(path)) or _create_secret(path)
+
+
+@contextlib.contextmanager
+def _creation_lock(path: str):
+    """One process at a time creates the secret. Yields False where files
+    cannot be locked. The lock file stays: removing it would let two
+    processes hold a lock of the same name."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        yield _flock_within(fd, path, SECRET_LOCK_WAIT_S)
+    finally:
+        os.close(fd)
+
+
+def _flock_within(fd: int, path: str, wait_s: float) -> bool:
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - non-POSIX
+        return False
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"another process has held {path} for {wait_s:.0f} s") from None
+            time.sleep(0.02)
+        except OSError:
+            return False
+
+
+def _create_secret(path: str) -> str:
+    """Create the secret file, or replace one with no secret in it (a crash
+    or a power cut left it), and return what the file holds then.
+
+    The file always appears whole: written and fsynced under a temporary
+    name, then given its name. A hard link does that without replacing a file
+    that is there. Without hard links it is a rename, which replaces: that is
+    safe because every process does all of this under one lock, looks at the
+    file again just before, and never uses a secret that it did not read from
+    the file. (0.5.2 does not take the lock. It is given SECRET_SETTLE_S to
+    write the file that it created.)"""
+    with _creation_lock(path + ".lock") as locked:
+        settled = time.monotonic() + SECRET_SETTLE_S
+        while True:
+            raw = _read_secret(path)
+            got = _secret_in(raw)
+            if got is not None:
+                return got
+            if raw is not None and time.monotonic() < settled:
+                time.sleep(0.02)
+                continue
+            if raw is not None and not locked:
+                raise OSError(errno.ENOLCK, "it holds no secret (a crash interrupted its creation), "
+                              "and it cannot be replaced safely where files cannot be locked: "
+                              "delete it while no memd process runs", path)
+            _put_secret(path, damaged=raw is not None, locked=locked)
+
+
+def _put_secret(path: str, *, damaged: bool, locked: bool) -> None:
+    """(_create_secret) One attempt to put a new secret at `path`; the caller
+    reads what is there after it."""
+    tmp = f"{path}.{os.getpid()}-{secrets.token_hex(4)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
         try:
             os.write(fd, secrets.token_hex(32).encode())
             os.fsync(fd)
         finally:
             os.close(fd)
-        try:
-            os.link(tmp, path)
-        except FileExistsError:
-            pass
-        except OSError:
-            # no hard links here: an exclusive create (a reader may see it
-            # empty for a moment - the loop above waits for that)
+        if not damaged:
             try:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                             | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                try:
-                    os.write(fd, secrets.token_hex(32).encode())
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
+                os.link(tmp, path)
+                return
             except FileExistsError:
-                pass
-        finally:
-            try:
-                os.unlink(tmp)
+                return
             except OSError:
-                pass
-    raise RuntimeError(f"could not read or create the forwarding secret {path}")
+                if not locked:
+                    raise
+        now = _read_secret(path)
+        if _secret_in(now) is not None or (now is not None) != damaged:
+            return   # a 0.5.2 process was here in the meantime
+        if damaged:
+            _log.warning("memd: the forwarding secret %s held no secret (a crash or a power cut "
+                         "interrupted its creation): a new one replaces it", path)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        sync_dir(os.path.dirname(path))
 
 
 # ---------------------------------------------------------------- holders
