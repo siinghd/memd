@@ -57,6 +57,10 @@ def sessions(mem, *turns: str) -> list[dict]:
     ("Never run migrations on prod by hand.", "policy: never run migrations on prod by hand"),
     ("Please never push to main", "policy: never push to main"),
     ("Let's always squash commits.", "policy: always squash commits"),
+    ("We should never deploy on Fridays.", "policy: never deploy on Fridays"),
+    ("Make sure to always run the tests.", "policy: always run the tests"),
+    ("We agreed: never deploy on Fridays.", "policy: never deploy on Fridays"),
+    ("**Never deploy on Fridays**, please", "policy: never deploy on Fridays**"),
 ])
 def test_a_policy_keeps_its_polarity(text, fact):
     assert contents(text) == [fact]
@@ -71,6 +75,13 @@ def test_a_policy_keeps_its_polarity(text, fact):
     "The build is never green.",
     "It always crashes on start.",
     "Never mind.",
+    "Tests never pass on CI.",
+    "Users always complain about latency.",
+    "I always forget my keys.",
+    "You can always call me Anna.",
+    "The build should never fail.",
+    "We never used Jenkins for CI.",
+    "I don't think we should always deploy on Fridays.",
 ])
 def test_a_remark_with_always_or_never_is_not_a_policy(text):
     assert not [c for c in contents(text) if c.startswith("policy")]
@@ -92,6 +103,17 @@ def test_a_remark_with_always_or_never_is_not_a_policy(text):
     "I work for a bank.",
     "My employer is not Initech.",
     "My employer is no longer Initech.",
+    "I was recently working at Initech.",
+    "I am not working at Initech.",
+    "I will be working at Initech.",
+    "I do not think I work at Initech.",
+    "I never said that I work at Initech.",
+    "If I work at Initech I will move.",
+    "On Fridays I work at home.",
+    "I work at night.",
+    "I work at 9am.",
+    "I work for free.",
+    "I work for myself.",
 ])
 def test_no_employer_from_a_negated_past_or_wished_job(text):
     assert keyed("user.employer", text) == []
@@ -105,6 +127,11 @@ def test_no_employer_from_a_negated_past_or_wished_job(text):
     "I have been working at Globex since May.",
     "I don't work at Initech, I work at Globex.",
     "My employer is Globex.",
+    "My employer is now Globex.",
+    "I am working at Globex.",
+    "I am currently working for Globex.",
+    "I'm working at Globex.",
+    "I've been working at Globex since May.",
 ])
 def test_a_current_job_is_still_extracted(text):
     assert keyed("user.employer", text) == ["u1 works at Globex"]
@@ -115,9 +142,24 @@ def test_a_current_job_is_still_extracted(text):
     ("user.timezone", "My timezone is not UTC."),
     ("team.deploy_cmd", "The deploy command is no longer make ship."),
     ("repo.build_cmd", "The build command is not make."),
+    ("team.deploy_cmd", "We deploy with Docker no more."),
+    ("user.editor", "My editor is now."),
 ])
 def test_a_negated_value_is_not_a_value(key, text):
     assert keyed(key, text) == []
+
+
+@pytest.mark.parametrize("text, fact", [
+    ("My editor is now Emacs.", "u1's editor is Emacs"),
+    ("My timezone is now Europe/Berlin", "u1's timezone is Europe/Berlin"),
+    ("My email is now a@b.co", "u1's email is a@b.co"),
+    ("The test command is now pytest -q", "the test command is pytest -q"),
+    ("I now live in Oslo.", "u1 lives in Oslo"),
+    ("I live in Oslo now.", "u1 lives in Oslo"),
+    ("The build command is just build", "the build command is just build"),
+])
+def test_an_adverb_is_not_part_of_the_value(text, fact):
+    assert contents(text) == [fact]
 
 
 # -- names -------------------------------------------------------------------
@@ -197,6 +239,24 @@ def test_tools_for_different_purposes_have_their_own_keys():
     assert a.content == "u1 uses Swift for the mobile app"
 
 
+@pytest.mark.parametrize("update", [
+    "We use GitHub Actions for CI now.", "We now use GitHub Actions for CI.", "We use GitHub Actions now for CI.",
+    "We use GitHub Actions for CI these days.", "We use GitHub Actions for CI instead of Jenkins.",
+    "From today we use GitHub Actions for CI from now on.",
+])
+def test_an_updated_tool_replaces_the_old_one(mem, update):
+    _, second = sessions(mem, "We use Jenkins for CI.", update)
+    assert second["superseded"] == 1
+    facts = [i.content for i in mem.search("CI", user_id="u1", kinds=["fact"]).items]
+    assert facts == ["u1 uses GitHub Actions for CI"]
+
+
+@pytest.mark.parametrize("text", ["We use it for CI.", "We use this to track bugs.", "We use Jenkins for now.",
+                                  "If we use Jenkins for CI, it breaks."])
+def test_no_tool_without_a_name_and_a_purpose(text):
+    assert contents(text) == []
+
+
 def test_a_dot_inside_a_value_does_not_cut_it():
     assert contents("The build command is python3.12 build.py.") == ["the build command is python3.12 build.py"]
     assert contents("We deploy with ./ship.sh, always from main.")[0] == "the team deploys with ./ship.sh"
@@ -214,6 +274,15 @@ def test_a_long_turn_is_read_in_linear_time(unit):
     text = "we use " + unit * (200_000 // len(unit)) + "\nend"
     t0 = time.process_time()
     extract(text)
+    assert time.process_time() - t0 < 5
+
+
+@pytest.mark.parametrize("start", ["we use", "we use a", "we use a for", "I prefer", "I live in", "always", "I", "I work",
+                                   "the build command is", "my name is", "call me"])
+@pytest.mark.parametrize("gap", [" ", "\t", "\xa0", "\n", " \n", "\r"])
+def test_a_long_gap_is_read_in_linear_time(start, gap):
+    t0 = time.process_time()
+    extract(start + gap * 100_000 + "x.")
     assert time.process_time() - t0 < 5
 
 

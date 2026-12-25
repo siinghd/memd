@@ -127,14 +127,25 @@ def _value_slug(s: str, max_len: int) -> str:
     return f"{full[:max_len]}_{hashlib.sha256(full.encode()).hexdigest()[:8]}"
 
 
-_TEXT = r".{1,400}?"  # bounded: a pattern stays linear in the length of a turn
+def _flat(text: str) -> str:
+    """`text` with each run of whitespace as one space, or one line break. A
+    run that several parts of a pattern can match ("\\s+.{1,100}?\\s+") took
+    quadratic time: 10 s for a turn of 2 KB."""
+    return re.sub(r"\s+", lambda m: "\n" if "\n" in m.group() else " ", text.strip())
+
+
+# The patterns read _flat text and the length of each value is bounded, so
+# their time is linear in the length of a turn.
+_TEXT = r".{1,400}?"
 # the end of a value: punctuation only before a space, so that "python3.12"
 # and "./ship.sh" are not cut at their dot
 _END = r"(?:[.,;!](?=[\s\"'`)\]]|$)|$)"
+# "my editor is now Emacs": the adverb is not the value
+_NOW = r"(?:(?:now|currently|still)\s+)?"
 # the words that may stand between "I" and "work": all others ("not", "no
 # longer", "used to", "would love to") make it no statement of a current job
 _AT_WORK = (r"(?:(?:now|currently|presently|still|just|recently|also|actually|really|mainly|mostly|"
-            r"do|have been|(?:started|began)(?: to)?)\s+){0,3}?")
+            r"do|(?:have )?been|(?:started|began)(?: to)?)\s+){0,3}?")
 _NAME = r"[A-Z][\w'-]*"
 # capitalised words after "call me" / "my name is" that are not a name
 _NOT_A_NAME = frozenset("""
@@ -144,15 +155,38 @@ _NOT_A_NAME = frozenset("""
 """.split())
 # a value that starts with one of these is no value ("my editor is not vim",
 # "I work for a bank", "I moved to the new office")
-_NEGATIONS = frozenset("not no never none neither".split())
+_NEGATIONS = frozenset("not no never none neither now currently still".split())
 _DETERMINERS = frozenset("a an the my your his her its our their this that these those".split())
+# "I work at home", "at night", "for free", "for myself": no employer
+_NOT_AN_EMPLOYER = frozenset("""
+    home work school night nights noon midnight dawn weekends times first last least most all once both
+    free fun money cash peanuts myself himself herself ourselves me us you him them it people clients customers
+    different several many some two three various multiple hours days weeks months years
+""".split())
+_CLOCK_TIME = re.compile(r"\d+(?:am|pm)?", re.I)
+_PRONOUNS = frozenset("it this that them these those".split())
+# "... for CI now" states the same purpose as "... for CI": with the adverb in
+# the key, the update did not replace the old tool
+_QUALIFIER = re.compile(
+    r"(?:^|[ ,]+)(?:(?:right )?now|currently|nowadays|today|these days|from now on|going forward|"
+    r"at (?:the moment|present)|instead(?: of .+)?|rather than .+)$", re.I)
+_ENDED = re.compile(r"\b(?:no (?:more|longer)|any ?more)$", re.I)
 _NOT = r"\b(?:not|never|cannot|dont|doesnt|didnt)|n['’]t"
 _NEGATED_BEFORE = re.compile(rf"(?:{_NOT})\s+(?:\w+\s+)?$", re.I)
-# "always"/"never" after these words is a remark, not a rule: "not always",
-# "I have never been", "it always crashes" (but "let's always ...")
-_REMARK_BEFORE = re.compile(
-    rf"(?:{_NOT}|(?<!\blet)['’](?:ve|s|re|m)|\b(?:almost|nearly|hardly|have|has|had|am|is|are|was|were|be|been|"
-    r"it|he|she|they|who|which|that))\s+$", re.I)
+# "I do not think I work at X", "if we use X for Y": not stated as true
+_DOUBT_BEFORE = re.compile(
+    rf"(?:(?:{_NOT})\s+(?:\w+\s+)?(?:think|believe|say|said|claim|mean)(?:\s+that)?|"
+    r"\b(?:if|unless|whether|wish|imagine|suppose|pretend))(?:\s+\w+){0,2}\s+$", re.I)
+# "always"/"never" is a rule at the start of a clause and after these words.
+# After another word it is a remark: "tests never pass on CI", "I always
+# forget my keys", "you can always call me"
+_RULE_BEFORE = re.compile(
+    r"(?:^|\n|[^\w\s'’]\s*|['’]|\b(?:please|let['’]?s|so|then|also|"
+    r"we(?:\s+(?:should|must|shall|will|(?:need|have)\s+to))?|you\s+(?:should|must|(?:need|have)\s+to)|"
+    r"(?:remember|sure|want\s+you)\s+to)\s+)$", re.I)
+# "we never used Jenkins", "we never had one": the past, not a rule
+_PAST = re.compile(r"(?:have|had|been|was|were|got|did|went|saw|said|made|found|knew|thought|heard|"
+                   r"(?!embed\b|shed\b)\w*[^\We]ed)\b", re.I)
 
 # the clause of a match is a question: "do I work at Initech?" states nothing
 _QUESTION = re.compile(r"(?:[^.,;!?\n]|[.,;!?](?!\s|$)){0,400}\?(?:\s|$)")
@@ -175,27 +209,28 @@ class HeuristicExtractor(Extractor):
         (re.compile(rf"\b(?i:my name is)[ \t]+({_NAME}(?:[ \t](?!I\b){_NAME})?)"), "user.name"),
         (re.compile(rf"\b(?i:call me|i(?:['’]m| am) called)[ \t]+({_NAME})"), "user.name"),
         # employment
-        (re.compile(rf"\bi\s+{_AT_WORK}work(?:ing)?\s+(?:at|for)\s+([A-Za-z0-9&.-]+)", re.I), "user.employer"),
-        (re.compile(r"\bmy employer is\s+([A-Za-z0-9&.-]+)", re.I), "user.employer"),
+        (re.compile(rf"\bi(?:\s+am|['’](?:m|ve))?\s+{_AT_WORK}work(?:ing)?\s+(?:at|for)\s+([A-Za-z0-9&.-]+)",
+                    re.I), "user.employer"),
+        (re.compile(rf"\bmy employer is\s+{_NOW}([A-Za-z0-9&.-]+)", re.I), "user.employer"),
         # location
-        (re.compile(rf"\bi\s+(?:live|moved|relocated)\s+(?:to|in)\s+([A-Za-z .'-]{{1,100}}?){_END}", re.I), "user.city"),
+        (re.compile(rf"\bi\s+{_NOW}(?:live|moved|relocated)\s+(?:to|in)\s+([A-Za-z .'-]{{1,100}}?){_END}", re.I), "user.city"),
         # deployment / tooling
         (re.compile(rf"\bwe\s+(?:deploy|ship|release)\s+(?:with|using|via)\s+({_TEXT}){_END}", re.I), "team.deploy_cmd"),
-        (re.compile(rf"\bthe\s+(?:deploy|deployment)\s+command\s+is\s+({_TEXT}){_END}", re.I), "team.deploy_cmd"),
-        (re.compile(rf"\bthe\s+(build|test|run)\s+command\s+is\s+({_TEXT}){_END}", re.I), "repo."),
+        (re.compile(rf"\bthe\s+(?:deploy|deployment)\s+command\s+is\s+{_NOW}({_TEXT}){_END}", re.I), "team.deploy_cmd"),
+        (re.compile(rf"\bthe\s+(build|test|run)\s+command\s+is\s+{_NOW}({_TEXT}){_END}", re.I), "repo."),
         # editors
-        (re.compile(r"\bmy editor is\s+([\w.-]+)", re.I), "user.editor"),
+        (re.compile(rf"\bmy editor is\s+{_NOW}([\w.-]+)", re.I), "user.editor"),
         (re.compile(r"\b(?:i|we)\s+(?:switched|moved)\s+(?:my |our )?editor\s+to\s+([\w.-]+)", re.I), "user.editor"),
-        (re.compile(r"\bi\s+use\s+([\w.-]+)\s+as\s+my\s+editor", re.I), "user.editor"),
+        (re.compile(rf"\bi\s+{_NOW}use\s+([\w.-]+)\s+as\s+my\s+editor", re.I), "user.editor"),
         # preferences
-        (re.compile(rf"\bwe\s+use\s+(.{{1,100}}?)\s+(?:for|to)\s+(.{{1,200}}?){_END}", re.I), "tool."),
+        (re.compile(rf"\bwe\s+{_NOW}use\s+(?!(?:for|to)\b)(.{{1,100}}?)\s+(?:for|to)\s+(.{{1,200}}?){_END}", re.I), "tool."),
         (re.compile(rf"\b(?:i|we)\s+(?:prefer|like)\s+({_TEXT}){_END}", re.I), "user.pref."),
         (re.compile(rf"\b(?:i|we)\s+(?:hate|dislike|avoid|don['’]t like|do not like)\s+({_TEXT}){_END}", re.I),
          "user.avoid."),
         (re.compile(rf"\b(always|never)\s+(?!mind\b)([a-z].{{0,400}}?){_END}", re.I), "policy."),
         # contact / environment
-        (re.compile(r"\bmy\s+(?:email|e-mail)\s+is\s+(\S+@\S+)", re.I), "user.email"),
-        (re.compile(r"\bmy\s+(?:timezone|tz)\s+is\s+([\w/+_-]+)", re.I), "user.timezone"),
+        (re.compile(rf"\bmy\s+(?:email|e-mail)\s+is\s+{_NOW}(\S+@\S+)", re.I), "user.email"),
+        (re.compile(rf"\bmy\s+(?:timezone|tz)\s+is\s+{_NOW}([\w/+_-]+)", re.I), "user.timezone"),
         (re.compile(r"\bi\s+use\s+(?:a\s+)?([\w-]+)\s+(?:laptop|machine|computer)", re.I), "user.machine"),
     ]
 
@@ -205,7 +240,7 @@ class HeuristicExtractor(Extractor):
         # third-person statements about the person, not opaque user ids
         name_map = self._batch_names(records)
         for rec in records:
-            text = rec.content.strip()
+            text = _flat(rec.content)
             if not text or rec.kind not in ("raw_event", "procedure"):
                 continue
             subject_id = rec.scope.user or rec.scope.agent or rec.scope.org or "the user"
@@ -229,37 +264,52 @@ class HeuristicExtractor(Extractor):
         out = []
         for f in facts:
             slot = (scopes[f.lineage[0]], tuple(f.entity_keys))
-            if latest.get(slot) == f.content.lower():
+            if latest.get(slot) == f.content:
                 continue
-            latest[slot] = f.content.lower()
+            latest[slot] = f.content
             out.append(f)
         return out
 
     @staticmethod
-    def _first_statement(pat: re.Pattern, key: str, text: str) -> list[str] | None:
+    def _without_qualifier(value: str) -> str:
+        while (m := _QUALIFIER.search(value)) is not None:
+            value = value[:m.start()]
+        return value
+
+    @classmethod
+    def _first_statement(cls, pat: re.Pattern, key: str, text: str) -> list[str] | None:
         """The groups of the first match in `text` that states a fact. A
         match that a word around it turns into another meaning is skipped:
         no fact is better than a wrong one, which would supersede the right
         one (the raw turn is kept in any case)."""
         for m in pat.finditer(text):
             groups = [g.strip() for g in m.groups() if g and g.strip()]
-            if len(groups) < pat.groups or _QUESTION.match(text, m.start()):
+            if key in ("tool.", "user.city"):
+                groups = [cls._without_qualifier(g) for g in groups]
+            if len([g for g in groups if g]) < pat.groups or _QUESTION.match(text, m.start()):
                 continue
-            before = text[max(0, m.start() - 40):m.start()]
+            before = text[max(0, m.start() - 60):m.start()]
+            if _DOUBT_BEFORE.search(before) or (key != "policy." and _ENDED.search(groups[-1])):
+                continue
             first, *rest = groups[-1].split()
             word = first.strip(".,;:!?\"'`").lower()
             if key == "policy.":
-                if _REMARK_BEFORE.search(before):
+                if not _RULE_BEFORE.search(before) or _PAST.match(groups[1]):
                     continue
             elif key == "user.name":
                 if word in _NOT_A_NAME or _NEGATED_BEFORE.search(before):
                     continue
-            elif not key.startswith(("tool.", "user.pref.", "user.avoid.")):
+            elif key == "tool.":
+                if groups[0].lower() in _PRONOUNS:
+                    continue
+            elif not key.startswith(("user.pref.", "user.avoid.")):
                 if word in _NEGATIONS:
                     continue
                 # "the Netherlands", but not "the new office"
                 if key in ("user.employer", "user.city", "user.editor") and word in _DETERMINERS \
                         and not (rest and rest[0][0].isupper()):
+                    continue
+                if key == "user.employer" and (word in _NOT_AN_EMPLOYER or _CLOCK_TIME.fullmatch(word)):
                     continue
             return groups
         return None
@@ -271,8 +321,9 @@ class HeuristicExtractor(Extractor):
             sid = rec.scope.user or rec.scope.agent
             if not sid:
                 continue
+            text = _flat(rec.content)
             for pat, key in cls._PATTERNS:
-                groups = cls._first_statement(pat, key, rec.content) if key == "user.name" else None
+                groups = cls._first_statement(pat, key, text) if key == "user.name" else None
                 if groups:
                     names.setdefault(sid, groups[0])
                     break

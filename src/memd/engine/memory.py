@@ -2202,6 +2202,7 @@ class Memory:
                     f.content = self._swap_subject(f.content, sid, disp)
         def make(fact: ExtractedFact) -> MemoryRecord:
             src = source_of(fact)
+            turn_tier = min((int(s.provenance.source) for s in sources if s.id in fact.lineage), default=tier_cap)
             return MemoryRecord.create(
                 namespace=ns.namespace,
                 kind=Kind.FACT,
@@ -2216,10 +2217,9 @@ class Memory:
                 or (src.time.t_event if src is not None else None),
                 extractor=fact.extractor or ExtractorInfo(
                     model=self.extractor.name, prompt_version=getattr(self.extractor, "prompt_version", "v1")),
+                # who said it, when the session's cap hides that (consolidation._may_replace)
+                meta={"turn_tier": turn_tier} if turn_tier > tier_cap else None,
             )
-
-        def turn_tier(fact: ExtractedFact) -> int:
-            return min((int(s.provenance.source) for s in sources if s.id in fact.lineage), default=tier_cap)
 
         kept_recs: list[MemoryRecord] = []
         pairs: list[tuple[str, str]] = []
@@ -2240,7 +2240,7 @@ class Memory:
             # one call per scope: a value that changes twice in a session is
             # consolidated against the session's own facts too
             res = consolidate_facts(list(cluster.values()), facts_of[cscope], make,
-                                    already_stored=already_stored, turn_tier=turn_tier)
+                                    already_stored=already_stored)
             kept_recs += res.kept
             pairs += res.superseded_pairs
             dropped += res.dropped_dupes
@@ -2260,9 +2260,9 @@ class Memory:
             # the superseded one, and a crash between the two must not leave
             # an old fact superseded by a record that was never written
             ns.append(kept_recs)
-            self._apply_supersedence(ns, pairs)
-            for r in kept_recs:
-                self._embed_worker.submit(ns.namespace, r.id, r.content)
+        self._apply_supersedence(ns, pairs)  # also without a new fact: it finishes a close that failed here
+        for r in kept_recs:
+            self._embed_worker.submit(ns.namespace, r.id, r.content)
         return len(kept_recs), ConsolidationResult(superseded_pairs=pairs, dropped_dupes=dropped)
 
     # ------------------------------------------------------------------ deletion / export

@@ -75,8 +75,10 @@ again because memd keeps the raw lane.
 
 The pattern extractor prefers no fact to a wrong fact. It keeps "always" and
 "never" in a rule. It ignores a question, and a job that you negate, wish for
-or had in the past. It reads a name only if the name starts with a capital letter: "my name
-is anna" gives no fact. The raw turn is always searchable.
+or had in the past. "always" and "never" make a rule only at the start of a
+clause, or after words such as "please" and "we". Thus, "tests never pass on
+CI" gives no fact. It reads a name only if the name starts with a capital
+letter: "my name is anna" gives no fact. The raw turn is always searchable.
 
 The LLM extractor sees each turn's speaker and time, so it attributes
 each fact to the speaker who said it. memd never retries a call that fails
@@ -89,19 +91,31 @@ That chunk's turns go through the pattern extractor instead, and
 **Supersedence.** memd consolidates a fact written on an entity key
 (`remember(..., entity_keys=["user.editor"])`) against the current facts on
 that key for the same org, agent and user. A different statement supersedes
-the old one, also when only one word is different. These rules apply:
+the old one, also when only one word, or the case of one word, is different.
+The case of the first word does not count. These rules apply:
 
 - `t_event` decides which statement is newer, not the order of the writes. If
   you import an old conversation after a newer one, the newer value stays
   current, and memd keeps the old value in the history. If the times are
-  equal, the last write wins.
+  equal, the last write wins. A `t_event` in the future counts as the time of
+  the write, so you can correct a planned date before that date.
+- If you write an old fact with more than one entity key after newer facts, the
+  newer facts supersede it only if they hold all its keys. If not, the old
+  fact also stays current, because it can be the only fact on one of its keys.
 - Content from the `web` and `import` tiers does not supersede a fact from the
   `user` or `agent` tier. The two facts stay current, and the packed context
   fences the untrusted one. The next update from a trusted source supersedes
   the two.
+- All facts of a session get the lowest tier of the session. In a session
+  that contains a web page, a fact from a user turn still supersedes an older
+  fact, but memd fences the new fact as `web`. This applies to the pattern
+  extractor only. In such a session, a fact from an agent turn or from the LLM
+  extractor does not supersede a user or agent fact of another session.
 - `close_session` drops a fact that repeats the current statement. If a more
   trusted source repeats it, memd keeps the new fact. `remember` always
   writes a record, and one of the two records then supersedes the other.
+- If `close_session` fails before it supersedes the old facts, close the
+  session again to complete it.
 - Two facts that come from the same turn do not supersede each other.
 
 memd invalidates the old version, but does not delete it.
