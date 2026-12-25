@@ -706,7 +706,9 @@ class _MaintenanceWorker:
 class _SearchCache:
     """Tiny LRU for identical repeat queries (agents re-ask similar prompts).
     Keyed by (ns, query, scope, budget, as_of, kinds); entries die on any
-    write via an epoch counter - O(1) hit/miss, zero staleness.
+    write via an epoch counter - O(1) hit/miss, zero staleness. An entry of
+    the current view also dies at `expires_ms`: when the next record's
+    valid_from arrives, the answer changes without a write.
 
     Bounded by BYTES, not just entries: a caller may legally request
     budget_tokens up to 128K, so one entry can approach ~0.5MB. Entry-count
@@ -721,6 +723,7 @@ class _SearchCache:
         self.capacity = capacity
         self._lock = threading.Lock()
         self._map: "OrderedDict[tuple, Any]" = OrderedDict()
+        self._expires: dict[tuple, int] = {}   # only entries that have one
         self._bytes = 0
 
     @staticmethod
@@ -735,31 +738,40 @@ class _SearchCache:
         import threading
 
         with self._lock:
-            v = self._map.pop(key, None)
-            if v is not None:
-                self._map[key] = v  # refresh LRU
+            v = self._map.get(key)
+            if v is None:
+                return None
+            due = self._expires.get(key)
+            if due is not None and now_ms() >= due:
+                self._drop_locked(key)
+                return None
+            self._map.move_to_end(key)  # refresh LRU
             return v
 
-    def put(self, key, value) -> None:
+    def _drop_locked(self, key) -> None:
+        self._bytes -= self._size(self._map.pop(key))
+        self._expires.pop(key, None)
+
+    def put(self, key, value, expires_ms: int | None = None) -> None:
         with self._lock:
             n = self._size(value)
             if n > self.MAX_ENTRY_BYTES:
                 return  # oversized context: serve once, don't pin RAM
             while self._map and self._bytes + n > self.MAX_TOTAL_BYTES:
-                _, old = self._map.popitem(last=False)
-                self._bytes -= self._size(old)
+                self._drop_locked(next(iter(self._map)))
             if key in self._map:  # replace: subtract old footprint first
-                self._bytes -= self._size(self._map[key])
-                del self._map[key]
+                self._drop_locked(key)
             self._map[key] = value
+            if expires_ms is not None:
+                self._expires[key] = expires_ms
             self._bytes += n
             while len(self._map) > self.capacity:
-                _, old = self._map.popitem(last=False)
-                self._bytes -= self._size(old)
+                self._drop_locked(next(iter(self._map)))
 
     def clear(self) -> None:
         with self._lock:
             self._map.clear()
+            self._expires.clear()
             self._bytes = 0
 
 
@@ -1465,19 +1477,42 @@ class Memory:
             valid_from=valid_from,
             record_id=run.ids[0] if run.ids else None,
         )
-        # consolidate BEFORE the durable append so demotion metadata is atomic
-        pairs = self._consolidate_explicit(ns, rec)
-        t0 = time.monotonic()
-        ns.append([rec])
-        METRICS.observe("memd_write_ack_ms", (time.monotonic() - t0) * 1000,
-                        help="durable write ack latency (ms)", ns=ns.namespace)
-        self._bump_epoch(ns.namespace)
-        self._apply_supersedence(ns, pairs)
+        with self._consolidating(ns.namespace) if ekeys else contextlib.nullcontext():
+            # consolidate BEFORE the durable append so demotion metadata is atomic
+            pairs = self._consolidate_explicit(ns, rec)
+            t0 = time.monotonic()
+            ns.append([rec])
+            METRICS.observe("memd_write_ack_ms", (time.monotonic() - t0) * 1000,
+                            help="durable write ack latency (ms)", ns=ns.namespace)
+            self._bump_epoch(ns.namespace)
+            if pairs:
+                try:
+                    self._apply_supersedence(ns, pairs)
+                finally:
+                    # a search between the append and here cached both facts
+                    self._bump_epoch(ns.namespace)
         METRICS.inc("memd_writes_total", help="raw/explicit lane writes", ns=ns.namespace, kind=kind, source=src.name.lower())
         METRICS.inc("memd_remembers_total", ns=ns.namespace)
         self._embed_worker.submit(ns.namespace, rec.id, rec.content)
         self._audit_for(ns.namespace).append(actor=actor_id or "explicit", action="remember", target=rec.id, detail={"entity_keys": ekeys})
         return rec.id
+
+    @contextlib.contextmanager
+    def _consolidating(self, ns_name: str):
+        """Hold from the read of an entity cluster until its supersedence is
+        applied. Without it, parallel writers of one key each read the old
+        cluster, none superseded the others, and every value stayed current.
+
+        One lock per namespace, taken before any store or index lock. Not
+        the store's own lock: a write without an entity key does not take
+        this one and still shares its fsync with others. The map is weak -
+        an entry lives as long as somebody holds or waits for the lock."""
+        with self._consolidation_guard:
+            lock = self._consolidation_locks.get(ns_name)
+            if lock is None:
+                lock = self._consolidation_locks[ns_name] = threading.Lock()
+        with lock:
+            yield
 
     def _consolidate_explicit(self, ns, rec: MemoryRecord) -> list[tuple[str, str]]:
         """Cluster-local supersedence for explicit writes. Mutates rec.meta
@@ -1711,6 +1746,7 @@ class Memory:
                 agent_id, org_id, budget_tokens, as_of, kinds, include_quarantined,
                 rerank, packing) -> SearchResult:
         ns_name = ns_idx.namespace
+        read_ms = now_ms()   # before the lanes read: see the cache put below
         cache_key = (
             ns_name, query,
             (user_id, session_id, agent_id, org_id),
@@ -1897,7 +1933,10 @@ class Memory:
         if not degraded:
             # a result served while the reranker was failing must not
             # outlive the outage
-            self._qcache.put(cache_key, result)
+            # (the first valid_from after the read BEGAN: one that passed
+            # while it ran may not be in this result)
+            self._qcache.put(cache_key, result,
+                             ns.index.next_valid_from(read_ms) if as_of is None else None)
         return result
 
     def _rerank(self, query: str, lane_hits: dict[str, list], fused: list[FusedItem],
@@ -2260,7 +2299,8 @@ class Memory:
             self._audit_for(ns.namespace).append(actor="system", action="extraction_capped", target=session_id,
                                                  detail={"raw_skipped": len(seg_records) - len(to_extract),
                                                          "facts_capped": facts_capped})
-        facts_written, consolidation = self._write_facts(ns, extracted, seg_records)
+        with self._consolidating(ns.namespace):   # (the extraction ran outside it)
+            facts_written, consolidation = self._write_facts(ns, extracted, seg_records)
         # the facts are durable: a fold that refuses (a damaged log frame)
         # leaves the session unfolded - "" - and is surfaced, never raised
         seg_name = ns.maintain_rotate(f"session-close:{session_id}")
@@ -3025,7 +3065,8 @@ class Memory:
         """Invalidate the search cache for one namespace on write (O(1));
         other namespaces' cached contexts stay valid."""
         name = ns or self.namespace_name
-        self._qepochs[name] = self._qepochs.get(name, 0) + 1
+        with self._epoch_lock:   # a lost increment would revive a stale entry
+            self._qepochs[name] = self._qepochs.get(name, 0) + 1
         # drop stale entries lazily: full clear only when cache grows past cap
         if len(self._qcache._map) > self._qcache.capacity:
             self._qcache.clear()
@@ -3054,6 +3095,9 @@ class Memory:
         # one batch: one index lock hold and one ANN sidecar change
         with self._holding(ns):
             ns.index.set_vectors(list(ids), [vecs[i] for i in range(len(ids))], self.embedder.name)
+        if self.fuse_vector:
+            # a search cached before its record's vector landed misses it
+            self._bump_epoch(ns.namespace)
 
     @_while_open
     def reembed(self, *, namespace: str | None = None, batch_size: int = 256) -> dict:
