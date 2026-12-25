@@ -47,7 +47,7 @@ from memd.core.schema import (Kind, LinkType, MemoryRecord, bindable, is_time, n
                               records_to_jsonl, ulid_new, ulid_ts_ms)
 from memd.metrics import METRICS
 from memd.index.sqlite_index import ImageAborted, NamespaceIndex
-from memd.storage.crypto import KeyCustodyError, KeyEnvelope, NullKeyEnvelope
+from memd.storage.crypto import _SEALED_MIN, KeyCustodyError, KeyEnvelope, NullKeyEnvelope, find_frame
 from memd.storage.objectstore import (LeaseLostError, LocalObjectStore, ObjectStore,  # noqa: F401
                                       PreconditionFailed, ReadOnlyError, content_version,
                                       make_dirs, sync_dir, tmp_is_foreign, unwritten)
@@ -410,9 +410,6 @@ def _plaintext(blob: bytes) -> bool:
         return False
     return True
 
-
-# the shortest envelope ciphertext: a 12-byte nonce and a 16-byte AES-GCM tag
-_SEALED_MIN = 12 + 16
 
 # the "deadline" a hard delete held for a quarantined segment is tracked with
 # (see NamespaceStore.compact): still pending, but never due again in this
@@ -3144,15 +3141,17 @@ class NamespaceStore:
         end = i + 4 + int.from_bytes(data[i : i + 4], "big")
         if end == i + 4 or end > len(data):
             return None
+        op = self._op_in(data[i + 4 : end])
+        return None if op is None else (op, end)
+
+    def _op_in(self, frame: bytes) -> dict | None:
         try:
-            op = json.loads(self._decrypt_frame(data[i + 4 : end]))
+            op = json.loads(self._decrypt_frame(frame))
         except (ValueError, KeyCustodyError):  # JSONDecodeError, UnicodeDecodeError, no auth
             # (_read_ops decides whether a complete frame that does not
             # decrypt is damage; resynchronizing probes arbitrary offsets)
             return None
-        if not isinstance(op, dict) or not isinstance(op.get("seq"), int):
-            return None
-        return op, end
+        return op if isinstance(op, dict) and isinstance(op.get("seq"), int) else None
 
     def _torn_batch(self, data: bytes, spans: list[tuple[int, dict]],
                     damaged: list[tuple[int, int]], good_end: int) -> int | None:
@@ -3216,12 +3215,15 @@ class NamespaceStore:
             got = self._parse_op(data, i)
             if got is None:
                 METRICS.inc("memd_storage_parse_errors_total", where="ops-replay", ns=self.namespace)
-                for j in range(i + 1, len(data) - 4):
-                    got = self._parse_op(data, j)
-                    if got is not None and got[0]["seq"] > last:
-                        break
-                else:
+
+                def later(frame: bytes, past: int = last) -> dict | None:
+                    op = self._op_in(frame)
+                    return op if op is not None and op["seq"] > past else None
+                found = find_frame(data, i + 1, self.envelope, self.namespace, later)
+                if found is None:
                     break  # nothing behind it parses: a torn tail
+                j, end, op = found
+                got = op, end
                 if damaged is not None:
                     damaged.append((i, j))
                 METRICS.inc("memd_ops_log_salvaged_total",
@@ -3379,8 +3381,10 @@ class NamespaceStore:
         it held was acknowledged. Two things tell it apart: a later frame
         that names an fsynced offset past the hole (_WAL_SYNCED), or one
         that names none (an older build's). Then the hole is damage, and
-        the open refuses to cut it (_refuse_unreadable). In the last frame
-        of the log nothing tells them apart, and it counts as torn."""
+        the open refuses to cut it (_refuse_unreadable). In the last group
+        commit of the log - the frames that one fsync covered, which all
+        name the offset of the fsync before it - nothing tells them apart,
+        and all of it from the hole on counts as torn."""
         n = len(wal)
         if not n or wal[:1] == b"{" or not self._has_log_writer():
             return None
@@ -3411,22 +3415,20 @@ class NamespaceStore:
             return None
         # does a frame behind it prove that it was durable? (its length may
         # be lost with the hole: look at every offset that can start one)
-        j = max(end, i + 4)
-        while j + 4 < n:
-            size = int.from_bytes(wal[j : j + 4], "big")
-            payload = None
-            if 0 < size <= n - j - 4 and (wal[j + 4] == 0x7B or (self.envelope.enabled and size >= _SEALED_MIN)):
-                payload = reads(wal[j + 4 : j + 4 + size])
-            if payload is None:
-                j += 1
-                continue
+        whole = 0
+        at = max(end, i + 4)
+        while (got := find_frame(wal, at, self.envelope, self.namespace, reads)) is not None:
+            _start, at, payload = got
             synced = _wal_synced(payload)
             if synced is None or synced > i:
                 return None
-            j += 4 + size
+            whole += 1
         METRICS.inc("memd_wal_torn_writes_total",
                     help="opens that found an unacknowledged write torn by a power cut in the WAL",
                     ns=self.namespace)
+        _log.warning("namespace %s: the WAL has a hole at byte %d that no later write shows to have been "
+                     "fsynced: a write that a power cut tore. The last %d byte(s) are dropped, with %d "
+                     "complete frame(s) behind the hole", self.namespace, i, n - i, whole)
         return i
 
     def _drop_unlogged(self, versions: dict, tail: list[tuple[int, list[MemoryRecord]]]) -> None:

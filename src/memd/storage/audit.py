@@ -26,6 +26,7 @@ import threading
 from typing import Callable, NamedTuple
 
 from memd.core.schema import now_ms
+from memd.storage.crypto import find_frame
 from memd.storage.objectstore import ObjectStore, PreconditionFailed, unwritten
 
 _log = logging.getLogger(__name__)
@@ -96,6 +97,10 @@ class AuditLog:
     _chain_start = "0" * 64
     rotate_bytes = ROTATE_BYTES
     _cut: int | None = None   # where a torn tail starts, until _repair cuts it off
+    # the size up to which the live ledger is fsynced, stamped in each entry
+    # ("synced"): proof that what is before it was durable (see _torn_at).
+    # None on an object store, where an append is whole or absent
+    _synced: int | None = None
 
     def __init__(self, store, key: str, envelope=None, rotate_bytes: int | None = None):
         self.store = store
@@ -158,6 +163,7 @@ class AuditLog:
             else:
                 self.store.delete_log(self.key, bound)
             self._segments += 1
+            self._note_synced(0)
             if self._segments > self.KEEP_SEGMENTS:
                 oldest = self._segments - self.KEEP_SEGMENTS - 1
                 # Re-anchor the chain BEFORE dropping the segment: the new
@@ -208,6 +214,8 @@ class AuditLog:
             "detail": detail or {},
             "prev": self._tail_hash,
         }
+        if self._synced is not None:
+            entry["synced"] = self._synced
         key = self._chain_key()
         if key is not None:
             entry["alg"] = CHAIN_KEYED
@@ -247,6 +255,13 @@ class AuditLog:
             i += 4 + ln
         self._undecryptable_frames = getattr(self, "_undecryptable_frames", 0) + bad
         return b"".join(dec)
+
+    def _is_file(self) -> bool:
+        """Whether the live ledger is a local file, which a power cut tears."""
+        return getattr(type(self.store), "open_log", None) not in (None, ObjectStore.open_log)
+
+    def _note_synced(self, size: int | None) -> None:
+        self._synced = size if self._is_file() else None
 
     def _size(self) -> int:
         try:
@@ -314,7 +329,7 @@ class AuditLog:
         cold path so the expensive full read is paid at most once per ledger."""
         size = self._size()
         raw = None
-        durable = 0   # the ledger was fsynced up to here, says the sidecar
+        durable, segs = 0, 0   # the sidecar: fsynced up to here, after so many rotations
         try:
             if hasattr(self.store, "get_versioned"):
                 got = self.store.get_versioned(self._state_key())
@@ -329,8 +344,12 @@ class AuditLog:
                 self._segments = int(st.get("segs", 0) or 0)
                 self._pruned = int(st.get("pruned", 0) or 0)
                 self._chain_start = str(st.get("chain_start") or "0" * 64)
-                if int(st.get("bytes", -1)) == size and isinstance(st.get("h"), str) and st["h"]:
+                segs = self._segments
+                if (int(st.get("bytes", -1)) == size and isinstance(st.get("h"), str) and st["h"]
+                        # (from before a rotation, and the new ledger has grown to the same size)
+                        and not (self._is_file() and self.store.size(self._seg_key(segs)))):
                     self._tail_hash = str(st["h"])  # O(1): no ledger read at all
+                    self._note_synced(size)
                     return self._tail_hash
                 durable = int(st.get("bytes", 0) or 0)
             except Exception:
@@ -340,19 +359,39 @@ class AuditLog:
         # fsynced). Decode properly so an encrypted ledger yields its real
         # tail instead of resetting the chain.
         self._count_segments()
+        if segs != self._segments:
+            durable = 0   # it speaks of a ledger that is sealed since
         data = self.store.get(self.key) or b""
         torn = self._torn_at(data, durable)
         if torn is not None:
             self._cut = torn
             data = data[:torn]
+        # (_repair fsyncs up to the cut before anything is written behind it)
+        self._note_synced(len(data) if torn is not None or self._sync(data) else durable)
         self._tail_hash = self._last_hash(self._decode(data))
         if self._segments and self._tail_hash == "0" * 64:
             # sealed just before: the chain goes on from the last segment
             self._tail_hash = self._last_hash(self._decode(
                 self.store.get(self._seg_key(self._segments - 1)) or b""))
-        if data and self._cut is None:
+        if data and self._cut is None and self._synced in (None, len(data)):
             self._checkpoint(size)  # heal: the next open is O(1)
         return self._tail_hash
+
+    def _sync(self, data: bytes) -> bool:
+        """(cold path) Make what this open read durable. It may be the last
+        write of a killed process, which no fsync covered, and the sidecar
+        and the next entry are about to say that one did."""
+        if not data or not self._is_file():
+            return True
+        try:
+            w = self.store.open_log(self.key)
+            try:
+                w.sync()
+            finally:
+                w.close()
+            return True
+        except Exception:  # noqa: BLE001 - then nothing says so
+            return False
 
     def _count_segments(self) -> None:
         """(cold path) Sealed segments the sidecar does not know of. Without
@@ -365,40 +404,82 @@ class AuditLog:
         if not found:
             return
         self._segments = max(self._segments, found[-1] + 1)
-        # the window that is left: the unbroken run of numbers up to the last
-        # (a power cut can bring one pruned segment back, and not the next)
-        first = next((n for n, m in zip(found[:0:-1], found[-2::-1]) if m != n - 1), found[0])
-        if first > self._pruned:
-            self._pruned = first
-            self._chain_start = self._first_prev(self._seg_key(first)) or self._chain_start
+        # What retention dropped follows from the count alone: all but the
+        # last KEEP_SEGMENTS, and maybe the one before them (a crash came
+        # before its delete, or a power cut undid that delete; the next copy
+        # into this directory makes it final). Any other gap is a segment
+        # that somebody took: the anchor stays, and verify() is False.
+        first = self._segments - self.KEEP_SEGMENTS
+        if first <= self._pruned:
+            return
+        if first - 1 in found:
+            first -= 1
+        anchor = self._first_prev(self._seg_key(first)) if first > self._pruned else None
+        if anchor:
+            self._pruned, self._chain_start = first, anchor
 
     def _torn_at(self, data: bytes, durable: int) -> int | None:
         """Where a write that a crash or a power cut tore starts at the end
         of the ledger (a local file); None if none did. An entry appended
         behind it did not read, and the chain never verified again.
 
-        Only what no fsync covered may go: an entry cut short with nothing
-        behind it, or one with a hole (see objectstore.unwritten) past the
-        `durable` bytes. Anything else that does not read stays, and
-        verify() reports it."""
-        if not data or getattr(type(self.store), "open_log", None) in (None, ObjectStore.open_log):
+        Only what no fsync covered may go: an entry cut short, or one with a
+        hole (see objectstore.unwritten) that does not read, at or past the
+        `durable` bytes, and with no entry behind it that says otherwise - by
+        the size that was fsynced when it was sealed ("synced"), or by having
+        none (an older version's). Entries of the same flush say nothing:
+        one fsync covers them all. Anything else that does not read stays,
+        and verify() reports it."""
+        if not data or not self._is_file():
             return None   # an append to an object store is whole or absent
         framed = self.envelope is not None and self.envelope.enabled and data[:1] != b"{"
-        i = 0
-        while i < len(data):
+        n, i = len(data), 0
+
+        def reads(blob: bytes) -> dict | None:
+            try:
+                e = json.loads(self.envelope.decrypt(self._ns(), blob) if framed else blob)
+            except Exception:  # noqa: BLE001 - no entry, whatever it raises
+                return None
+            return e if isinstance(e, dict) and "prev" in e else None
+
+        while i < n:
             if framed:
                 end = i + 4 + int.from_bytes(data[i : i + 4], "big")
-                if end > len(data):
-                    return i
-                if unwritten(data, i, end if end > i + 4 else min(len(data), ((i + 3) // 512 + 1) * 512)):
-                    return i if i >= durable else None
+                hole = end > n or (
+                    unwritten(data, i, end if end > i + 4 else min(n, ((i + 3) // 512 + 1) * 512))
+                    # (a healthy entry can look like one: its last byte alone
+                    # in a sector, and zero)
+                    and reads(data[i + 4 : end]) is None)
             else:
                 nl = data.find(b"\n", i)
-                end = len(data) if nl < 0 else nl + 1
-                if nl < 0 or b"\0" in data[i:end]:
-                    return i if i >= durable or b"\0" not in data[i:end] else None
+                end = n if nl < 0 else nl + 1
+                hole = nl < 0 or b"\0" in data[i:end]
+            if hole:
+                break
             i = end
-        return None
+        else:
+            return None
+        if i < durable:
+            return None
+        if framed:
+            try:
+                self.envelope.data_key(self._ns())
+            except Exception:  # noqa: BLE001 - without the key nothing reads, and that proves nothing
+                return None
+        at = max(i + 4, end if end <= n else 0) if framed else end
+        while at < n:
+            if framed:
+                got = find_frame(data, at, self.envelope, self._ns(), reads)
+                if got is None:
+                    break
+                _start, at, later = got
+            else:
+                nl = data.find(b"\n", at)
+                stop = n if nl < 0 else nl + 1
+                later, at = reads(data[at:stop]), stop
+            if later is not None and not (isinstance(later.get("synced"), int) and later["synced"] <= i):
+                return None
+        return i
 
     def _repair(self) -> None:
         """(before this ledger writes - so by the namespace's writer) Cut a
@@ -423,8 +504,10 @@ class AuditLog:
         with self._lock:
             self._repair()
             self.store.append(self.key, self._seal(actor, action, target, detail))
-            self._checkpoint()
-            self._maybe_rotate()
+            size = self._size()
+            self._note_synced(size)
+            self._checkpoint(size)
+            self._maybe_rotate(size)
 
     def read(self) -> list[dict]:
         return self._read_tagged()[0]
@@ -522,6 +605,7 @@ class BufferedAuditLog(AuditLog):
                 # _size() cost two extra round trips per flush on a remote
                 # store, for a number we were already handed.
                 size = self.store.append(self.key, blob)
+                self._note_synced(size)
                 self._checkpoint(size)
                 self._maybe_rotate(size)
             except OSError:

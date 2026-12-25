@@ -9,11 +9,13 @@ as a whole.
 import glob
 import os
 import shutil
+import sqlite3
 
 import pytest
 
 from memd import Memory
 from memd.core.schema import Kind, MemoryRecord, now_ms
+from memd.index.sqlite_index import IndexFilter
 from memd.storage import crypto, engine as engine_mod, objectstore
 from memd.storage.audit import AuditLog
 from memd.storage.crypto import KeyCustodyError, LocalKeyEnvelope, NullKeyEnvelope
@@ -338,3 +340,194 @@ def test_a_destroyed_namespace_stays_destroyed(tmp_path, synced):
         assert str(tmp_path / "d" / "store" / "_cache") in synced
     finally:
         m.close()
+
+
+# ------------------------------------------------------------------ what is no torn write
+
+@BOTH
+def test_rows_that_an_older_build_wrote_stay_in_the_index(enc, tmp_path):
+    """An older build moves applied_seq, and not the rowid mark beside it."""
+    root, e, _ = written(tmp_path, enc)
+    e.close()
+    e = opened(root, enc)
+    ns = e.namespace("n")
+    mark = ns.index.get_meta("applied_rowid")
+    ns.append([rec("dddd")])
+    e.close()
+    db = glob.glob(root + "/store/_cache/*.sqlite")[0]
+    con = sqlite3.connect(db)
+    con.execute("UPDATE meta SET v=? WHERE k='applied_rowid'", (mark,))
+    con.commit()
+    con.close()
+    assert served(root, enc) == ["aaaa", "bbbb", "cccc", "dddd"]
+
+
+def test_a_healthy_audit_entry_that_looks_torn_is_kept(tmp_path, monkeypatch):
+    """It ends one byte into a sector, and that byte is zero."""
+    store, env, log = ledger(tmp_path, True)
+    path = store._path("ns/n/audit")
+    one = log()
+    one.append("u", "add", "t0", {"x": ""})
+    size = os.path.getsize(path)
+    one.append("u", "add", "t1", {"x": ""})
+    real = type(env).encrypt
+
+    def zero_at_the_end(self, ns, data):
+        while True:
+            blob = real(self, ns, data)
+            if blob[-1] == 0:
+                return blob
+    monkeypatch.setattr(type(env), "encrypt", zero_at_the_end)
+    n = 2
+    while os.path.getsize(path) % 512 != 1:
+        now = os.path.getsize(path)
+        one.append("u", "add", f"t{n}", {"x": "y" * ((1 - (2 * now - size)) % 512)})
+        size, n = now, n + 1
+        assert n < 40
+    monkeypatch.setattr(type(env), "encrypt", real)
+    for i in range(n, n + 4):
+        one.append("u", "add", f"t{i}")
+    want = [f"t{i}" for i in range(n + 4)]
+    os.unlink(store._path("ns/n/audit.state"))
+    log().append("u", "add", "after")
+    assert log().verify()
+    assert [x["target"] for x in log().read()] == [*want, "after"]
+
+
+@BOTH
+def test_a_hole_in_the_audit_ledger_below_an_fsynced_offset_is_damage(enc, tmp_path):
+    """The entries behind it were sealed after the fsync that covered it."""
+    store, _env, log = ledger(tmp_path, enc)
+    one = log()
+    for i in range(6):
+        one.append("u", "add", f"t{i}", {"x": "y" * 700})
+    path = store._path("ns/n/audit")
+    size = os.path.getsize(path)
+    zero(path, 1024, 1536)
+    os.unlink(store._path("ns/n/audit.state"))
+    log().append("u", "add", "after")
+    assert os.path.getsize(path) > size
+    assert not log().verify()
+    assert log().read()[-1]["target"] == "after"
+
+
+@BOTH
+@pytest.mark.parametrize("sidecar", ["missing", "stale"])
+def test_an_audit_segment_that_somebody_took_is_reported(enc, sidecar, tmp_path):
+    store, _env, log = ledger(tmp_path, enc, rotate=900)
+    one, n, old = log(), 0, None
+    while not store.list("ns/n/audit.00003"):
+        one.append("u", "add", f"t{n}", {"x": "y" * 100})
+        n += 1
+        if old is None:
+            with open(store._path("ns/n/audit.state"), "rb") as f:
+                old = f.read()
+    assert log().verify()
+    os.unlink(store._path("ns/n/audit.00001"))
+    os.unlink(store._path("ns/n/audit.state"))
+    if sidecar == "stale":
+        with open(store._path("ns/n/audit.state"), "wb") as f:
+            f.write(old)
+    assert not log().verify()
+    assert not log().verify()   # (nor does the healed sidecar hide it)
+    assert "t0" in [x["target"] for x in log().read()]
+
+
+@BOTH
+def test_a_sidecar_from_before_a_rotation_does_not_vouch_for_the_new_ledger(enc, tmp_path):
+    store, _env, log = ledger(tmp_path, enc, rotate=2500)
+    state = store._path("ns/n/audit.state")
+    one, n, old = log(), 0, b""
+    while not store.list("ns/n/audit.0"):
+        if n:
+            with open(state, "rb") as f:
+                old = f.read()
+        one.append("u", "add", f"t{n}", {"x": "y" * 300})
+        n += 1
+    one.append("u", "add", "torn", {"x": "y" * 1500})
+    zero(store._path("ns/n/audit"), 512, 1024)
+    with open(state, "wb") as f:
+        f.write(old)
+    log().append("u", "add", "after")
+    assert log().verify()
+    assert [x["target"] for x in log().read()] == [*(f"t{i}" for i in range(n)), "after"]
+
+
+@pytest.mark.parametrize("lost", ["commit", "state", "sqlite"])
+def test_a_tantivy_index_older_or_newer_than_its_state_is_rebuilt(lost, tmp_path):
+    """The state file, tantivy's meta.json and SQLite reach the disk each on
+    its own. With a newer state beside an older commit, the records between
+    the two were in no search, at this open and at every later one."""
+    pytest.importorskip("tantivy")
+    root = str(tmp_path / "d")
+    cfg = {"embedder": "hash", "lexical_backend": "tantivy", "forwarding": "off"}
+    cache = root + "/store/_cache"
+    part = {"commit": "default.tantivy/meta.json", "state": "default.tantivy/memd-lexical.json",
+            "sqlite": "default.sqlite"}[lost]
+
+    def session(word):
+        m = Memory(root, encrypt=False, config=cfg)
+        try:
+            m.add(f"{word} kept", user_id="u")
+            assert m.ns.index.lexical.drain()
+        finally:
+            m.close()
+    session("alpha")
+    old = str(tmp_path / "old")
+    shutil.copytree(cache, old)
+    session("bravo")
+    if lost == "commit":   # (the segments that it names are deleted late)
+        shutil.copytree(old, cache, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("*.sqlite*", "memd-lexical.json", ".managed.json"))
+    else:
+        shutil.copy(f"{old}/{part}", f"{cache}/{part}")
+    for _ in range(2):
+        m = Memory(root, encrypt=False, config=cfg)
+        try:
+            for word in ("alpha", "bravo"):
+                assert [h.record.content for h in m.ns.index.search_bm25(word, IndexFilter(), limit=5)] \
+                    == [f"{word} kept"]
+            assert m.ns.index.lexical.drain()
+            for word in ("alpha", "bravo"):
+                assert m.ns.index.search_bm25(word, IndexFilter(), limit=5), word
+        finally:
+            m.close()
+
+
+def test_a_large_batch_without_its_first_sector_does_not_hold_up_the_open(tmp_path, monkeypatch):
+    """The length of the frame is lost, and a frame can start at any offset
+    behind it: each look must not decrypt all that follows."""
+    root = str(tmp_path / "d")
+    e = opened(root, True)
+    ns = e.namespace("n")
+    ns.wal_rotate_bytes = 1 << 40
+    ns.append([rec("aaaa")])
+    ns.append([rec(f"bbbb{i} " + "lorem ipsum " * 300) for i in range(1000)])
+    d = cut(e, root, tmp_path)
+    wal = f"{d}/store/ns/n/wal"
+    a, _b = frames(wal)[-1]
+    size = os.path.getsize(wal)
+    zero(wal, a, (a // 512 + 1) * 512)
+    read, real = [0], LocalKeyEnvelope.decrypt
+
+    def decrypt(self, ns, blob):
+        read[0] += len(blob)
+        return real(self, ns, blob)
+    monkeypatch.setattr(LocalKeyEnvelope, "decrypt", decrypt)
+    assert served(d, True) == ["aaaa"]
+    assert read[0] < 10 * size, f"{read[0] / size:.0f} times the size of the log was decrypted"
+
+
+def test_a_dropped_group_commit_is_logged_with_what_it_held(tmp_path, caplog):
+    root, e, ns = written(tmp_path, True, texts=("aaaa",))
+    synced = ns._log_synced()
+    ns._log_synced = lambda: synced   # (three writers whose frames wait for one fsync)
+    for t in ("bbbb", "cccc", "dddd"):
+        ns.append([rec(t + " text" * 400)])
+    d = cut(e, root, tmp_path)
+    wal = f"{d}/store/ns/n/wal"
+    sector = (frames(wal)[1][0] // 512 + 1) * 512
+    zero(wal, sector, sector + 512)
+    with caplog.at_level("WARNING"):
+        assert served(d, True) == ["aaaa"]
+    assert "2 complete frame(s)" in caplog.text
