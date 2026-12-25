@@ -401,8 +401,9 @@ def _guard_input(content: str, meta: dict[str, Any] | None, **fields: Any) -> No
 
 
 def _guard_ids(prefix: str = "", **ids: Any) -> None:
-    """The ids of a write: what the index cannot bind (a list, a dict) is
-    refused here, before the log takes it."""
+    """The ids of a call: what is no id (a list, a boolean) is refused here -
+    in a write before the log takes it, in a read before it matches the
+    records of another id (user_id=True found those of user "1")."""
     for name, value in ids.items():
         require_bindable(value, prefix + name)
 
@@ -1744,6 +1745,7 @@ class Memory:
                                kinds=kinds, include_quarantined=include_quarantined,
                                namespace=namespace, consistency=consistency,
                                max_staleness_ms=max_staleness_ms, packing=packing)
+        _guard_ids(user_id=user_id, session_id=session_id, agent_id=agent_id, org_id=org_id)
         t0 = time.monotonic()
         if (consistency or ("eventual" if self.read_only else "strong")) == "strong":
             # every search parameter travels; the layout is the caller's
@@ -2225,6 +2227,8 @@ class Memory:
     def session_raw_count(self, session_id: str, *, user_id: str | None = None,
                           namespace: str | None = None) -> int:
         """How many raw records close_session() would hand the extractor."""
+        _guard_ids(session_id=session_id, user_id=user_id)
+        session_id, user_id = id_text(session_id), id_text(user_id)
         run = self._forward(namespace, "session_raw_count",
                             lambda: dict(session_id=session_id, user_id=user_id), write=False)
         if not run.here:
@@ -2245,8 +2249,9 @@ class Memory:
     ) -> dict:
         """Segment-close boundary: extract facts, consolidate, rotate segment.
         Consolidation resolves at session end, never deferred past it.
-        When user_id is supplied, extraction sweeps only that user's rows
-        (blocks cross-user session-id injection into the fact lane).
+        When user_id is supplied (not None), extraction sweeps only that
+        user's rows and those without a user (blocks cross-user session-id
+        injection into the fact lane).
 
         Quota limits (hosted mode): at most `extract_limit` raw records go to
         the extractor (the rest stay raw-only: searchable, never extracted -
@@ -2266,6 +2271,8 @@ class Memory:
         if impl is not None:
             return impl.close_session(session_id, user_id=user_id, namespace=namespace)
         self._writable("close_session")
+        _guard_ids(session_id=session_id, user_id=user_id)
+        session_id, user_id = id_text(session_id), id_text(user_id)
 
         def args() -> dict:
             if callable(max_facts):
@@ -2654,6 +2661,7 @@ class Memory:
             return impl.find_ids(query, user_id=user_id, session_id=session_id,
                                  agent_id=agent_id, org_id=org_id, as_of=as_of,
                                  kinds=kinds, namespace=namespace)
+        _guard_ids(user_id=user_id, session_id=session_id, agent_id=agent_id, org_id=org_id)
         if len(query) > MAX_QUERY_CHARS:
             raise ValueError(f"query exceeds {MAX_QUERY_CHARS} char cap")
         run = self._forward(namespace, "find_ids", lambda: dict(

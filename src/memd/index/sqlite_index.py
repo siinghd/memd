@@ -2196,7 +2196,7 @@ class NamespaceIndex:
         sql = """SELECT COUNT(*) FROM (SELECT 1 FROM records WHERE scope_session = ? AND kind = 'raw_event'
                AND deleted = 0 AND quarantined = 0"""
         args: list = [session_id]
-        if user_id:
+        if user_id is not None:   # ("" too: no user's rows, as in a search)
             sql += " AND (scope_user = ? OR scope_user IS NULL)"
             args.append(user_id)
         sql += " LIMIT ?)"
@@ -2277,7 +2277,7 @@ class NamespaceIndex:
             sql = """SELECT * FROM records WHERE scope_session = ? AND kind = 'raw_event'
                    AND deleted = 0 AND quarantined = 0"""
             args: list = [session_id]
-            if user_id:
+            if user_id is not None:   # ("" too: no user's rows, as in a search)
                 sql += " AND (scope_user = ? OR scope_user IS NULL)"
                 args.append(user_id)
             sql += " ORDER BY t_event LIMIT ?"

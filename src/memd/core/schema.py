@@ -55,7 +55,8 @@ INT64_MIN, INT64_MAX = -2 ** 63, 2 ** 63 - 1
 
 def bindable(value: Any) -> bool:
     """Whether the index can store `value` in a text column: a string, a
-    number of at most 64 bits, or nothing."""
+    number of at most 64 bits, or nothing. For what a log holds already; a
+    caller's id has the narrower require_bindable()."""
     if isinstance(value, int):
         return INT64_MIN <= value <= INT64_MAX
     return value is None or isinstance(value, (str, float))
@@ -63,9 +64,11 @@ def bindable(value: Any) -> bool:
 
 def require_bindable(value: Any, field: str) -> None:
     """Raise ValueError unless `value` may be an id (user_id, session_id,
-    actor_id, ...). Numbers pass: applications use integer user ids."""
-    if not bindable(value):
-        what = "an integer of more than 64 bits" if isinstance(value, int) else type(value).__name__
+    actor_id, ...). Integers pass: applications use integer user ids. A
+    boolean or a float does not: False and 0.0 read as "no id", which made a
+    record that every user's search found."""
+    if isinstance(value, (bool, float)) or not bindable(value):
+        what = "an integer of more than 64 bits" if type(value) is int else type(value).__name__
         raise ValueError(f"field {field!r} must be a string (or an integer of at most 64 bits), not {what}")
 
 

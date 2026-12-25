@@ -46,6 +46,20 @@ BAD_CALLS = {
     "add session_id dict": lambda m, rid: m.add("x", session_id={"a": 1}),
     "add actor_id list": lambda m, rid: m.add("x", actor_id=["a"]),
     "add meta list": lambda m, rid: m.add("x", meta=[1]),
+    "add user_id false": lambda m, rid: m.add("x", user_id=False),
+    "add user_id true": lambda m, rid: m.add("x", user_id=True),
+    "add user_id 0.0": lambda m, rid: m.add("x", user_id=0.0),
+    "add session_id false": lambda m, rid: m.add("x", session_id=False),
+    "add actor_id false": lambda m, rid: m.add("x", actor_id=False),
+    "add_events agent_id false": lambda m, rid: m.add_events([{"content": "ok"}, {"content": "x", "agent_id": False}]),
+    "observe user_id false": lambda m, rid: m.observe([{"role": "user", "content": "x"}], "y", user_id=False),
+    "remember org_id 0.0": lambda m, rid: m.remember("x", org_id=0.0),
+    # (they matched the records of user "0", user "1")
+    "search user_id false": lambda m, rid: m.search("x", user_id=False),
+    "find_ids user_id true": lambda m, rid: m.find_ids("x", user_id=True),
+    "forget user_id 0.0": lambda m, rid: m.forget("x", user_id=0.0),
+    "close_session user_id false": lambda m, rid: m.close_session("s", user_id=False),
+    "session_raw_count user_id false": lambda m, rid: m.session_raw_count("s", user_id=False),
     "add link target list": lambda m, rid: m.add("x", kind="link", meta={"target": ["b"]}),
     "add link type none": lambda m, rid: m.add("x", kind="link", meta={"target": "b", "link_type": None}),
     "add_events t_event": lambda m, rid: m.add_events([{"content": "ok"}, {"content": "x", "t_event": BIG}]),
@@ -167,6 +181,23 @@ def test_user_zero_is_a_user(tmp_path):
         m.remember("zebra fact", user_id=0)
         assert len(m.search("zebra", user_id=0).items) == 3
         assert not m.search("zebra", user_id=1).items
+    finally:
+        m.close()
+
+
+def test_closing_the_session_of_user_zero_takes_no_other_users_rows(tmp_path):
+    m = _mem(tmp_path / "d")
+    try:
+        m.add("I live in Oslo", user_id=0, session_id=5)
+        m.add_events([{"content": "I work at Initech", "user_id": 7, "session_id": 5},
+                      {"content": "I live in Paris", "user_id": 7, "session_id": 5}])
+        m.add("nobody said this", session_id=5)
+        for user in (0, "0"):
+            assert m.session_raw_count(5, user_id=user) == 2   # (a row without an owner counts)
+        assert m.session_raw_count(5, user_id="") == 1         # as in search(): no user's rows
+        assert m.session_raw_count(5) == 4
+        assert m.close_session(5, user_id=0)["raw_considered"] == 2
+        assert not m.search("Initech Paris", user_id=7, kinds=["fact"]).items
     finally:
         m.close()
 
