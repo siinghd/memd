@@ -61,6 +61,101 @@ def test_taint_survives_a_restart(tmp_path):
         m.close()
 
 
+def _forget_in_memory(m, root, how):
+    """The two ways the map in memory loses a session."""
+    if how == "eviction":
+        for i in range(m._taints.max_sessions + 1):
+            m._taint("elsewhere", f"s{i}")
+        return m
+    m.close()
+    return _mem(root, max_tracked_sessions=3)
+
+
+@pytest.mark.parametrize("how", ["restart", "eviction"])
+@pytest.mark.parametrize("kind", ["fact", "procedure", "summary", "pin", "raw_event"])
+@pytest.mark.parametrize("batch", [False, True])
+def test_taint_of_every_kind_survives(tmp_path, kind, how, batch):
+    root = tmp_path / "d"
+    m = _mem(root, max_tracked_sessions=3)
+    try:
+        if batch:
+            m.add_events([{"content": "turn", "session_id": "s", "kind": kind},
+                          {"content": "page", "session_id": "s", "source": "web", "kind": kind},
+                          {"content": "tool", "session_id": "s", "source": "tool", "kind": kind}])
+        else:
+            m.add("page", session_id="s", source="web", kind=kind)
+        m = _forget_in_memory(m, root, how)
+        assert _tier(m, "s") == "web"
+    finally:
+        m.close()
+
+
+@pytest.mark.parametrize("how", ["restart", "eviction"])
+def test_taint_survives_the_purge_of_its_record(tmp_path, how):
+    root = tmp_path / "d"
+    m = _mem(root, max_tracked_sessions=3)
+    try:
+        rid = m.add("page", session_id="s", source="web")[0]
+        m.delete(rid, hard=True)
+        m.compact(force=True)
+        assert rid.encode() not in m.export_jsonl()
+        m = _forget_in_memory(m, root, how)
+        assert _tier(m, "s") == "web"
+    finally:
+        m.close()
+
+
+@pytest.mark.parametrize("how", ["restart", "eviction"])
+def test_a_close_ends_the_taint_of_every_kind(tmp_path, how):
+    root = tmp_path / "d"
+    m = _mem(root, max_tracked_sessions=3)
+    try:
+        m.add("page", session_id="s", source="web", kind="fact")
+        m.close_session("s")
+        m = _forget_in_memory(m, root, how)
+        assert _tier(m, "s") == "user"
+        # the same tier again, in the reused session
+        m.add("page two", session_id="s", source="tool", kind="fact")
+        m = _forget_in_memory(m, root, how)
+        assert _tier(m, "s") == "tool"
+    finally:
+        m.close()
+
+
+@pytest.mark.parametrize("how", ["restart", "eviction"])
+def test_a_fact_written_during_the_close_still_taints(tmp_path, how):
+    root = tmp_path / "d"
+    m = _mem(root, max_tracked_sessions=3)
+    try:
+        m.add("a page read before", session_id="s", source="web", kind="fact")
+        m.add("turn", session_id="s")
+        real = m.extractor.extract
+
+        def extract(recs):
+            m.add("a page read while the session closes", session_id="s", source="web", kind="fact")
+            return real(recs)
+        m.extractor.extract = extract
+        m.close_session("s")
+        m = _forget_in_memory(m, root, how)
+        assert _tier(m, "s") == "web"
+    finally:
+        m.close()
+
+
+def test_the_taint_is_recorded_before_the_record(tmp_path, monkeypatch):
+    """A crash between the two must not leave a record without its taint."""
+    root = tmp_path / "d"
+    m = _mem(root)
+    try:
+        seen, real = [], m.ns.append
+        monkeypatch.setattr(m.ns, "append", lambda recs: (
+            seen.append(min(m.ns.index.session_tiers(m._session_key("tier", "s")))), real(recs))[1])
+        m.add("page", session_id="s", source="web", kind="fact")
+        assert seen == [int(Source.WEB)]
+    finally:
+        m.close()
+
+
 def test_other_sessions_cannot_evict_taint(tmp_path):
     m = _mem(tmp_path / "d", max_tracked_sessions=3)
     try:

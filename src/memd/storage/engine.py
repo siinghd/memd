@@ -229,6 +229,14 @@ def _require_unicode_records(records: list[MemoryRecord]) -> None:
         fault = _index_fault(rec)
         if fault is not None:
             raise ValueError(fault[1])
+        if not _is_expiry(rec.meta.get("quarantine_expires")):
+            raise ValueError("field 'meta.quarantine_expires' must be a time in integer milliseconds "
+                             "(signed 64 bits)")
+
+
+def _is_expiry(value: object) -> bool:
+    """A quarantine expiry a fold can compare with the clock, or None."""
+    return value is None or is_time(value)
 
 
 def _require_unicode_ops(ops: list[dict]) -> None:
@@ -241,6 +249,8 @@ def _require_unicode_ops(ops: list[dict]) -> None:
         if "at" in op and not is_time(op["at"]):
             raise ValueError("field 'op.at' is out of range: a time is integer milliseconds "
                              "in signed 64 bits")
+        if not _is_expiry(op.get("expires")):
+            raise ValueError("field 'op.expires' must be a time in integer milliseconds (signed 64 bits)")
 
 
 def _index_fault(rec: MemoryRecord) -> tuple[str, str] | None:
@@ -284,9 +294,8 @@ def _usable_op(op: dict) -> dict:
         _log.error("a logged %s op names no record (%s): it is ignored", op.get("op"),
                    ascii(op.get("id") or op.get("old") or op.get("new"))[:200])
         return {"op": "ignored", "seq": op.get("seq", 0)}
-    if op.get("at") is not None and not is_time(op["at"]):
-        return {k: v for k, v in op.items() if k != "at"}
-    return op
+    bad = {k for k in ("at", "expires") if op.get(k) is not None and not is_time(op[k])}
+    return {k: v for k, v in op.items() if k not in bad} if bad else op
 
 
 def _frame_iter(data: bytes):
@@ -613,7 +622,12 @@ def _fold_events(
         if r.deleted:
             continue
         qexp = r.meta.get("quarantine_expires")
-        if qexp is not None and qexp <= now:
+        if not _is_expiry(qexp):
+            # a caller's meta, logged by a build without the write check:
+            # comparing it raised, so nothing folded or purged again. No
+            # expiry: a record in quarantine stays there
+            r.meta.pop("quarantine_expires")
+        elif qexp is not None and qexp <= now:
             r.meta.pop("quarantined", None)
             r.meta.pop("quarantine_expires", None)
             r.meta["quarantine_expired"] = True
@@ -1055,6 +1069,7 @@ class NamespaceStore:
         self._manifest_dirty = False
         self._evicted = False
         self._closed = False
+        self._released = False   # close() finished (see there)
         # scheduled physical purges: [(record_id, deadline_ms)] + id set - the
         # hard-delete deadline is only a guarantee if something can SEE when
         # it comes due without rescanning the whole ops log. The set keeps
@@ -4260,6 +4275,25 @@ class NamespaceStore:
         return st
 
     def close(self) -> None:
+        """Close cleanly and release the namespace. An error still releases
+        it - what was acknowledged is in the log, as after a crash - and is
+        then raised. An interrupted close (Ctrl-C) can be repeated; after a
+        finished one this does nothing: the namespace may be another
+        process's by then, and its garbage is not ours to collect."""
+        if self._released:
+            return
+        try:
+            self._close_cleanly()
+        except Exception:
+            try:
+                self._close_index()
+            finally:
+                self._release_ownership(clean=False)
+                self._released = True
+            raise
+        self._released = True
+
+    def _close_cleanly(self) -> None:
         with self._lock:
             if not self._closed:
                 # closed - not destroyed - from here on: a caller still
@@ -5042,23 +5076,27 @@ class StorageEngine:
         for lock in opening:
             with lock:
                 pass
-        # Out of the table under the engine lock, closed OUTSIDE it: a clean
+        # Claimed under the engine lock, closed OUTSIDE it: a clean
         # close lists and collects the namespace's objects, and that must
         # not hold every other namespace's open (see _evict_locked). Each
         # keeps its open lock until it is closed, so it is not reopened
         # meanwhile; one a destroy is claiming stays for the destroy.
-        claimed: list[tuple[str, NamespaceStore, list]] = []
+        # It leaves the table only once closed: a close() that is interrupted
+        # (Ctrl-C) can then be repeated, and finds what is still open.
         with self._lock:
-            for name in list(self._namespaces):
-                ent = self._claim_open_locked(name)
-                if ent is None:
-                    continue
-                claimed.append((name, self._namespaces.pop(name), ent))
+            names = list(self._namespaces)
         notes: list[tuple[str, dict]] = []
-        for name, nstore, ent in claimed:
-            with nstore._lock:  # an operation in flight on it finishes first
-                pass
+        for name in names:
+            with self._lock:
+                nstore = self._namespaces.get(name)
+                ent = self._claim_open_locked(name) if nstore is not None else None
+            if ent is None:
+                continue
+            # (its close waits for an operation in flight on it)
             notes += self._close_claimed(name, nstore, ent, held=False)
+            with self._lock:
+                if self._namespaces.get(name) is nstore:
+                    del self._namespaces[name]
         # ANN sidecars save in the background at close (evictions included):
         # let those saves land before the process may exit
         from memd.index import ann_usearch

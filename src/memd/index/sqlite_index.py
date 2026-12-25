@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from memd.core import textnorm
-from memd.core.schema import MemoryRecord, Scope, Source, now_ms
+from memd.core.schema import MemoryRecord, Scope, Source, now_ms, ulid_new
 from memd.metrics import METRICS
 
 # entity segments are dot-parts of normalize_entity_key output: folded
@@ -2210,6 +2210,38 @@ class NamespaceIndex:
             row = c.execute("SELECT MIN(source) FROM records WHERE scope_session = ? "
                             "AND kind = 'raw_event' AND rowid > ?", (session_id, after_rowid)).fetchone()
         return None if row[0] is None else int(row[0])
+
+    def note_session_tiers(self, tiers: dict[str, int]) -> None:
+        """Remember, under each meta key, that a session read content of a
+        trust tier: {tier: a mark new with every note}. session_min_source
+        finds raw records only, and only until a purge."""
+        with self._lock:
+            if self._closed:
+                return   # (the append that follows refuses the write)
+            for key, tier in tiers.items():
+                noted = {**self.session_tiers(key), tier: ulid_new()}
+                self._con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (key, json.dumps(noted)))
+            self._con.commit()
+
+    def session_tiers(self, key: str) -> dict[int, str]:
+        """What note_session_tiers left under `key`."""
+        with self._lock:
+            row = self._con.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+        return {int(tier): mark for tier, mark in json.loads(row[0]).items()} if row else {}
+
+    def end_session_tiers(self, key: str, ended: dict[int, str]) -> None:
+        """Forget the notes in `ended`, an earlier session_tiers(key): one
+        made again since has another mark, and stays."""
+        with self._lock:
+            noted = self.session_tiers(key)
+            left = {tier: mark for tier, mark in noted.items() if ended.get(tier) != mark}
+            if left == noted:
+                return
+            if left:
+                self._con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (key, json.dumps(left)))
+            else:
+                self._con.execute("DELETE FROM meta WHERE k=?", (key,))
+            self._con.commit()
 
     def next_valid_from(self, after_ms: int) -> int | None:
         """The first moment after `after_ms` at which a record becomes valid."""

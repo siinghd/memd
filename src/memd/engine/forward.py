@@ -517,10 +517,9 @@ class ForwardServer:
     def stop(self, drain_s: float = 30.0) -> None:
         """Stop serving: new calls are answered "not owner" (the callers
         find the next writer), calls already running finish - within
-        `drain_s` - and then every connection is closed."""
+        `drain_s` - and then every connection is closed. Safe to repeat:
+        after an interrupted stop, the next one finishes it."""
         with self._lock:
-            if self._closing:
-                return
             self._closing = True
         try:
             self._sock.shutdown(socket.SHUT_RDWR)

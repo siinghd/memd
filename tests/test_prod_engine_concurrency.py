@@ -261,6 +261,118 @@ def test_close_waits_for_a_call_that_is_running(tmp_path):
     assert out and out[0]["facts_written"] >= 1
 
 
+# ------------------------------------------------------------ an interrupted close()
+
+def _raise_once(monkeypatch, obj, name, error):
+    """`obj.name` raises `error` the first time and works after that."""
+    real, calls = getattr(obj, name), []
+
+    def once(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise error
+        return real(*args, **kwargs)
+    monkeypatch.setattr(obj, name, once)
+
+
+INTERRUPTED_AT = {
+    "the drain of running calls": lambda m: (m._calls, "drain"),
+    "the endpoint": lambda m: (m._fwd_server, "stop"),
+    "the embed worker": lambda m: (m._embed_worker, "stop"),
+    "maintenance": lambda m: (m._maint, "stop"),
+    "the index flush": lambda m: (m.ns.index, "flush"),
+    "the store": lambda m: (m.ns, "close"),
+    "the garbage of the store": lambda m: (m.ns, "_collect_garbage_now"),
+    "the index": lambda m: (m.ns, "_close_index"),
+    "the ownership": lambda m: (m.ns, "_release_ownership"),
+    "the engine": lambda m: (m.engine, "close"),
+    "another namespace": lambda m: (m.engine.namespace("other"), "_collect_garbage_now"),
+}
+
+
+@pytest.mark.parametrize("where", list(INTERRUPTED_AT))
+def test_an_interrupted_close_can_be_completed(tmp_path, monkeypatch, where):
+    root = tmp_path / "d"
+    m = _mem(root)
+    m.add("before")
+    m.add("before", namespace="other")
+    _raise_once(monkeypatch, *INTERRUPTED_AT[where](m), KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        m.close()
+    with pytest.raises(NamespaceClosedError):
+        m.add("late")
+    m.close()
+    assert not _locks(root)
+    assert _other_process(root) == "1"
+    m.close()
+
+
+@pytest.mark.parametrize("where", [k for k in INTERRUPTED_AT if k != "the engine"])
+def test_a_step_of_close_that_fails_does_not_keep_the_lock(tmp_path, monkeypatch, where):
+    """An error (a full disk) is raised after the other steps have run."""
+    root = tmp_path / "d"
+    m = _mem(root)
+    m.add("before")
+    m.add("before", namespace="other")
+    _raise_once(monkeypatch, *INTERRUPTED_AT[where](m), OSError("disk full"))
+    try:
+        m.close()
+    except OSError as ex:
+        assert "disk full" in str(ex)
+    assert not _locks(root)
+    m.close()
+    assert _other_process(root) == "1"
+
+
+def test_a_store_that_never_closes_cleanly_still_releases_its_lock(tmp_path, monkeypatch):
+    root = tmp_path / "d"
+    m = _mem(root)
+    m.add("before")
+
+    def full(*args, **kwargs):
+        raise OSError("disk full")
+    monkeypatch.setattr(m.ns, "_persist_manifest", full)
+    with pytest.raises(OSError):
+        m.close()
+    assert not _locks(root)
+    assert _other_process(root) == "1"
+
+
+def test_a_second_close_waits_for_the_first(tmp_path):
+    root = tmp_path / "d"
+    m = _mem(root)
+    m.add("I live in Paris", session_id="s")
+    started, real = threading.Event(), m.extractor.extract
+
+    def extract(recs):
+        started.set()
+        time.sleep(0.8)
+        return real(recs)
+    m.extractor.extract = extract
+    call = threading.Thread(target=lambda: m.close_session("s"))
+    call.start()
+    started.wait(5)
+    first = threading.Thread(target=m.close)
+    first.start()
+    time.sleep(0.2)
+    m.close()
+    assert not _locks(root), "close() returned while the namespace was still held"
+    first.join(5)
+    call.join(5)
+
+
+def test_a_close_from_inside_close_returns(tmp_path, monkeypatch):
+    """A signal handler that calls close() while close() runs."""
+    root = tmp_path / "d"
+    m = _mem(root)
+    real = m._maint.stop
+    monkeypatch.setattr(m._maint, "stop", lambda **kw: (m.close(), real(**kw)))
+    t = threading.Thread(target=m.close, daemon=True)
+    t.start()
+    t.join(20)
+    assert not t.is_alive() and not _locks(root)
+
+
 # ------------------------------------------------------------ a constructor that raises
 
 @pytest.mark.parametrize("bad", [

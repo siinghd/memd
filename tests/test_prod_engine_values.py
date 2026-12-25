@@ -54,6 +54,15 @@ BAD_CALLS = {
     "remember valid_from": lambda m, rid: m.remember("x", valid_from=BIG),
     "remember valid_from text": lambda m, rid: m.remember("x", valid_from="soon"),
     "remember org_id list": lambda m, rid: m.remember("x", org_id=["o"]),
+    "add quarantine_expires text": lambda m, rid: m.add("x", meta={"quarantine_expires": "x"}),
+    "add quarantine_expires big": lambda m, rid: m.add("x", meta={"quarantine_expires": BIG}),
+    "add quarantine_expires list": lambda m, rid: m.add("x", meta={"quarantine_expires": [1]}),
+    "add_events quarantine_expires": lambda m, rid: m.add_events(
+        [{"content": "ok"}, {"content": "x", "meta": {"quarantine_expires": "x"}}]),
+    "search as_of": lambda m, rid: m.search("x", as_of=2 ** 63),
+    "search as_of text": lambda m, rid: m.search("x", as_of="2026-01-01"),
+    "find_ids as_of": lambda m, rid: m.find_ids("x", as_of=2 ** 63),
+    "forget as_of": lambda m, rid: m.forget("x", as_of="2026-01-01"),
     "delete list": lambda m, rid: m.delete([rid]),
     "delete empty list": lambda m, rid: m.delete([]),
     "delete hard dict": lambda m, rid: m.delete({"id": rid}, hard=True),
@@ -92,6 +101,10 @@ def test_the_error_names_the_field(tmp_path):
             m.add_events([{"content": "ok"}, {"content": "x", "t_event": BIG}])
         with pytest.raises(ValueError, match="'valid_from'"):
             m.remember("x", valid_from=-BIG)
+        with pytest.raises(ValueError, match="'as_of'"):
+            m.search("x", as_of=BIG)
+        with pytest.raises(ValueError, match="'meta.quarantine_expires'"):
+            m.add("x", meta={"quarantine_expires": "x"})
         with pytest.raises(ValueError, match=r"'events\[0\].user_id'"):
             m.add_events([{"content": "x", "user_id": ["a"]}])
     finally:
@@ -215,6 +228,51 @@ def test_a_namespace_that_holds_such_a_record_opens(tmp_path, mutate, reason, ca
         m.close()
 
 
+@pytest.mark.parametrize("expires", ["x", [1], {"a": 1}])
+@pytest.mark.parametrize("quarantined", [False, True])
+def test_a_logged_quarantine_expiry_that_is_no_time_does_not_stop_a_fold(tmp_path, expires, quarantined):
+    """Compaction and export raised for good, so a hard delete never purged."""
+    root = tmp_path / "d"
+    m = _mem(root)
+    secret = m.add("secret data")[0]
+    m.close()
+    meta = {"quarantine_expires": expires, "k": 1, **({"quarantined": True} if quarantined else {})}
+    bad = _poison(root, lambda d: d.update(meta=meta))
+    m = _mem(root)
+    try:
+        assert bad.encode() in m.export_jsonl()
+        m.delete(secret, hard=True)
+        m.compact(force=True)
+        kept = [json.loads(line) for line in m.export_jsonl().splitlines()]
+        # a record in quarantine stays there: no expiry can release it
+        assert [d["meta"] for d in kept if d["id"] == bad] == [
+            {"k": 1, **({"quarantined": True} if quarantined else {})}]
+        assert len(m.search("bad").items) == (0 if quarantined else 1)
+    finally:
+        m.close()
+    for d, _, names in os.walk(root / "store"):
+        for n in names:
+            with open(os.path.join(d, n), "rb") as f:
+                assert b"secret data" not in f.read(), n
+
+
+def test_a_logged_quarantine_op_with_a_bad_expiry_folds(tmp_path):
+    root = tmp_path / "d"
+    m = _mem(root)
+    rid = m.add("held back")[0]
+    m.close()
+    _poison(root, op={"op": "quarantine", "id": rid, "flag": True, "expires": "x"})
+    m = _mem(root)
+    try:
+        m.compact(force=True)
+        assert rid.encode() in m.export_jsonl()
+        assert not [i for i in m.search("held").items if i.id == rid]
+        with pytest.raises(ValueError, match="op.expires"):
+            m.ns.append_op({"op": "quarantine", "id": rid, "flag": True, "expires": "x"})
+    finally:
+        m.close()
+
+
 def test_a_logged_meta_that_is_not_an_object_reads_back(tmp_path):
     root = tmp_path / "d"
     bad = _poison(root, lambda d: d.update(meta=[1]))
@@ -256,6 +314,22 @@ def test_a_logged_delete_with_a_bad_time_still_deletes(tmp_path):
     try:
         assert m.get(rid) is None
         assert rid.encode() not in m.export_jsonl()
+    finally:
+        m.close()
+
+
+def test_the_storage_append_refuses_a_bad_quarantine_expiry(tmp_path):
+    m = _mem(tmp_path / "d")
+    try:
+        rec = MemoryRecord.create(namespace="default", kind="raw_event", content="x",
+                                  meta={"quarantine_expires": "x"})
+        seq = m.ns.manifest.seq
+        with pytest.raises(ValueError, match="quarantine_expires"):
+            m.ns.append([rec])
+        assert m.ns.manifest.seq == seq
+        for ok in (None, 1, 2 ** 62):
+            m.add("fine", meta={"quarantine_expires": ok})
+        m.compact(force=True)
     finally:
         m.close()
 
