@@ -39,8 +39,8 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 
 from memd.core import textnorm
-from memd.core.schema import (MemoryRecord, now_ms, records_from_jsonl, records_to_jsonl, ulid_new,
-                              ulid_ts_ms)
+from memd.core.schema import (Kind, LinkType, MemoryRecord, bindable, is_time, now_ms, records_from_jsonl,
+                              records_to_jsonl, ulid_new, ulid_ts_ms)
 from memd.metrics import METRICS
 from memd.index.sqlite_index import ImageAborted, NamespaceIndex
 from memd.storage.crypto import KeyCustodyError, KeyEnvelope, NullKeyEnvelope
@@ -218,25 +218,75 @@ def _require_unicode_records(records: list[MemoryRecord]) -> None:
     WAL; the index cannot hold it (UTF-8), and every replay raised: the
     namespace could not open again. Every write path ends here (the three
     doors, extraction, imports, a forwarded write served for another
-    process), so this is the backstop of Memory's own check."""
+    process), so this is the backstop of Memory's own check.
+
+    The same goes for every other value the index cannot hold (_index_fault):
+    a time past signed 64 bits, a list as an id."""
     for rec in records:
+        if not isinstance(rec.meta, dict):
+            raise ValueError(f"field 'meta' must be an object, not {type(rec.meta).__name__}")
         textnorm.require_unicode(rec.to_dict(), "")
+        fault = _index_fault(rec)
+        if fault is not None:
+            raise ValueError(fault[1])
 
 
 def _require_unicode_ops(ops: list[dict]) -> None:
     for op in ops:
         textnorm.require_unicode(op, "op")
+        for k in ("id", "old", "new"):
+            if k in op and not isinstance(op[k], str):
+                raise ValueError(f"field 'op.{k}' must be a record id (a string), "
+                                 f"not {type(op[k]).__name__}")
+        if "at" in op and not is_time(op["at"]):
+            raise ValueError("field 'op.at' is out of range: a time is integer milliseconds "
+                             "in signed 64 bits")
 
 
-def _index_safe(rec: MemoryRecord) -> bool:
-    """Whether the index can hold `rec`: no lone surrogate in a string it
-    stores as written (the JSON columns escape one)."""
-    s = rec.scope
-    p = rec.provenance
-    parts = [rec.id, rec.kind, rec.content, s.org, s.agent, s.user, s.session, p.actor_id,
-             p.session_id, rec.time.superseded_by, rec.embedding_version, *rec.entity_keys,
-             str(rec.meta.get("link_type") or ""), str(rec.meta.get("target") or "")]
-    return textnorm.lone_surrogate("".join(x for x in parts if x)) < 0
+def _index_fault(rec: MemoryRecord) -> tuple[str, str] | None:
+    """Why the index cannot hold `rec` - (metric reason, message naming the
+    field) - or None. SQLite binds no list or dict and no integer past 64
+    bits, and UTF-8 no lone surrogate (the JSON columns escape one)."""
+    t, s, p = rec.time, rec.scope, rec.provenance
+    for name, v, optional in (("t_event", t.t_event, False), ("t_ingested", t.t_ingested, False),
+                              ("valid_from", t.valid_from, True),
+                              ("invalidated_at", t.invalidated_at, True)):
+        if not (is_time(v) or (optional and v is None)):
+            return "time_out_of_range", (f"field 'time.{name}' is out of range: a time is integer "
+                                         "milliseconds in signed 64 bits")
+    texts = {"id": rec.id, "kind": rec.kind, "content": rec.content}
+    texts.update((f"entity_keys[{i}]", k) for i, k in enumerate(rec.entity_keys))
+    ids = {"scope.org": s.org, "scope.agent": s.agent, "scope.user": s.user, "scope.session": s.session,
+           "provenance.actor_id": p.actor_id, "provenance.session_id": p.session_id,
+           "time.superseded_by": t.superseded_by, "embedding_version": rec.embedding_version}
+    if rec.kind == Kind.LINK and rec.meta.get("target"):   # a row of the links table
+        ids["meta.target"] = rec.meta["target"]
+        texts["meta.link_type"] = rec.meta.get("link_type", LinkType.REFERS_TO)
+    for name, v in texts.items():
+        if not isinstance(v, str):
+            return "unindexable_value", f"field {name!r} must be a string, not {type(v).__name__}"
+    for name, v in ids.items():
+        if not bindable(v):
+            return "unindexable_value", (f"field {name!r} must be a string (or an integer of at most "
+                                         f"64 bits), not {type(v).__name__}")
+    joined = "".join(v for v in (*texts.values(), *ids.values()) if isinstance(v, str))
+    if textnorm.lone_surrogate(joined) >= 0:
+        return "lone_surrogate", "a stored string has a lone surrogate; send valid Unicode"
+    return None
+
+
+def _usable_op(op: dict) -> dict:
+    """A logged op as every reader can apply it. delete([id]) logged an op
+    whose target is a list: it names no record, and each fold and replay
+    raised on it. It keeps its place in history (its seq) and does nothing.
+    An op with only a bad time still applies: a delete must not be undone."""
+    if not all(bindable(op.get(k)) for k in ("id", "old", "new")):
+        _log.error("a logged %s op names no record (%s): it is ignored", op.get("op"),
+                   ascii(op.get("id") or op.get("old") or op.get("new"))[:200])
+        return {"op": "ignored", "seq": op.get("seq", 0)}
+    if op.get("at") is not None and not is_time(op["at"]):
+        return {k: v for k, v in op.items() if k != "at"}
+    return op
 
 
 def _frame_iter(data: bytes):
@@ -2788,7 +2838,7 @@ class NamespaceStore:
         skipped that way."""
         if data[:1] == b"{":  # legacy single blob
             try:
-                return [json.loads(self._decrypt_frame(data))], len(data)
+                return [_usable_op(json.loads(self._decrypt_frame(data)))], len(data)
             except ValueError:
                 METRICS.inc("memd_storage_parse_errors_total", where="ops-replay", ns=self.namespace)
                 return [], len(data)
@@ -2812,7 +2862,7 @@ class NamespaceStore:
                 _log.warning("namespace %s: ops log damaged at byte %d; "
                              "resynchronized at byte %d", self.namespace, i, j)
             op, i = got
-            ops.append(op)
+            ops.append(_usable_op(op))
             last = max(last, op["seq"])
             good_end = i
         return ops, good_end
@@ -3078,7 +3128,7 @@ class NamespaceStore:
                 h = json.loads(head)
                 if isinstance(h.get("_seg"), dict):
                     fold_seq = int(h["_seg"].get("fold_seq", 0))
-                    ops = [op for op in h["_seg"].get("ops") or [] if isinstance(op, dict)]
+                    ops = [_usable_op(op) for op in h["_seg"].get("ops") or [] if isinstance(op, dict)]
                     before = {str(k): int(v) for k, v in (h["_seg"].get("before") or {}).items()}
                     recs_data = raw[first_nl + 1 :]
             except (ValueError, TypeError, AttributeError):
@@ -3228,9 +3278,9 @@ class NamespaceStore:
         return plain
 
     def _apply_to_index(self, records: list[MemoryRecord], ops: list[dict], from_replay: bool = False) -> None:
-        if not all(_index_safe(r) for r in records) or any(
+        if any(_index_fault(r) for r in records) or any(
                 textnorm.lone_surrogate(json.dumps(op, ensure_ascii=False)) >= 0 for op in ops if op):
-            records, ops = self._skip_lone_surrogates(records, ops)
+            records, ops = self._skip_unindexable(records, ops)
         items = [(r, None, "") for r in records]
         qflags = {r.id: bool(r.meta.get("quarantined")) for r in records}
         if items:
@@ -3263,24 +3313,33 @@ class NamespaceStore:
                 vec = np.frombuffer(bytes.fromhex(op["vec_hex"]), dtype=np.float32)
                 self.index.set_vector(op["id"], vec, op.get("model", ""))
 
-    def _skip_lone_surrogates(self, records: list[MemoryRecord], ops: list[dict]
-                              ) -> tuple[list[MemoryRecord], list[dict]]:
-        """The records and ops the index can hold. One with a lone surrogate
-        - in a log that a build without the append check wrote - is left
-        out of the index, logged and counted, never raised: a raise here
-        made every open of the namespace fail. The log keeps it (export
-        still holds it); every open skips it again."""
-        good = [r for r in records if _index_safe(r)]
-        good_ops = [op for op in ops if not op or textnorm.lone_surrogate(json.dumps(op, ensure_ascii=False)) < 0]
-        n = (len(records) - len(good)) + (len(ops) - len(good_ops))
-        if n:
-            METRICS.inc("memd_replay_records_skipped_total", n,
-                        help="logged records and ops left out of the index: a lone surrogate in a string",
-                        ns=self.namespace, reason="lone_surrogate")
-            bad = [ascii(r.id) for r in records if not _index_safe(r)] + [
-                ascii(op.get("id") or op.get("old")) for op in ops if op not in good_ops]
-            _log.error("namespace %s: %d logged record(s) or op(s) have a lone surrogate (not valid "
-                       "Unicode) and are left out of the index: %s", self.namespace, n, ", ".join(bad[:10]))
+    def _skip_unindexable(self, records: list[MemoryRecord], ops: list[dict]
+                          ) -> tuple[list[MemoryRecord], list[dict]]:
+        """The records and ops the index can hold. One it cannot (see
+        _index_fault) - in a log that a build without the append check
+        wrote - is left out of the index, logged and counted, never raised:
+        a raise here made every open of the namespace fail. The log keeps
+        it (export still holds it); every open skips it again."""
+        good, good_ops = [], []
+        bad: dict[str, list[str]] = {}
+        for r in records:
+            fault = _index_fault(r)
+            if fault is None:
+                good.append(r)
+            else:
+                bad.setdefault(fault[0], []).append(f"{ascii(r.id)} ({fault[1]})")
+        for op in ops:
+            if not op or textnorm.lone_surrogate(json.dumps(op, ensure_ascii=False)) < 0:
+                good_ops.append(op)
+            else:
+                bad.setdefault("lone_surrogate", []).append(
+                    f"{ascii(op.get('id') or op.get('old'))} (an op with a lone surrogate)")
+        for reason, what in bad.items():
+            METRICS.inc("memd_replay_records_skipped_total", len(what),
+                        help="logged records and ops left out of the index: it cannot hold a value of theirs",
+                        ns=self.namespace, reason=reason)
+            _log.error("namespace %s: %d logged record(s) or op(s) hold a value the index cannot "
+                       "store and are left out of it: %s", self.namespace, len(what), ", ".join(what[:10]))
         return good, good_ops
 
     def _persist_manifest(self, fence: bool = True) -> None:

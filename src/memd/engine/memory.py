@@ -29,7 +29,8 @@ from typing import Any, Callable
 import numpy as np
 
 from memd.core import textnorm
-from memd.core.schema import ExtractorInfo, Kind, MemoryRecord, Scope, Source, now_ms, ulid_new
+from memd.core.schema import (ExtractorInfo, Kind, MemoryRecord, Scope, Source, now_ms, parse_time, require_bindable,
+                              ulid_new)
 from memd.engine import forward as _fw
 from memd.index.ann_usearch import requested_vector_index, resolve_vector_index, vector_index_config
 from memd.index.sqlite_index import IndexFilter
@@ -297,7 +298,10 @@ def _guard_input(content: str, meta: dict[str, Any] | None, **fields: Any) -> No
     stored string - the content, the meta keys and values, and `fields`
     (ids, scope, entity keys) - must be valid Unicode: a lone surrogate
     made the WAL unreplayable (see storage.engine._require_unicode_records,
-    the backstop for the paths that do not come through here)."""
+    the backstop for the paths that do not come through here). `meta` must
+    be a dict: the log took a list, and no open could read it back."""
+    if meta and not isinstance(meta, dict):
+        raise ValueError(f"field 'meta' must be an object, not {type(meta).__name__}")
     textnorm.require_unicode({"content": content, "meta": meta, **fields}, "")
     if len(content.encode("utf-8", errors="replace")) > MAX_CONTENT_BYTES:
         raise ValueError(f"content exceeds {MAX_CONTENT_BYTES} byte cap")
@@ -308,6 +312,30 @@ def _guard_input(content: str, meta: dict[str, Any] | None, **fields: Any) -> No
             raise ValueError(f"meta not JSON-serializable: {e}") from e
         if len(blob.encode()) > MAX_META_BYTES:
             raise ValueError(f"serialized meta exceeds {MAX_META_BYTES} byte cap")
+
+
+def _guard_ids(prefix: str = "", **ids: Any) -> None:
+    """The ids of a write: what the index cannot bind (a list, a dict) is
+    refused here, before the log takes it."""
+    for name, value in ids.items():
+        require_bindable(value, prefix + name)
+
+
+def _guard_record_id(record_id: Any) -> None:
+    if not isinstance(record_id, str):
+        # delete(m.add(...)) is an easy mistake: add() returns a list
+        raise ValueError(f"a record id must be a string, not {type(record_id).__name__}")
+
+
+def _event_checked(e: Any, i: int) -> Any:
+    """One event of a batch, its ids checked and its t_event an integer."""
+    if not isinstance(e, dict):
+        return e
+    _guard_ids(f"events[{i}].", **{k: e.get(k) for k in
+                                   ("session_id", "user_id", "agent_id", "org_id", "actor_id")})
+    if e.get("t_event") is None:
+        return e
+    return {**e, "t_event": parse_time(e["t_event"], f"events[{i}].t_event")}
 
 
 def _guard_kind(kind: str) -> str:
@@ -1124,6 +1152,9 @@ class Memory:
                      org_id=org_id, role=role, kind=kind, actor_id=actor_id,
                      source=source if isinstance(source, str) else None)
         _guard_kind(kind)
+        _guard_ids(session_id=session_id, user_id=user_id, agent_id=agent_id, org_id=org_id,
+                   actor_id=actor_id)
+        t_event = parse_time(t_event, "t_event")
         run = self._forward(namespace, "add", lambda: dict(
             content=content, session_id=session_id, user_id=user_id, agent_id=agent_id,
             org_id=org_id, role=role, kind=kind, source=_source_name(source), actor_id=actor_id,
@@ -1188,6 +1219,7 @@ class Memory:
             raise ValueError(f"batch exceeds {MAX_BATCH_EVENTS} events; split the call")
         for i, e in enumerate(events):
             textnorm.require_unicode(e, f"events[{i}]")
+        events = [_event_checked(e, i) for i, e in enumerate(events)]
         run = self._forward(namespace, "add_events", lambda: {"events": [
             dict(e, source=_source_name(e["source"])) if isinstance(e, dict) and "source" in e else e
             for e in events]}, n_ids=len(events))
@@ -1280,6 +1312,9 @@ class Memory:
                      user_id=user_id, agent_id=agent_id, org_id=org_id, actor_id=actor_id,
                      source=source if isinstance(source, str) else None)
         _guard_kind(kind)
+        _guard_ids(session_id=session_id, user_id=user_id, agent_id=agent_id, org_id=org_id,
+                   actor_id=actor_id)
+        t_event, valid_from = parse_time(t_event, "t_event"), parse_time(valid_from, "valid_from")
         run = self._forward(namespace, "remember", lambda: dict(
             content=content, kind=kind, entity_keys=entity_keys, session_id=session_id,
             user_id=user_id, agent_id=agent_id, org_id=org_id, source=_source_name(source),
@@ -2269,6 +2304,7 @@ class Memory:
         if impl is not None:
             return impl.delete(record_id, hard=hard, namespace=namespace)
         self._writable("delete")
+        _guard_record_id(record_id)
         run = self._forward(namespace, "delete", lambda: dict(record_id=record_id, hard=hard, actor=actor))
         if not run.here:
             return run.result
@@ -2310,6 +2346,8 @@ class Memory:
         ids = [rid for rid in record_ids if rid]
         if not ids:
             return 0
+        for rid in ids:
+            _guard_record_id(rid)
         run = self._forward(namespace, "delete_many", lambda: dict(record_ids=ids, hard=hard, actor=actor))
         if not run.here:
             return run.result

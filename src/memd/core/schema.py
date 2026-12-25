@@ -7,6 +7,8 @@ records (facts, links, procedures, summaries, pins).
 from __future__ import annotations
 
 import json
+import math
+import operator
 import os
 import secrets
 import time as _time
@@ -40,6 +42,65 @@ def ulid_ts_ms(u: str) -> int:
 
 def now_ms() -> int:
     return int(_time.time() * 1000)
+
+
+# ---------------------------------------------------------------------------
+# What a record may hold. The log is JSON and takes any value; the index is
+# SQLite, whose integers have 64 bits and which binds no list or dict. A value
+# that only the log could take was durable and then failed every replay, so
+# each write path checks with these before it logs anything.
+
+INT64_MIN, INT64_MAX = -2 ** 63, 2 ** 63 - 1
+
+
+def bindable(value: Any) -> bool:
+    """Whether the index can store `value` in a text column: a string, a
+    number of at most 64 bits, or nothing."""
+    if isinstance(value, int):
+        return INT64_MIN <= value <= INT64_MAX
+    return value is None or isinstance(value, (str, float))
+
+
+def require_bindable(value: Any, field: str) -> None:
+    """Raise ValueError unless `value` may be an id (user_id, session_id,
+    actor_id, ...). Numbers pass: applications use integer user ids."""
+    if not bindable(value):
+        what = "an integer of more than 64 bits" if isinstance(value, int) else type(value).__name__
+        raise ValueError(f"field {field!r} must be a string (or an integer of at most 64 bits), not {what}")
+
+
+def is_time(value: Any) -> bool:
+    """A time as the index holds it: integer ms in signed 64 bits."""
+    return isinstance(value, int) and INT64_MIN <= value <= INT64_MAX
+
+
+def parse_time(value: Any, field: str) -> int | None:
+    """A caller's time (Unix ms) as an integer, None for None. A float or
+    the text of an integer is converted; anything else - an ISO date, NaN, a
+    value past signed 64 bits - is a ValueError that names the field."""
+    if value is None:
+        return None
+    try:
+        out = int(value) if isinstance(value, (str, float)) else operator.index(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"field {field!r} must be a time in integer milliseconds since the Unix "
+                         f"epoch, not {str(value)[:40]!r}") from None
+    if not is_time(out):
+        raise ValueError(f"field {field!r} is out of range: a time is integer milliseconds in "
+                         "signed 64 bits")
+    return out
+
+
+def _logged_time(value: Any) -> Any:
+    """A time read back from a log or an export. One that no longer converts
+    is kept as it is: raising here made the whole frame unreadable, and the
+    namespace could not open. The index leaves such a record out."""
+    if isinstance(value, str) or (isinstance(value, float) and math.isfinite(value)):
+        try:
+            return int(value)
+        except ValueError:
+            return value
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -224,10 +285,10 @@ class TimeAxis:
         d = d or {}
         now = now_ms()
         return cls(
-            t_event=int(d.get("t_event", now)),
+            t_event=_logged_time(d.get("t_event", now)),
             t_ingested=int(d.get("t_ingested", now)),
-            valid_from=d.get("valid_from"),
-            invalidated_at=d.get("invalidated_at"),
+            valid_from=_logged_time(d.get("valid_from")),
+            invalidated_at=_logged_time(d.get("invalidated_at")),
             superseded_by=d.get("superseded_by"),
         )
 
@@ -269,6 +330,7 @@ class MemoryRecord:
         record_id: str | None = None,
     ) -> "MemoryRecord":
         now = now_ms()
+        t_event = parse_time(t_event, "t_event")
         prov = Provenance(
             source=source if isinstance(source, Source) else Source.parse(source),
             actor_id=actor_id,
@@ -276,7 +338,8 @@ class MemoryRecord:
             lineage=list(lineage),
             extractor=extractor,
         )
-        ta = TimeAxis(t_event=t_event if t_event is not None else now, t_ingested=now, valid_from=valid_from)
+        ta = TimeAxis(t_event=t_event if t_event is not None else now, t_ingested=now,
+                      valid_from=parse_time(valid_from, "valid_from"))
         return MemoryRecord(
             id=record_id or ulid_new(now),
             namespace=namespace,
@@ -307,8 +370,14 @@ class MemoryRecord:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "MemoryRecord":
+        rid, meta = d["id"], d.get("meta") or {}
+        if not isinstance(rid, str):
+            rid = json.dumps(rid)   # every fold keys on the id: it must hash
+        if not isinstance(meta, dict):
+            # add(meta=[...]) reached the log once; the readers expect a dict
+            meta = {"not_an_object": meta}
         return cls(
-            id=d["id"],
+            id=rid,
             namespace=d["namespace"],
             kind=d["kind"],
             content=d["content"],
@@ -317,7 +386,7 @@ class MemoryRecord:
             time=TimeAxis.from_dict(d.get("time")),
             entity_keys=list(d.get("entity_keys") or []),
             embedding_version=d.get("embedding_version"),
-            meta=dict(d.get("meta") or {}),
+            meta=dict(meta),
             deleted=bool(d.get("deleted", False)),
         )
 
