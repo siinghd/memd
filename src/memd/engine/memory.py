@@ -14,6 +14,8 @@ packing as an experimental opt-in).
 from __future__ import annotations
 
 import contextlib
+import functools
+import hashlib
 import json
 import logging
 import os
@@ -230,8 +232,13 @@ class SearchResult:
 class SessionTaint:
     """Session taint: explicit writes inherit the session's lowest ingested
     trust tier - an agent processing web content cannot mint user-tier facts
-    from it."""
+    from it.
+
+    In memory only a cache: `seeded` says that min_tier also covers the
+    session's records in the index (see Memory._taint_cap), which outlive a
+    restart and an LRU eviction."""
     min_tier: int = 5
+    seeded: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def observe(self, tier: int) -> None:
@@ -240,33 +247,41 @@ class SessionTaint:
 
 
 class TaintStore:
-    """Bounded session-taint map: sessions are dropped on close and on LRU
+    """Bounded session-taint map, keyed by (namespace, session id): one
+    Memory serves every namespace, and tenants use the same session names.
+    Sessions are dropped on close and on LRU
     overflow (oldest first) so a long-lived process can't leak memory.
     Dict mutations are serialized: server threadpools hit get() concurrently."""
 
     def __init__(self, max_sessions: int = 10_000):
-        self._taints: "dict[str, SessionTaint]" = {}
+        self._taints: "dict[tuple[str, str], SessionTaint]" = {}
         self._lock = threading.Lock()
         self.max_sessions = max_sessions
 
-    def get(self, session_id: str) -> SessionTaint:
+    def get(self, namespace: str, session_id: str) -> SessionTaint:
+        key = (namespace, str(session_id))
         with self._lock:
-            t = self._taints.get(session_id)
+            t = self._taints.get(key)
             if t is None:
                 if len(self._taints) >= self.max_sessions:
                     oldest = next(iter(self._taints))
                     self._taints.pop(oldest, None)
                 t = SessionTaint()
-                self._taints[session_id] = t
+                self._taints[key] = t
             else:
                 # refresh LRU position
-                self._taints.pop(session_id, None)
-                self._taints[session_id] = t
+                self._taints.pop(key, None)
+                self._taints[key] = t
             return t
 
-    def drop(self, session_id: str) -> None:
+    def drop(self, namespace: str, session_id: str) -> None:
         with self._lock:
-            self._taints.pop(session_id, None)
+            self._taints.pop((namespace, str(session_id)), None)
+
+    def drop_namespace(self, namespace: str) -> None:
+        with self._lock:
+            for key in [k for k in self._taints if k[0] == namespace]:
+                del self._taints[key]
 
     def __len__(self) -> int:
         with self._lock:
@@ -536,8 +551,6 @@ class _NullAuditLog:
 def forget_fingerprint(ids: list[str]) -> str:
     """Identifies the exact set of ids a forget() preview showed: a confirm
     that passes it back deletes nothing unless it would delete that set."""
-    import hashlib
-
     return hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()[:32]
 
 
@@ -1198,7 +1211,7 @@ class Memory:
         else:
             self._embed_worker.submit(ns.namespace, rec.id, rec.content)
         if session_id:
-            self._taint(session_id).observe(int(src))
+            self._taint(ns.namespace, session_id).observe(int(src))
         self._audit_for(ns.namespace).append(actor=actor_id or role, action="add", target=rec.id, detail={"kind": kind, "source": src.name})
         return [rec.id]
 
@@ -1275,7 +1288,7 @@ class Memory:
             else:
                 self._embed_worker.submit(ns.namespace, rec.id, rec.content)
         for sid, tier in taint_updates:
-            self._taint(sid).observe(tier)
+            self._taint(ns.namespace, sid).observe(tier)
         self._audit_for(ns.namespace).append(
             actor="batch", action="add_events", target=f"{len(records)} events",
             detail={"quarantined": len(quarantined_flags)},
@@ -1326,7 +1339,7 @@ class Memory:
             return run.ids[0]
         src = source if isinstance(source, Source) else Source.parse(source)
         if session_id:
-            cap = self._taint(session_id).min_tier
+            cap = self._taint_cap(ns, session_id)
             if int(src) > cap:
                 src = Source(cap)
         org_id, agent_id = org_id or None, agent_id or None
@@ -1519,8 +1532,6 @@ class Memory:
     def _audit_target_for_query(self, query: str) -> str:
         if self._audit_query_text:
             return query[:80]
-        import hashlib
-
         # surrogatepass: a lone surrogate (JSON lets "\ud800" through) is not
         # UTF-8, and plain encode() made search() raise UnicodeEncodeError
         return "q:" + hashlib.sha256(query.encode("utf-8", "surrogatepass")).hexdigest()[:12]
@@ -2101,6 +2112,7 @@ class Memory:
         ns.index.flush()
         self._audit_for(ns.namespace).flush()
         t0 = time.monotonic()
+        swept = ns.index.max_rowid()   # what the session reads from here on is the next one's
         seg_records = ns.index.records_of_session(session_id, user_id=user_id)
         to_extract = seg_records if extract_limit is None else seg_records[:max(0, int(extract_limit))]
         try:
@@ -2141,7 +2153,7 @@ class Memory:
         # the facts are durable: a fold that refuses (a damaged log frame)
         # leaves the session unfolded - "" - and is surfaced, never raised
         seg_name = ns.maintain_rotate(f"session-close:{session_id}")
-        self._taints.drop(session_id)  # taint is per-session; closed = gone
+        self._end_taint(ns, session_id, swept)  # taint is per-session; closed = gone
         self._enforce_purge_deadlines(ns)  # segment fold enforces due purges too
         self._audit_for(ns.namespace).append(actor="system", action="close_session", target=session_id,
                           detail={"facts": facts_written, "segment": seg_name})
@@ -2634,6 +2646,7 @@ class Memory:
         ns_store.mark_destroyed()
         ok = self.engine.destroy_namespace(name)
         self._bump_epoch(name)
+        self._taints.drop_namespace(name)
         # The shredded namespace's ledger was encrypted under a data key that
         # no longer exists: its buffered tail is undecryptable, and appending
         # to it would re-create BOTH the object and a fresh data key beneath a
@@ -2853,8 +2866,37 @@ class Memory:
                 self._shredded.pop(namespace, None)
         return store
 
-    def _taint(self, session_id: str) -> SessionTaint:
-        return self._taints.get(session_id)
+    def _taint(self, namespace: str, session_id: str) -> SessionTaint:
+        return self._taints.get(namespace, session_id)
+
+    def _taint_cap(self, ns, session_id: str) -> int:
+        """The lowest tier the session has seen since it was last closed.
+        The first ask reads it from the session's records: the map in memory
+        starts empty after a restart and forgets sessions past its bound,
+        and a web page's session then wrote user-tier facts."""
+        t = self._taint(ns.namespace, session_id)
+        if not t.seeded:
+            closed_at = int(ns.index.get_meta(self._closed_key(session_id)) or 0)
+            seen = ns.index.session_min_source(session_id, after_rowid=closed_at)
+            if seen is not None:
+                t.observe(seen)
+            t.seeded = True
+        return t.min_tier
+
+    def _end_taint(self, ns, session_id: str, swept: int) -> None:
+        """A closed session's taint ends; its records stay. A mark in the
+        index says up to which one, for a later session of the same id. The
+        index is derived: rebuilt without the mark, the old taint applies
+        again - the safe side."""
+        seen = ns.index.session_min_source(session_id)
+        if seen is not None and seen < int(Source.USER):
+            ns.index.set_meta(self._closed_key(session_id), str(swept))
+        self._taints.drop(ns.namespace, session_id)
+
+    @staticmethod
+    def _closed_key(session_id: str) -> str:
+        # hashed: a session id may name a person, and no purge scrubs meta
+        return "session_closed:" + hashlib.sha256(str(session_id).encode()).hexdigest()[:32]
 
     def _bump_epoch(self, ns: str | None = None) -> None:
         """Invalidate the search cache for one namespace on write (O(1));
