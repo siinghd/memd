@@ -523,7 +523,7 @@ CORE_COUNTERS = {
     "memd_purges_scheduled_total": "due hard-delete purges handed to background maintenance",
     "memd_maintenance_failures_total": "background maintenance runs that raised",
     "memd_storage_parse_errors_total": "corrupt frames skipped in replay/load",
-    "memd_audit_flush_failures_total": "audit entries lost to I/O errors",
+    "memd_audit_flush_failures_total": "audit flushes that failed (the entries wait for the next flush)",
     "memd_audit_checkpoint_failures_total": "audit tail checkpoints not persisted (slow open next time)",
     "memd_audit_rotations_total": "audit ledger segments sealed",
     "memd_audit_appends_dropped_total": "audit appends discarded for a shredded namespace",

@@ -26,6 +26,7 @@ import threading
 from typing import Callable, NamedTuple
 
 from memd.core.schema import now_ms
+from memd.metrics import METRICS
 from memd.storage.crypto import find_frame
 from memd.storage.objectstore import ObjectStore, PreconditionFailed, unwritten
 
@@ -101,7 +102,9 @@ class AuditLog:
     # history you deliberately discarded.
     _chain_start = "0" * 64
     rotate_bytes = ROTATE_BYTES
-    _cut: int | None = None   # where a torn tail starts, until _repair cuts it off
+    # where a torn tail (or what a failed append left) starts, until _repair
+    # cuts it off
+    _cut: int | None = None
     # the size up to which the live ledger is fsynced, stamped in each entry
     # ("synced"): proof that what is before it was durable (see _torn_at).
     # None on an object store, where an append is whole or absent
@@ -184,17 +187,11 @@ class AuditLog:
                     self._pruned += 1
                     if anchor:
                         self._chain_start = anchor
-                    from memd.metrics import METRICS
-
                     METRICS.inc("memd_audit_segments_pruned_total",
                                 help="audit segments dropped past the retention bound")
             self._checkpoint(0)
-            from memd.metrics import METRICS
-
             METRICS.inc("memd_audit_rotations_total", help="audit ledger segments sealed")
         except Exception:
-            from memd.metrics import METRICS
-
             METRICS.inc("memd_audit_rotation_failures_total",
                         help="audit ledger rotations that failed (ledger keeps growing)")
 
@@ -316,8 +313,6 @@ class AuditLog:
                                           hint=True, fence=False)
                 except PreconditionFailed:
                     self._state_ver = _UNKNOWN
-                    from memd.metrics import METRICS
-
                     METRICS.inc("memd_audit_checkpoint_conflicts_total",
                                 help="audit checkpoints skipped: the sidecar changed under us")
         except Exception:
@@ -325,8 +320,6 @@ class AuditLog:
             # optimization and the full-read path reproduces it exactly, so a
             # store that cannot put (or an I/O error) must degrade to the slow
             # open - never propagate into the caller's write.
-            from memd.metrics import METRICS
-
             METRICS.inc("memd_audit_checkpoint_failures_total")
 
     def _load_tail(self) -> str:
@@ -488,12 +481,33 @@ class AuditLog:
 
     def _repair(self) -> None:
         """(before this ledger writes - so by the namespace's writer) Cut a
-        torn tail off (see _torn_at)."""
+        torn tail off (see _torn_at), or what a failed append left (_write)."""
         if self._cut is not None:
-            self.store.truncate(self.key, self._cut)
+            if self.store.size(self.key) > self._cut:
+                self.store.truncate(self.key, self._cut)
+                _log.warning("memd: cut the entries of an interrupted write off the end of the audit "
+                             "ledger %s", self.key)
             self._cut = None
-            _log.warning("memd: cut the entries of an interrupted write off the end of the audit "
-                         "ledger %s", self.key)
+
+    def _write(self, blob: bytes) -> None:
+        """Append sealed entries. If this raises, none of them counts as
+        written, and the same bytes can be written again: what a local file
+        kept of them is cut off first. An object store has them whole or not
+        at all, and does not always know which; read() leaves out an entry
+        that is there twice."""
+        self._repair()
+        start = self.store.size(self.key) if self._is_file() else None
+        try:
+            size = self.store.append(self.key, blob)
+        except BaseException:
+            self._cut = start
+            raise
+        # append() returns the new size, so neither the checkpoint nor the
+        # rotate check needs to re-measure it: two extra round trips per
+        # flush on a remote store, for a number we were already handed.
+        self._note_synced(size)
+        self._checkpoint(size)
+        self._maybe_rotate(size)
 
     @staticmethod
     def _last_hash(data: bytes) -> str:
@@ -507,12 +521,12 @@ class AuditLog:
 
     def append(self, actor: str, action: str, target: str, detail: dict | None = None) -> None:
         with self._lock:
-            self._repair()
-            self.store.append(self.key, self._seal(actor, action, target, detail))
-            size = self._size()
-            self._note_synced(size)
-            self._checkpoint(size)
-            self._maybe_rotate(size)
+            tail = self._tail_hash
+            try:
+                self._write(self._seal(actor, action, target, detail))
+            except BaseException:
+                self._tail_hash = tail   # the next entry chains to what is there
+                raise
 
     def read(self) -> list[dict]:
         return self._read_tagged()[0]
@@ -580,7 +594,15 @@ class BufferedAuditLog(AuditLog):
     Trade-off (documented honestly for the embedded threat model): a hard
     crash can lose the last few audit ENTRIES while losing no memory data.
     Hosted compliance deployments flip this to synchronous via flush_every=1.
+
+    A flush that fails keeps its entries, sealed as they are, and the next
+    one writes them: a full disk for a moment costs no entry and no link of
+    the chain. While the store stays broken, at most MAX_KEPT entries wait.
+    Then the NEWEST are dropped (memd_audit_entries_dropped_total), before
+    they are sealed: dropping one that is in the chain already would break it.
     """
+
+    MAX_KEPT = 4096
 
     def __init__(self, store, key: str, envelope=None, flush_every: int = 32):
         super().__init__(store, key, envelope)
@@ -591,34 +613,32 @@ class BufferedAuditLog(AuditLog):
 
     def append(self, actor: str, action: str, target: str, detail: dict | None = None) -> None:
         with self._lock:
-            self._buffer.append(self._seal(actor, action, target, detail))
             self._since += 1
+            if self._full() and self._since >= self.flush_every:
+                self.flush()
+            if self._full():
+                METRICS.inc("memd_audit_entries_dropped_total")
+                return
+            self._buffer.append(self._seal(actor, action, target, detail))
             if self._since >= self.flush_every:
                 self.flush()
+
+    def _full(self) -> bool:
+        return len(self._buffer) >= max(self.MAX_KEPT, self.flush_every)
 
     def flush(self) -> None:
         with self._lock:
             if not self._buffer:
                 return
-            blob = b"".join(self._buffer)
-            self._buffer.clear()
             self._since = 0
             try:
-                self._repair()
-                # append() returns the new size, so neither the checkpoint nor
-                # the rotate check needs to re-measure it. Letting each call
-                # _size() cost two extra round trips per flush on a remote
-                # store, for a number we were already handed.
-                size = self.store.append(self.key, blob)
-                self._note_synced(size)
-                self._checkpoint(size)
-                self._maybe_rotate(size)
+                self._write(b"".join(self._buffer))
             except OSError:
-                from memd.metrics import METRICS
-
+                # availability over tail-durability in embedded mode
+                # (documented trade-off): the caller's operation goes on
                 METRICS.inc("memd_audit_flush_failures_total")
-                # availability over tail-durability in embedded mode (documented
-                # trade-off); entries are dropped, chain stays verifiable
+            else:
+                self._buffer.clear()
 
     def _read_tagged(self) -> tuple[list[dict], int | None]:
         # flush first so buffered entries are included in the parsed result
