@@ -69,6 +69,15 @@ def require_bindable(value: Any, field: str) -> None:
         raise ValueError(f"field {field!r} must be a string (or an integer of at most 64 bits), not {what}")
 
 
+def id_text(value: Any) -> Any:
+    """An integer id as text; anything else unchanged. Applications use
+    integer user ids. The index holds ids as text, so a record written for
+    user 7 was found with "7" but not with 7."""
+    if isinstance(value, int) and not isinstance(value, bool) and bindable(value):
+        return str(value)
+    return value
+
+
 def is_time(value: Any) -> bool:
     """A time as the index holds it: integer ms in signed 64 bits."""
     return isinstance(value, int) and INT64_MIN <= value <= INT64_MAX
@@ -154,6 +163,12 @@ class Scope:
     user: str | None = None
     session: str | None = None
 
+    def __post_init__(self) -> None:
+        for f in ("org", "agent", "user", "session"):
+            v = getattr(self, f)
+            if v is not None and not isinstance(v, str):
+                object.__setattr__(self, f, id_text(v))   # (frozen)
+
     def normalized(self) -> "Scope":
         return self
 
@@ -238,6 +253,9 @@ class Provenance:
     session_id: str | None = None
     lineage: list[str] = field(default_factory=list)  # record ids this was derived from
     extractor: ExtractorInfo | None = None
+
+    def __post_init__(self) -> None:
+        self.actor_id, self.session_id = id_text(self.actor_id), id_text(self.session_id)
 
     def to_dict(self) -> dict:
         return {

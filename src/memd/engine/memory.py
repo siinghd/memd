@@ -32,7 +32,7 @@ from typing import Any, Callable
 import numpy as np
 
 from memd.core import textnorm
-from memd.core.schema import (ExtractorInfo, Kind, MemoryRecord, Scope, Source, is_time, now_ms, parse_time,
+from memd.core.schema import (ExtractorInfo, Kind, MemoryRecord, Scope, Source, id_text, is_time, now_ms, parse_time,
                               require_bindable, ulid_new)
 from memd.engine import forward as _fw
 from memd.index.ann_usearch import requested_vector_index, resolve_vector_index, vector_index_config
@@ -1310,8 +1310,8 @@ class Memory:
         if self._applied(ns, run.ids):
             return list(run.ids)
         src = self._resolve_source(source, role)
-        org_id, agent_id = org_id or None, agent_id or None
-        user_id, session_id = user_id or None, session_id or None
+        org_id, agent_id = id_text(org_id) or None, id_text(agent_id) or None
+        user_id, session_id = id_text(user_id) or None, id_text(session_id) or None
         scope = Scope(org=org_id, agent=agent_id, user=user_id, session=session_id)
         rec = MemoryRecord.create(
             namespace=ns.namespace,
@@ -1381,10 +1381,10 @@ class Memory:
             _guard_input(e["content"], e.get("meta"))
             _guard_kind(e.get("kind", Kind.RAW_EVENT))
             src = self._resolve_source(e.get("source"), e.get("role", "user"))
-            session_id = e.get("session_id") or None
-            user_id = e.get("user_id") or None
-            agent_id = e.get("agent_id") or None
-            org_id = e.get("org_id") or None
+            session_id = id_text(e.get("session_id")) or None
+            user_id = id_text(e.get("user_id")) or None
+            agent_id = id_text(e.get("agent_id")) or None
+            org_id = id_text(e.get("org_id")) or None
             scope = Scope(org=org_id, agent=agent_id, user=user_id, session=session_id)
             rec = MemoryRecord.create(
                 namespace=ns.namespace,
@@ -1473,12 +1473,12 @@ class Memory:
         if self._applied(ns, run.ids):
             return run.ids[0]
         src = source if isinstance(source, Source) else Source.parse(source)
+        user_id, session_id = id_text(user_id) or None, id_text(session_id) or None
         if session_id:
             cap = self._taint_cap(ns, session_id)
             if int(src) > cap:
                 src = Source(cap)
-        org_id, agent_id = org_id or None, agent_id or None
-        user_id, session_id = user_id or None, session_id or None
+        org_id, agent_id = id_text(org_id) or None, id_text(agent_id) or None
         # folded as extracted keys are (NFKC, casefold; all-ASCII keys: only
         # lowercased, as before), so one key in two forms is one cluster
         ekeys = [textnorm.fold(k.strip()) for k in (entity_keys or []) if k.strip()][:8]

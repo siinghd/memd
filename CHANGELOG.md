@@ -6,7 +6,70 @@ wrong and how it showed. It also gives the numbers before and after, when they e
 
 ## [Unreleased]
 
+This release corrects data loss, security and correctness defects. The data
+loss and the open failures also occur in 0.5.2, so we recommend that you
+upgrade.
+
+**Before you upgrade, read these points:**
+
+- Make sure that your backups contain records. `memd export` ignored
+  `MEMD_DATA` and could write an empty file with exit code 0.
+- If you changed `MEMD_ADMIN_KEY` in the past, the old key continued to
+  work. It stops at the first start of this version. In a cluster, set the
+  same key on all nodes.
+- If you revoked a key in a cluster with `MEMD_STATE_DIR`, revoke it again.
+- A key pinned to one user cannot export a namespace.
+- A second `Memory` on the same path in one process forwards to the first
+  one. A `Memory` from before a fork raises an error in the child.
+- A write raises `OSError` if its fsync fails. A call after `close()` raises
+  `NamespaceClosedError`.
+- The first open changes the index to schema version 4.
+- The entries below mark each other change in behaviour.
+
+### Security
+- **A replaced `MEMD_ADMIN_KEY` stops working (behaviour change).** Each
+  server start wrote the operator key to `keys.toml.json` under a new id,
+  and the next start loaded all of them. Thus an old key kept full access to
+  every namespace after the operator changed or removed it, and `memd key
+  revoke` removed only one of its records. memd now keeps this key in memory
+  only. A server start removes the records of earlier versions, and no load
+  honours them. Keys from `memd key create` do not change, also a `*` key
+  with the name `admin`. The operator key is no longer in `memd key list`,
+  and its id in the audit log is `admin`. In a cluster, set the same key on
+  every node: during a node-by-node change, nodes refuse (401) the key of
+  the others. Hosted mode did not have this defect.
+- **A key pinned to one user cannot export the namespace (behaviour
+  change).** `POST /v1/ns/{ns}/export` ignored the pin and returned the
+  records of all users. It now answers 403, unless the key also has the
+  override capability.
+- **The 8 MiB body limit also applies to chunked requests.** The server
+  looked only at `Content-Length`, and it read the body before it checked
+  the key. One request of 300 MiB without a key increased the memory of the
+  process from 85 to 693 MiB. The server now counts the bytes that it reads
+  and answers 413 at the limit (peak in the same probe: 96 MiB).
+- **A large body without a key stops the server for less time.** The checks
+  of a JSON body ran on the event loop before the key check. One request
+  with 8 MiB of small values stopped all routes, `/health` included, for 2.7
+  to 4.5 seconds. memd now checks a body in one pass and parses a body
+  larger than 64 KiB on a thread (1.0 to 1.3 seconds in the same probe on a
+  loaded machine).
+- **Failed authentications no longer lock out valid keys that share the
+  address (behaviour change).** After 30 failures from one address, each
+  request from it got 429, also with a valid key. Behind a proxy that is not
+  on loopback, one anonymous client could block all tenants. memd now checks
+  the key first. Missing and bad keys still get 429, and so does the
+  operator key, because a person chose it and it can be guessable. A valid
+  request does not end the block.
+- memd logs one warning when `X-Forwarded-For` comes from a peer that is not
+  trusted. The docs now tell how to set `FORWARDED_ALLOW_IPS` for a proxy
+  that is not on loopback.
+
 ### Added
+- **`memd rebuild-index`.** It builds the search index of a namespace again
+  from the log and the segments, and then embeds the records again. Before,
+  only `rebuild_index()` in Python did this. Stop the process that holds the
+  namespace first.
+- **`memd --version`.**
 - **The bm25 lane finds CJK text.** FTS5 (`porter ascii`) and tantivy
   indexed an unspaced run of Chinese, Japanese or Korean characters as one
   token. Thus only that exact run found it: "東京タワー" did not find
@@ -56,18 +119,17 @@ wrong and how it showed. It also gives the numbers before and after, when they e
     memd selects them evenly over the query. Before, a CJK query of 50,000
     characters had 50,000 terms and took 26 s. Now it takes 58 ms on 10,000
     records. A query keeps all of its ASCII terms, as before.
-  - The index schema is now version 3. The first open of an older store
+  - The index schema is now version 4. The first open of an older store
     fills the column and rebuilds the fts table, in one write transaction.
     This took 0.5 s for 10,000 CJK records, 2.5 s for 50,000 CJK records and
     0.3 s for 50,000 English records. If two or more processes open the
     same older file at the same time, one migrates it and the others wait.
     memd rebuilds a tantivy index of an older version in the background.
-  - An older version of memd can open a version-3 index, and it writes NULL
+  - An older version of memd can open a version-4 index, and it writes NULL
     into the column. At the next open, memd fills the column for the rows
     that the older version added. If the older version changed a record
     that was already there, the folded terms of that record can be out of
-    date. To correct this, call `rebuild_index()` on the namespace store.
-    The CLI has no command for this.
+    date. To correct this, run `memd rebuild-index`.
   - The hash embedder is now `hash-ngram-384-v3`. It reads the words of
     all scripts and the CJK bigrams. Before, it read only the ASCII words
     (`[a-z0-9]+`). Thus text in Cyrillic, Greek, Arabic, Hebrew, Devanagari
@@ -84,6 +146,382 @@ wrong and how it showed. It also gives the numbers before and after, when they e
     ("猫" finds "猫、犬", but not "猫が好き").
 
 ### Fixed
+
+#### Storage and durability
+
+- **A failed manifest write could delete all segments of a namespace.** If
+  the manifest write failed during a compaction (for example, a full disk)
+  and the namespace then closed, memd deleted the segments that the manifest
+  on disk still used. Now memd deletes nothing until a manifest commit
+  succeeds.
+- **A purge that failed once could leave the deleted text on disk.** If the
+  manifest write or a delete failed during the compaction that purges a hard
+  delete, the next compaction did not know the old segment. The text stayed
+  on disk until a restart, but the purge was reported as done. Now the purge
+  stays due until a later compaction deletes the old segments.
+- **Writes after a partial log write could be lost.** After a short write (a
+  full disk), memd appended the next frames after the broken frame. The next
+  open removed them, or refused to open the namespace. Now memd cuts the
+  partial frame off the log. If it cannot, it accepts no more writes until
+  it can.
+- **A write was acknowledged although its fsync failed.** This includes an
+  fsync that fails while a rotate or a compaction closes the log. *Behaviour
+  change:* the call now raises `OSError`. The result of that write is
+  unknown: reads can serve it, but a crash can lose it. memd moves the log
+  into a new segment before it accepts the next write. New metric:
+  `memd_wal_sync_failures_total`.
+- **A full disk during an open kept the namespace locked.** The process
+  reported the namespace as busy until it was restarted. Now memd releases
+  the lock.
+- **A failed manifest write at a close kept the lock and the open files.**
+  Other processes could not open the namespace. *Behaviour change:*
+  `close()` now releases everything and then raises the error. No
+  acknowledged write is lost, because the next open reads the log.
+- **A missing segment was skipped with no signal.** The next compaction
+  dropped its reference, and memd then deleted the file after you restored
+  it. Now memd logs a warning, counts it
+  (`memd_storage_parse_errors_total{detail="missing"}`) and keeps the
+  reference. A restored segment is served after the next open or compaction.
+  *Behaviour change:* the reference, and the deletes that apply to the
+  segment, stay until you restore the segment or call the new method
+  `drop_missing_segments()` on the namespace store.
+- **An export without a damaged or missing segment looked complete.**
+  *Behaviour change:* `skipped_frames`, `last_export_skipped_frames`, the
+  audit entry and the `X-Memd-Export-Skipped-Frames` header now also count
+  these segments. The entry of a segment has its path as `log`, `0` as `at`,
+  and `damaged` or `missing` as `fault`.
+- **Memd ignored the objects that S3 refused to delete.** A purge or a
+  crypto-shred reported success while the data, or the wrapped key, stayed
+  readable. Now memd tries transient errors again and raises an error for
+  the others. *Behaviour change:* with a role that does not have the
+  `s3:DeleteObject` permission, compactions and purges now fail with an
+  error.
+- **A new log file could disappear after a power loss.** memd did not fsync
+  the directory of a new log or namespace. Now it does this before it
+  acknowledges the first write.
+- **Two `Memory` objects on one path in one process lost acknowledged
+  writes.** *Behaviour change:* the second object now forwards its calls to
+  the first one, as a second process does. With `forwarding="off"`, it
+  raises `NamespaceBusyError`. Code that opened one `StorageEngine`
+  namespace two times in one process must close the first one.
+- **An open `Memory` continued to write after its data directory was
+  deleted.** It acknowledged writes to a deleted log file, or wrote into a
+  new directory at the same path. *Behaviour change:* a write through it can
+  now raise `LeaseLostError` one time, and memd does not apply that write.
+  The next call opens the namespace again. A new `Memory` on the new
+  directory works immediately.
+- **A forked child process became a second writer.** Records were lost, and
+  `flush()` and `close()` could hang. *Behaviour change:* a `Memory` that
+  was opened before the fork now raises `ForkedProcessError` in the child.
+  Open a new `Memory` in the child.
+
+#### Engine
+
+- **One bad time or id could block a namespace permanently.** memd wrote a
+  record with, for example, `t_event = 2**63`, an ISO date as a time, a list
+  as an id, or a `meta` that is not an object to the log before the index
+  refused it. Each later open read the record again and failed. Now `add`,
+  `add_events`, `remember`, `delete` and the storage append refuse such
+  values with a `ValueError` that names the field, before the log. A
+  namespace that already holds such a record opens again: memd skips the
+  record, logs a warning and counts it in
+  `memd_replay_records_skipped_total` (label `reason`: `lone_surrogate`,
+  `time_out_of_range` or `unindexable_value`). A logged `meta` that is not
+  an object is indexed under the key `not_an_object`. **Behaviour change:**
+  times must be integers (ms, 64 bits). memd converts floats and integer
+  text, and refuses ISO dates and NaN. A record id must be a string, so
+  `delete(None)` raises `ValueError`.
+- **A `meta` with a bad `quarantine_expires` stopped compaction and export
+  permanently.** memd accepted, for example, `meta={"quarantine_expires":
+  "x"}`. After that, each compaction and export of the namespace raised
+  `TypeError`, and hard-deleted text stayed on disk. Now memd ignores such a
+  value in the log, thus compaction, export and purge work again.
+  **Behaviour change:** a write with a `quarantine_expires` that is not an
+  integer time raises `ValueError`.
+- **A bad `as_of` raised `OverflowError` or `TypeError`.** Now `search`,
+  `find_ids` and `forget` raise a `ValueError` that names the field.
+- **Parallel `remember()` calls with the same entity key left more than one
+  current fact.** Each call read the old facts before the others wrote. Now
+  one call at a time in each namespace reads, writes and supersedes. The
+  facts of `close_session` use the same lock. **Behaviour change:** parallel
+  `remember()` calls with entity keys in one namespace no longer share an
+  fsync, thus they are slower. Writes without entity keys do not change.
+- **A cached search could be out of date.** It could show a superseded fact,
+  miss a record whose vector arrived later, or hide a fact after its
+  `valid_from` time came. Now each of these events makes the cached result
+  invalid. **Behaviour change:** a search immediately after a write can miss
+  the cache one more time, when the vector arrives.
+- **A call after `Memory.close()` opened the namespace again** and kept its
+  lock until the process ended, so other processes could not write.
+  **Behaviour change:** such a call raises `NamespaceClosedError`. `close()`
+  waits for the calls that are in progress (at most `embed_close_drain_s`,
+  30 s).
+- **An error in `Memory.close()` kept the namespace lock.** One step that
+  failed (for example, because the disk was full) stopped all later steps.
+  Now `close()` does the other steps, releases the namespace and then raises
+  the first error. If Ctrl-C interrupts `close()`, call it again: it does
+  the steps that remain. A second `close()` from a different thread waits
+  for the first. After a complete close, `close()` does nothing.
+- **A `Memory()` constructor that raised kept the namespace lock and its
+  threads.** Now memd checks the configuration before it opens the
+  namespace, and releases everything after an error.
+- **Idle forwarding connections could keep a new process out.** They filled
+  the limit of 256 connections although no call ran. Now a caller closes an
+  idle connection after 60 s and the holder after 90 s (before: 600 s). At
+  the limit, the connection that was idle longest gives its place to a new
+  caller (`memd_forward_idle_evictions_total`).
+- **Security: session taint is now per namespace and survives a restart.**
+  The key was only the session id. Thus a tenant with the same session name
+  could lower or remove the taint of a different tenant, and a restart
+  removed all taint. Then a session that had read a web page could write
+  `user`-tier facts. Now memd keeps the taint in the local index, for all
+  record kinds, also after a hard delete of the page. `close_session` still
+  ends the taint. Limit: if memd builds the index again from the log (a lost
+  cache, or a new node without a snapshot), it reads the taint only from the
+  `raw_event` records that remain. In that case, the old taint of a closed
+  session applies again.
+- **Security: quarantine counts are now per namespace.** The writes of one
+  tenant could put the records of a different tenant in quarantine and hide
+  them from search. Now they cannot, and a flood in one namespace cannot
+  remove the counts of another.
+- **Integer ids work in every call, and user 0 is a user.** memd stored an
+  integer `user_id` as text. Thus `search(user_id=7)` found nothing, and
+  only `search(user_id="7")` found the records. A record of user 0 (or agent
+  0, org 0) was stored with no owner, so the searches of all other users
+  found it. Now memd changes integer ids to text when it writes and when it
+  searches. An id of another type (a list, a boolean) causes a `ValueError`,
+  and memd writes nothing. Records that an older version stored for id 0
+  keep no owner.
+- **A time outside the years 1 to 9999 no longer fails a search.** One such
+  record made each search with `packing="flat"` that found it raise
+  `ValueError`. The reranker had the same defect. Now memd shows the date as
+  "unknown".
+
+#### Server
+
+- **A cut export no longer looks complete (behaviour change).** When an
+  export failed after its start, the server ended the body normally, and the
+  client got a short 200. This occurred on a single server, on a server that
+  forwards to another process, and in the cluster router when the owner node
+  died. The connection now closes before the end of the body, and the client
+  gets a protocol error. New metrics: `memd_http_truncated_responses_total`
+  and `memd_router_truncated_responses_total`.
+- **`NaN` and infinite numbers are refused (behaviour change).** memd
+  acknowledged an event with such a number in `meta` (also `1e999`), but a
+  get of that record answered 400, and its export line was not valid JSON.
+  REST now answers 400 and names the field, and the library raises
+  `ValueError`. Get (REST) and export give `null` for a number that an
+  earlier version stored.
+- **A time outside signed 64 bits gets 422.** `as_of` on search, `find_ids`
+  and `forget` gave a 500. The limit also applies to `t_event` and
+  `valid_from`.
+- **Slow session closes no longer stop the server.** About 40 closes that
+  waited for a slow LLM used all threads, and no other route answered,
+  `/health` included. Closes now have 40 threads of their own, and `/health`
+  needs no thread.
+
+#### SDKs and command line
+
+- **Security: a record id could destroy a namespace (Python and TypeScript
+  SDK).** The clients did not keep an id in its part of the URL. With an
+  admin key or a `--scope-override` key, `delete("../../victim")` in Python
+  and `delete("..")` in both SDKs became `DELETE /v1/ns/...`, the
+  crypto-shred of a full namespace, and returned `True`. Now the clients
+  escape each id. An id or a namespace that is empty, or that has a `.` or
+  `..` path segment, causes a `ValueError` (Python) or a `TypeError`
+  (TypeScript), and the client sends no request.
+  - **Behaviour change:** `HostedMemory.destroy_namespace("")` is an error.
+    Before, it destroyed the default namespace of the client.
+  - **Behaviour change:** in Python, a redirect is a `HostedError`. Before,
+    a redirected delete returned `True`, but nothing was deleted.
+- **A session id with `/`, `#` or `?` could not be closed over HTTP.**
+  `close_session("slack/C1/99")` returned 404, thus memd never extracted the
+  facts of that session. Now the SDKs escape the id, and the server accepts
+  a session id that contains slashes.
+- **`HostedMemory` ignored unknown keyword arguments.** With `user="bob"`
+  and not `user_id="bob"`, `search` read the memories of all users, and
+  `forget(..., confirm=True)` deleted them. **Behaviour change:** each
+  method now has explicit parameters, and an unknown keyword causes a
+  `TypeError` before any request. This includes the parameters that only the
+  embedded `Memory` has (`actor`, `rerank`, `extract_limit`). `add_events`
+  refuses an unknown key in an event.
+- **`HostedMemory.pack()` failed with a 422 when the last user message had
+  more than 10,000 characters.** Now the client uses the first 10,000
+  characters as the search query. It does not change the messages.
+- **A 422 `HostedError` contained the text of the user.** Thus the text
+  could get into logs. Now the message gives only the field and the reason.
+- **`memd export` could write an empty backup and report success.**
+  `export`, `import`, `reindex` and `status` ignored `MEMD_DATA` and used
+  `./memd-data`. The documented backup command wrote 0 bytes, returned exit
+  code 0 and made a new data directory. An import put the records in the
+  wrong store. Now these commands use `MEMD_DATA`. **Make sure that your
+  existing backups contain records.**
+  - **Behaviour change:** `export`, `reindex` and `status` return exit code
+    1 if the data root or the namespace does not exist, and they create
+    nothing. If `MEMD_DATA` is set but your data is in `./memd-data`, give
+    `--data ./memd-data`.
+  - `memd export --out` replaces the file only when the export is complete,
+    thus a failed export keeps the previous backup. The directory of the
+    file must be writable. If something kills an export, a hidden `.tmp`
+    file can stay in that directory. It does not stop the next export, but
+    it contains memory data: delete it.
+  - `memd export` gives a warning if unreadable log frames were left out.
+- **`memd key` and `memd org` ignored `MEMD_STATE_DIR`.** In a cluster, the
+  server refused a new key with 401. `memd key revoke` printed "not found",
+  and the key stayed valid. Now these commands use `--data`, then
+  `MEMD_STATE_DIR`, then `MEMD_DATA`, as the server does. For an `s3://`
+  root without `MEMD_STATE_DIR`, they give a warning that names the local
+  directory. **If you revoked a key in a cluster with an older version, do
+  it again.** Delete the local directory named `s3:` if an older version
+  made one.
+- **`memd import mem0` lost the agent and the session of a memory.** It read
+  `agent_id`, `run_id` and `org_id` only from `metadata`, but mem0 can put
+  them at the top level of a row. Thus a memory of one agent was visible to
+  all agents. Now the import reads the top level first, and then `metadata`.
+  It changes an integer id to a string. Memories that an older version
+  imported keep the wide scope. The original values are in
+  `meta.raw_import`. To correct them, import again into a new namespace,
+  because an import makes new ids.
+- **`memd import` checks all records before it writes.** If memd cannot
+  store one record of the file, the command gives the number of that record
+  and the reason, returns exit code 1 and imports nothing.
+- **Common CLI mistakes printed a Python traceback.** A missing file, a file
+  that is not JSON, a path that is not writable, a bad namespace name and a
+  namespace that another process holds now give one line on stderr and exit
+  code 1.
+
+#### Search, text and facts
+
+- **A word keeps its vowel signs and tone marks.** The word class did not
+  include combining marks. Thus "दिल्ली" was two terms of one letter, and
+  vocalised Arabic, Hebrew and Thai words were cut in the same way.
+  `forget("दिल्ली")` deleted all records that had one of these letters. An
+  update that changed only a mark ("मीना" to "मोनी") was a near-duplicate,
+  and the old fact stayed live. The entity keys `user.दिन` and `user.दान`
+  were both `user.द_न`. Now a mark is part of its word in the two bm25
+  backends, the hash embedder, the dedup checks, the entity keys and the
+  entity lane. memd ignores zero width joiners and variation selectors in a
+  word. Limit: a run of Thai, Lao, Khmer or Burmese text without spaces is
+  one term.
+- **A long run of combining marks no longer stops the process.** The NFKC
+  fold sorted such a run in quadratic time and held the GIL. One write of
+  120 KB stopped all threads for 4 to 11 s. Now memd keeps at most 30 marks
+  in a run when it makes the terms, and the time is linear. The stored text
+  does not change.
+- **Search and `forget()` find an email address, a path, a version, an IP
+  address or a URL.** The query removed the punctuation in a word and joined
+  the parts ("token.py" became "tokenpy"). A record that has the word with
+  its punctuation does not have that term. Thus
+  `forget("jane.doe@example.com")` deleted nothing. Now such a word is a
+  phrase of its parts, on FTS5 and tantivy. The joined word stays as a
+  second term: "Ph.D." finds "Ph.D." and "PhD", and "$50,000" finds "50,000"
+  and "50000".
+  - **Behaviour change:** `find_ids` and `forget()` now match records for
+    these queries. "doe@example.com" also matches "jane.doe@example.com",
+    because its parts are there in the same sequence.
+  - **Behaviour change:** memd does not join two digits across punctuation:
+    "1.2.3" does not find "123", and "7/22" does not find "722". There are
+    two exceptions: a comma that groups digits, and a time ("9:30" finds
+    "930"). A word of more than 64 characters, and a contraction with ’ll,
+    ’d or ’re, also has no joined term.
+  - **Behaviour change:** a possessive finds the word with and without the
+    ’s. The query drops a contraction ("don't"), a stopword with ’s
+    ("that's") and stopwords with punctuation between them ("and/or"),
+    unless that word is the full query. A phrase uses at most the first 64
+    words.
+  - The terms of a query without punctuation in its words do not change,
+    apart from text with combining marks (see above).
+- **With the hash embedder, a similar vector alone no longer deletes a
+  record.** `find_ids` and `forget()` accepted a cosine of 0.35 or more as
+  evidence. Two different words can have the same hash position, and a short
+  record with some parts of an address had a high cosine. Thus
+  `forget("10.42.7.19")` also deleted "server 10.42.7.20", and a one-word
+  query could delete an unrelated short record.
+  - **Behaviour change:** without a bm25 or entity match, the record must
+    now also have the words of the query in the same sequence. Real
+    embedders do not change.
+- **The time lane finds the newest records of a quiet user.** The lane read
+  only the newest rows of the full namespace, and applied the scope filter
+  after that. When other users wrote about 640 newer records, "what's the
+  latest?" returned nothing. Now one more query, with the filter in SQL,
+  completes the lane. This query reads all live rows (about 60 to 140 ms at
+  150,000 records on a loaded host). It runs only when the usual window is
+  too short.
+- **A second process waits when another process migrates the index.** The
+  first lock at open used a timeout of 5 s. On a busy host, the open failed
+  with "database is locked". Now it uses the timeout of the migration.
+- **The pattern extractor no longer reverses or invents facts.** It dropped
+  "always" and "never", so "Never deploy on Fridays" became the fact
+  "policy: deploy on Fridays". "I no longer work at X", "I used to work at
+  X" and "I would love to work at X" became "works at X". Now a rule keeps
+  its "always" or "never". Negated, past, wished or doubted jobs, negated
+  values ("my editor is not vim"), questions and "if" clauses give no fact.
+  The raw turn stays searchable.
+- **"always" and "never" make a rule only where a rule can start.** "Tests
+  never pass on CI" became a policy. **Behaviour change:** only the start of
+  a clause, or words such as "please", "let's", "we", "you must" and "make
+  sure to", can come before a rule. "I always ..." gives no policy.
+- **"Call me tomorrow" no longer replaces the name of the user.** The name
+  patterns ignored case. Now a name must start with a capital letter, and
+  words such as "Tomorrow" or "Monday" are not names. **Behaviour change:**
+  "my name is anna" gives no fact.
+- **"I work at home" and "My editor is now Emacs" no longer store a wrong
+  value.** They gave the employer "home" and the editor "now", and replaced
+  the correct fact. Now "now", "currently" and "still" are not part of a
+  value, and words such as "home", "night" and "free" are not an employer.
+  "I am working at X" and "I'm working at X" give an employer.
+- **Two different rules no longer replace each other.** The key of a rule
+  was its first verb, so "Never run migrations by hand" superseded "Always
+  run the linter". **Behaviour change:** the key is now the text of the rule
+  without "always" or "never" (`policy.run_the_linter_before_a_commit`), so
+  "never X" still replaces "always X". Long preference keys and rule keys
+  end with a hash. A tool key uses the full purpose, without words such as
+  "now" or "instead of X" at the end. "The test command is ..." and "the run
+  command is ..." use `repo.test_cmd` and `repo.run_cmd`, not
+  `repo.build_cmd`.
+- **The pattern extractor does not cut a value at a dot inside it.**
+  "python3.12 build.py" was stored as "python3".
+- **A long turn, or a long run of spaces, no longer blocks
+  `close_session`.** "we use" and 4,000 spaces took about 40 seconds. Now
+  the time is linear in the length of the turn. **Behaviour change:** more
+  than one space in a value becomes one space.
+- **A small change in a long statement is now an update.** On one entity
+  key, a statement that shared 85% of its words with the current one was
+  dropped as a duplicate by `close_session`, or stayed current together with
+  it after `remember`. Now only the same words in the same order are a
+  repeat, and all other statements supersede the current one. This also
+  applies between two turns of one session. A change of case ("make -C" to
+  "make -c") is an update, but the case of the first word does not count.
+  The 85% rule stays for facts without an entity key. **Behaviour change:**
+  when `remember` repeats a statement, one of the two records supersedes the
+  other, so one fact is current.
+- **`t_event` decides which fact is newer, not the order of the writes.** An
+  old conversation that you imported after a newer one made the old value
+  current. **Behaviour change:** the newer value now stays current, and memd
+  stores the old one as superseded, with a link in the history. The id that
+  `remember` returns can thus be the id of a record that is not current.
+  With equal times, the last write wins. A `t_event` in the future counts as
+  the time of the write, so a later write can correct a planned date. If an
+  old fact has more than one entity key, newer facts supersede it only if
+  they hold all its keys. If not, the old fact also stays current.
+- **Web and imported content does not replace what the user or the agent
+  said.** One web page that said "I live in Moscow" removed the user's "I
+  live in Lisbon" from current search. **Behaviour change:** the two facts
+  stay current, and the packed context fences the untrusted one. The next
+  update from a trusted source supersedes all current values on the key. If
+  a more trusted source repeats a fact, memd keeps the new fact. If the user
+  states an update in a session that also contains a web page, the pattern
+  extractor still supersedes the old fact, and memd fences the new one as
+  `web`. In such a session, a fact from an agent turn or from the LLM
+  extractor does not supersede a user or agent fact of another session.
+- **Queries with words such as "deploy", "run" or "how do I" find pins and
+  links.** The planner left these kinds out, and `forget()` did not delete
+  them. **Behaviour change:** `forget()` and `find_ids()` now match all
+  kinds unless you pass `kinds`.
+- **A crash during `close_session` cannot hide a fact behind a missing
+  one.** memd wrote the supersede operation before the new fact. Now it
+  writes the new fact first. If the close fails between the two, the old and
+  the new value are both current. Close the session again to complete it.
 - **Facts without an entity key no longer supersede each other.** The
   extraction path files a fact without a key under the key `fact.general`.
   memd used this key as a cluster. Thus each new fact without a key
@@ -140,6 +578,53 @@ wrong and how it showed. It also gives the numbers before and after, when they e
   "Yesterday by the Thames, Anna proposed" still get a date.
 
 ### Changed
+- The index schema is now version 4, and the tantivy state is version 4. The
+  first open of an older store, also one of the unreleased version 3,
+  rebuilds the fts table and the folded terms. memd rebuilds the tantivy
+  index in the background.
+- The column `records.folded` now also holds the words that ASCII
+  punctuation joins to a folded word ("иван петров пример рф"). The mark "¦"
+  separates two such groups when other words are between them.
+- `Embedder` has a new method, `sweep_check(query)`. It returns a test that
+  the content of a record must pass before a match by vector alone counts in
+  `find_ids`. The default accepts all records.
+- **sdk-ts development tools:** vitest 4, vite 8 and esbuild 0.28 clear all
+  `npm audit` advisories (6 before, 0 now). The published package has no
+  dependencies, thus users were not affected. The unit tests need Node 20 or
+  later. The package continues to operate on Node 18.
+- **`MEMD_HOST=::` accepts IPv4 connections too (behaviour change).** With
+  the host `::` (the `fly.toml` template uses it), memd listened on IPv6
+  only and refused every IPv4 connection. Now memd listens on both. This
+  applies to every spelling of the address, for example `::0`. If you used
+  `::` to accept IPv6 only, set `MEMD_HOST` to a specific IPv6 address, or
+  block IPv4 in the firewall. The startup log line shows `0.0.0.0` for this
+  host.
+- **The Docker health check uses `MEMD_PORT`.** The health check always
+  connected to port 8700. A container with another `MEMD_PORT`, or with
+  `MEMD_HOST=::`, worked but Docker showed it as unhealthy. Set the
+  container port with `MEMD_PORT`, not with `serve --port`, because the
+  health check cannot see the flag.
+- **The Python package has type information.** The package had no `py.typed`
+  file, so mypy and other type checkers ignored all memd annotations and
+  reported `import-untyped`. Now they read the annotations.
+  `HostedMemory.search` returns `SearchResult` for a type checker (before:
+  `Any`). A type checker can now report errors in your code that it did not
+  see before.
+- **The source archive (sdist) contains no tests (behaviour change).** It
+  contained the test files without `conftest.py` and other files that they
+  need, so the tests did not run. Run the tests from the repository.
+- **A PyPI release waits for the real-data gate and the crash oracle.** The
+  two jobs ran only on a schedule, and GitHub disables a schedule after 60
+  days without activity. A release could go out without them. Now the
+  release workflow runs both, and publishes only if they pass.
+  `bench/lme_gate.py --require-data` fails when the dataset is not
+  available; without the flag, the gate skips as before.
+- **Tests: the MCP test passes with `mcp` 2.4.** `mcp` 2.4 writes compact
+  JSON. One test compared the text and failed, although the server was
+  correct.
+- **CI also tests Python 3.13 and 3.14**, and checks the contents of the
+  wheel and the sdist and the container health check on another port and
+  host.
 - **The documentation is closer to ASD-STE100.** We split long sentences
   and made most passive sentences active. The STE checker reports 101
   findings, against 403 before.

@@ -148,9 +148,25 @@ def test_integer_ids_still_work(tmp_path):
     _drop_index(path)
     m = _mem(root)
     try:
-        # the index holds text, so a search names the id as text (as in v0.5.2)
+        # in v0.5.2 only the text of the id found them
         assert len(m.search("zebra", user_id="42").items) == 2
+        assert len(m.search("zebra", user_id=42).items) == 2
+        assert len(m.find_ids("zebra", user_id=42)) == 2
         assert not m.search("zebra", user_id="43").items
+    finally:
+        m.close()
+
+
+def test_user_zero_is_a_user(tmp_path):
+    """0 is false in Python: a record of user 0 was stored without an owner,
+    so every other user's search found it."""
+    m = _mem(tmp_path / "d")
+    try:
+        m.add("zebra event", user_id=0)
+        m.add_events([{"content": "zebra batch", "user_id": 0}])
+        m.remember("zebra fact", user_id=0)
+        assert len(m.search("zebra", user_id=0).items) == 3
+        assert not m.search("zebra", user_id=1).items
     finally:
         m.close()
 

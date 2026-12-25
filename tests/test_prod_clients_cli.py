@@ -358,8 +358,8 @@ def test_a_scope_id_that_is_not_a_string_never_reaches_the_log(tmp_path):
     root = _store(tmp_path / "d", 1)
     m = Memory(root)
     try:
-        with pytest.raises(ValueError, match="scope.user"):
-            m.remember("likes tea", user_id=7)
+        with pytest.raises(ValueError, match="user"):
+            m.remember("likes tea", user_id=["7"])
     finally:
         m.close()
     assert len(_kept(root)) == 1
