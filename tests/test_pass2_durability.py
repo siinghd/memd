@@ -210,12 +210,17 @@ class TestKeyStoreRobustness:
         ks = KeyStore(kp, admin_key=admin)
         assert ks.authenticate(admin) is not None
 
-    def test_revoked_opaque_key_rejected_and_list_hides_hashes(self, tmp_path):
+    def test_revoked_key_rejected_and_list_hides_hashes(self, tmp_path):
+        """The admin key is not in the list: only a changed environment
+        revokes it (tests/test_prod_server_auth.py)."""
         kp = str(tmp_path / "keys.json")
         ks = KeyStore(kp, admin_key="opaque-admin-xyz")
-        kid = ks.list_keys()[0]["key_id"]
+        full, kid = ks.create("acme")
+        ks.create("acme")
+        assert len(ks.list_keys()) == 2
         assert ks.revoke(kid)
-        assert ks.authenticate("opaque-admin-xyz") is None
+        assert ks.authenticate(full) is None
+        assert ks.authenticate("opaque-admin-xyz") is not None
         for k in ks.list_keys():
             assert "hash" not in k and "full_hash" not in k
 

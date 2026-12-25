@@ -62,6 +62,7 @@ import time
 from dataclasses import dataclass, field
 
 from memd.metrics import METRICS
+from memd.server.auth import client_identity
 
 _log = logging.getLogger("memd.cluster")
 
@@ -517,12 +518,9 @@ class ClusterMiddleware:
     @staticmethod
     def _client_of(scope) -> str:
         """The same pre-auth identity rule as the REST server's _client_id."""
-        client = (scope.get("client") or ("unknown", 0))[0]
-        if client in ("127.0.0.1", "::1"):
-            for k, v in scope.get("headers") or []:
-                if k == b"x-forwarded-for":
-                    return "fwd:" + v.decode("latin-1").split(",")[0].strip()
-        return client
+        fwd = next((v.decode("latin-1") for k, v in scope.get("headers") or []
+                    if k == b"x-forwarded-for"), None)
+        return client_identity((scope.get("client") or ("unknown", 0))[0], fwd)
 
     # ----------------------------------------------------------------- ASGI
 

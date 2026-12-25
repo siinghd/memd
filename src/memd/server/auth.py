@@ -4,18 +4,24 @@ Keys are namespace-scoped by default:
     memd_<namespace>_<secret>
 A key may additionally pin a user (all queries forced to that user's scope)
 and/or carry `scope_override` (cross-user reads inside the org). Secrets are
-stored only as SHA-256 hashes.
+stored only as SHA-256 hashes. The operator key (MEMD_ADMIN_KEY) is not in
+the key file at all: the environment is its only home, so a changed or
+removed key stops working at the next start.
 """
 from __future__ import annotations
 
 import fcntl
 import hashlib
+import hmac
 import json
+import logging
 import os
 import secrets
 import threading
 import time
 from dataclasses import dataclass
+
+_log = logging.getLogger("memd.auth")
 
 
 @dataclass
@@ -29,6 +35,43 @@ class Principal:
     # for self-hosted keys and the operator key - nothing is metered for them
     org_id: str | None = None
     scopes: frozenset[str] = frozenset()
+    # the operator key: a string a person chose, so it can be guessable (the
+    # generated keys hold 192 random bits)
+    operator: bool = False
+
+
+def is_legacy_admin_record(rec: dict) -> bool:
+    """Whether a key-file record is one that earlier versions wrote for
+    MEMD_ADMIN_KEY, a new one at each start: a replaced key stayed valid for
+    as long as its records did. Only that code wrote a `full_hash` field, so
+    a "*" key an operator created with the name "admin" is not one."""
+    return "full_hash" in rec and rec.get("name") == "admin" and rec.get("namespace") == "*"
+
+
+_LOOPBACK = ("127.0.0.1", "::1")
+_proxy_warned = False
+
+
+def client_identity(host: str, forwarded_for: str | None) -> str:
+    """The client a pre-auth failure is booked on: the socket peer, or the
+    first X-Forwarded-For hop when the peer is loopback (a proxy on this
+    host). Any other peer can write what it likes in that header, so it is
+    not used - which puts every client of a remote proxy in one bucket
+    unless uvicorn trusts that proxy. That is said once per process."""
+    global _proxy_warned
+    if not forwarded_for:
+        return host
+    hops = [h.strip() for h in forwarded_for.split(",")]
+    if host in _LOOPBACK:
+        return "fwd:" + hops[0]
+    # uvicorn replaced the peer of a proxy it trusts with one of the hops
+    resolved = any(h == host or h.startswith((f"{host}:", f"[{host}]")) for h in hops)
+    if not resolved and not _proxy_warned:
+        _proxy_warned = True
+        _log.warning("X-Forwarded-For from %s is ignored: it is not a trusted proxy, so all its "
+                     "clients share one authentication-failure limit. If it is your proxy, set "
+                     "FORWARDED_ALLOW_IPS to its address (SECURITY.md, hardening checklist)", host)
+    return host
 
 
 def hash_secret(secret: str) -> str:
@@ -52,7 +95,9 @@ class KeyStore:
         self._lock = threading.Lock()
         self._keys: dict[str, dict] = {}  # kid -> record
         self._by_hash: dict[str, str] = {}  # secret-segment hash -> kid
-        self._by_full_hash: dict[str, str] = {}  # whole-key hash -> kid (opaque keys)
+        # MEMD_ADMIN_KEY, whole (any format), in memory only
+        self._admin_hash = hash_secret(admin_key) if admin_key else None
+        self._legacy_admin_seen = False  # the file holds is_legacy_admin_record()s
         self._revoked: set[str] = set()  # kids this process dropped; never re-adopt
         self._tombstones: dict[str, dict] = {}  # kid -> revocation record (persisted)
         # content fingerprint of the keys file as we last saw it. mtime is
@@ -64,8 +109,27 @@ class KeyStore:
         self._stat_sig: tuple | None = None
         self._last_full_read: float = 0.0
         self._load()
-        if admin_key:
-            self._register_full(admin_key, "admin", namespace="*", scope_override=True)
+
+    def drop_legacy_admin_records(self) -> None:
+        """Remove what earlier versions persisted for MEMD_ADMIN_KEY from the
+        key file. No load honours those records anyway, so a failure to
+        write is not fatal. For a server start only: the CLI must not
+        rewrite the file as a side effect of `memd key list`.
+
+        Removed, not tombstoned: a tombstone would also revoke the live key
+        of a cluster node that still runs an earlier version."""
+        with self._lock:
+            if not self._legacy_admin_seen:
+                return
+            try:
+                self._flush_locked()
+            except OSError as ex:
+                _log.warning("cannot remove old MEMD_ADMIN_KEY records from %s (they are "
+                             "ignored): %s", self.path, ex)
+                return
+            self._legacy_admin_seen = False
+        _log.warning("removed the MEMD_ADMIN_KEY records of an earlier version from %s: only the "
+                     "current MEMD_ADMIN_KEY is an operator key now", self.path)
 
     def _read_kept(self) -> tuple[list[dict], str] | None:
         """Read + parse the keys file. Returns None when unreadable/corrupt
@@ -81,7 +145,10 @@ class KeyStore:
             recs = json.loads(raw)
             if not isinstance(recs, list):
                 raise ValueError("keys file must be a JSON list")
-            return recs, sig
+            kept = [r for r in recs if not is_legacy_admin_record(r)]
+            if len(kept) != len(recs):
+                self._legacy_admin_seen = True
+            return kept, sig
         except (OSError, ValueError) as ex:
             from memd.metrics import METRICS
 
@@ -119,9 +186,6 @@ class KeyStore:
                 continue
             self._keys[kid] = rec
             self._by_hash[rec["hash"]] = kid
-            full_h = rec.get("full_hash")
-            if full_h:
-                self._by_full_hash[full_h] = kid
 
     def _flush_locked(self) -> None:
         """Persist atomically AND merge-safely. An exclusive advisory lock
@@ -179,52 +243,14 @@ class KeyStore:
                 continue
             self._keys[kid] = rec
             self._by_hash[rec.get("hash", "")] = kid
-            full_h = rec.get("full_hash")
-            if full_h:
-                self._by_full_hash[full_h] = kid
 
     def _drop_kid(self, kid: str) -> None:
         rec = self._keys.pop(kid, None)
         if rec is not None:
             self._by_hash.pop(rec.get("hash", ""), None)
-            self._by_full_hash.pop(rec.get("full_hash") or "", None)
         self._revoked.add(kid)
         if len(self._revoked) > 10_000:  # bounded: drop oldest tracking entry
             self._revoked.pop(next(iter(self._revoked)))
-
-    _STRUCTURED_KEY_PARTS = 4  # memd_{namespace}_{kid}_{secret}
-
-    def _register_full(self, full_key: str, name: str, namespace: str, scope_override: bool = False,
-                       pinned_user: str | None = None) -> str:
-        """Register a caller-supplied key. Structured `memd_ns_kid_secret`
-        keys keep the legacy suffix-hash layout; anything else (an operator's
-        opaque MEMD_ADMIN_KEY) is hashed whole so any format boots and
-        authenticates instead of crashing the server at startup."""
-        parts = full_key.split("_")
-        structured = (
-            len(parts) == self._STRUCTURED_KEY_PARTS
-            and all(parts)
-            and full_key.startswith("memd_")
-        )
-        with self._lock:
-            if structured:
-                kid = parts[2]
-                h = hash_secret(parts[3])
-            else:
-                kid = secrets.token_hex(4)
-                h = ""
-                self._by_full_hash[hash_secret(full_key)] = kid
-            self._keys[kid] = {
-                "key_id": kid, "name": name, "hash": h,
-                "full_hash": "" if structured else hash_secret(full_key),
-                "namespace": namespace,
-                "pinned_user": pinned_user, "scope_override": scope_override,
-                "created": int(time.time()),
-            }
-            if h:
-                self._by_hash[h] = kid
-            self._flush_locked()
-        return kid
 
     def create(self, namespace: str, name: str = "", pinned_user: str | None = None,
                scope_override: bool = False) -> tuple[str, str]:
@@ -241,13 +267,11 @@ class KeyStore:
         return full, kid
 
     def authenticate(self, bearer: str | None) -> Principal | None:
-        if not bearer or not bearer.startswith("memd_"):
-            # opaque keys (e.g. an operator-supplied admin secret) don't carry
-            # the memd_ prefix - resolve via the whole-key hash table
-            if bearer:
-                kid = self._lookup_full_hash(bearer)
-                if kid is not None:
-                    return self._principal_for(kid)
+        if not bearer:
+            return None
+        if self._admin_hash and hmac.compare_digest(hash_secret(bearer), self._admin_hash):
+            return Principal(key_id="admin", namespace="*", scope_override=True, operator=True)
+        if not bearer.startswith("memd_"):
             return None
         try:
             secret = bearer.rsplit("_", 1)[1]
@@ -258,18 +282,11 @@ class KeyStore:
             self._load()  # pick up keys created by CLI/other processes
             kid = self._by_hash.get(h)
             if kid is None:
-                kid = self._by_full_hash.get(hash_secret(bearer))
-            if kid is None:
                 return None
             rec = self._keys[kid]
         if not bearer.startswith(f"memd_{rec['namespace']}_{kid}_") and rec["namespace"] != "*":
             return None
         return self._principal_for(kid)
-
-    def _lookup_full_hash(self, bearer: str) -> str | None:
-        with self._lock:
-            self._load()
-            return self._by_full_hash.get(hash_secret(bearer))
 
     def _principal_for(self, kid: str) -> Principal | None:
         rec = self._keys.get(kid)
@@ -288,7 +305,6 @@ class KeyStore:
             if rec is None:
                 return False
             self._by_hash.pop(rec.get("hash", ""), None)
-            self._by_full_hash.pop(rec.get("full_hash") or "", None)
             # tombstone: no secret material, just the fact of revocation -
             # propagates to every process via the shared file
             self._tombstones[kid] = {
@@ -305,7 +321,7 @@ class KeyStore:
 
     def list_keys(self) -> list[dict]:
         with self._lock:
-            return [{k: v for k, v in r.items() if k not in ("hash", "full_hash")}
+            return [{k: v for k, v in r.items() if k != "hash"}
                     for r in self._keys.values()]
 
 
@@ -315,7 +331,9 @@ class FailureLimiter:
     Authentication failures are keyed by client host (the only signal
     available before a valid credential exists): after `max_failures`
     failures within `window_s`, further attempts are rejected until the
-    window slides. Successful auth clears the host's count. The map is
+    window slides. A request with a valid generated key is not an attempt
+    and is never rejected here (http.py): the clients behind one proxy or NAT
+    share a host. Successful auth below the limit clears the host's count. The map is
     bounded so spoofed/spinning hosts can't grow it without end."""
 
     def __init__(self, max_failures: int = 30, window_s: float = 60.0, max_hosts: int = 10_000):

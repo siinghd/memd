@@ -30,7 +30,7 @@ from memd.engine.memory import (
     forget_fingerprint,
 )
 from memd.metrics import METRICS
-from memd.server.auth import FailureLimiter, KeyStore, Principal, RateLimiter
+from memd.server.auth import FailureLimiter, KeyStore, Principal, RateLimiter, client_identity
 from memd.storage.engine import NamespaceBusyError
 
 _log = logging.getLogger("memd.http")
@@ -368,6 +368,7 @@ def create_app(
     else:
         keys_path = keys_path or os.path.join(state_dir, "keys.toml.json")
         keystore = KeyStore(keys_path, admin_key=admin_key)
+        keystore.drop_legacy_admin_records()
     limiter = RateLimiter()
     failures = FailureLimiter()
     # tenancy-level ceiling: per-KEY budgets alone let a tenant multiply its
@@ -619,39 +620,41 @@ def create_app(
     bearer = HTTPBearer(auto_error=False)
 
     def _client_id(request: Request) -> str:
-        # Best available pre-auth identity. Direct connections: the peer IP.
-        # Behind a trusted proxy: the forwarded-for first hop is spoofable, so
-        # we use it only when a proxy header exists AND the socket peer is
-        # loopback (a deployment that terminates untrusted traffic locally).
         routed = getattr(request.state, "memd_client", None)
         if routed:
             return routed  # a cluster peer proxied it: the client it verified
-        client_host = request.client.host if request.client else "unknown"
-        fwd = request.headers.get("x-forwarded-for")
-        if fwd and client_host in ("127.0.0.1", "::1"):
-            return "fwd:" + fwd.split(",")[0].strip()
-        return client_host
+        return client_identity(request.client.host if request.client else "unknown",
+                               request.headers.get("x-forwarded-for"))
+
+    def _authenticate(request: Request, creds: HTTPAuthorizationCredentials | None,
+                      missing: str = "missing", invalid: str = "invalid") -> Principal:
+        """The key's principal, or 401 - 429 once the client's address has
+        too many failures. The key is checked FIRST: the clients behind one
+        proxy or NAT share an address, and 30 anonymous requests used to
+        lock out all of them, valid keys included. Only the operator key
+        still waits for the block to end: a person chose it, so guesses at
+        it must stay limited (a right one looks like a wrong one)."""
+        client = _client_id(request)
+        blocked = failures.blocked(client)
+        p = keystore.authenticate(creds.credentials) if creds is not None else None
+        if p is not None and not (blocked and p.operator):
+            if not blocked:  # a neighbour's success must not end the block
+                failures.record_success(client)
+            return p
+        if blocked:
+            METRICS.inc("memd_auth_failures_total", reason="throttled")
+            raise _rate_limited("too many authentication failures; retry later",
+                                failures.retry_after(client))
+        failures.record_failure(client)
+        METRICS.inc("memd_auth_failures_total", reason=missing if creds is None else invalid)
+        raise HTTPException(401, "missing bearer key" if creds is None else "invalid key")
 
     def auth(
         request: Request,
         ns: str | None = None,
         creds: HTTPAuthorizationCredentials | None = Depends(bearer),
     ) -> Principal:
-        client = _client_id(request)
-        if failures.blocked(client):
-            METRICS.inc("memd_auth_failures_total", reason="throttled")
-            raise _rate_limited("too many authentication failures; retry later",
-                                failures.retry_after(client))
-        if creds is None:
-            failures.record_failure(client)
-            METRICS.inc("memd_auth_failures_total", reason="missing")
-            raise HTTPException(401, "missing bearer key")
-        p = keystore.authenticate(creds.credentials)
-        if p is None:
-            failures.record_failure(client)
-            METRICS.inc("memd_auth_failures_total", reason="invalid")
-            raise HTTPException(401, "invalid key")
-        failures.record_success(client)
+        p = _authenticate(request, creds)
         if ns is not None and p.namespace not in ("*", ns):
             # AUTHZ, not authn: this key authenticated fine. Booking it as an
             # auth failure fed the anti-credential-stuffing limiter, whose
@@ -867,6 +870,10 @@ def create_app(
 
     @app.post("/v1/ns/{ns}/export")
     def export_ns(ns: str, p: Principal = Depends(auth)):
+        # the whole namespace, superseded records included. Refused, not
+        # filtered: a client takes an export for a complete copy
+        if p.pinned_user and not p.scope_override:
+            raise HTTPException(403, "export needs a key that is not pinned to a user")
         heavy(ns, "export", p)
         # streaming NDJSON: lines are serialized as they leave - bulk egress
         # must not buffer O(namespace) bytes in RAM
@@ -980,17 +987,7 @@ def create_app(
         from memd.metrics import METRICS
 
         if not _os.environ.get("MEMD_METRICS_PUBLIC"):
-            client = _client_id(request)
-            if failures.blocked(client):
-                METRICS.inc("memd_auth_failures_total", reason="throttled")
-                raise _rate_limited("too many authentication failures; retry later",
-                                    failures.retry_after(client))
-            p = keystore.authenticate(creds.credentials if creds else None)
-            if p is None:
-                failures.record_failure(client)
-                METRICS.inc("memd_auth_failures_total", reason="metrics")
-                raise HTTPException(401, "missing or invalid bearer key")
-            failures.record_success(client)
+            p = _authenticate(request, creds, missing="metrics", invalid="metrics")
             bill.require_memory(p)  # hosted: operational data is `memory`-scoped
             # rendering the registry is O(series); leaving the one route
             # without a budget made it the cheapest way to burn server CPU

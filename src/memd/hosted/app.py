@@ -57,7 +57,7 @@ class HostedKeyStore:
             return None
         h = hash_secret(bearer)
         if self._admin_hash and hmac.compare_digest(h, self._admin_hash):
-            return Principal(key_id="admin", namespace="*", scope_override=True)
+            return Principal(key_id="admin", namespace="*", scope_override=True, operator=True)
         now = time.monotonic()
         with self._lock:
             hit = self._cache.get(h)
