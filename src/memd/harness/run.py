@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Callable, Iterator
 
 from .core import (
     FullContextAdapter,
@@ -21,10 +24,21 @@ from .core import (
 from .suites import adversarial, halumem_ops, longmemeval_synthetic
 
 
-def _fresh_dir(base: str | None) -> str:
-    d = base or tempfile.mkdtemp(prefix="memd-harness-")
+@contextlib.contextmanager
+def _fresh_dir(base: str | None, name: str) -> Iterator[str]:
+    """An empty store directory for one run of one system.
+
+    Without `base` it is temporary and goes away with the run: a full gate
+    otherwise leaves tens of megabytes in /tmp each time. With `base` the run
+    owns only `<base>/<name>`, which stays for inspection. Other files in
+    `base` are the caller's, and systems never share a store."""
+    if base is None:
+        with tempfile.TemporaryDirectory(prefix="memd-harness-", ignore_cleanup_errors=True) as d:
+            yield d
+        return
+    d = os.path.join(base, name)
     shutil.rmtree(d, ignore_errors=True)
-    return d
+    yield d
 
 
 def run_longmemeval(data_dir: str | None = None, seed: int = 42, users: int = 8) -> list[SuiteReport]:
@@ -50,46 +64,51 @@ def run_longmemeval(data_dir: str | None = None, seed: int = 42, users: int = 8)
         est = user_fc_est.get(uid, 0)
         return max(512, min(max_budget, int(0.08 * est))) if est else max_budget
 
-    systems: list[SystemAdapter] = [
-        MemdAdapter(_fresh_dir(data_dir)),
-        PlainRagAdapter(_fresh_dir(data_dir)),
-        FullContextAdapter(_fresh_dir(data_dir)),
-    ]
-    for sys_adapter in systems:
-        rep = SuiteReport(suite="longmemeval-synthetic", system=sys_adapter.name, harness_version=HARNESS_VERSION)
-        t0 = time.time()
-        sys_adapter.setup()
-        try:
-            if isinstance(sys_adapter, MemdAdapter):
-                # group writes per user; close sessions so facts exist
-                by_user: dict[str, list[dict]] = {}
-                for e in events:
-                    by_user.setdefault(e["user_id"], []).append(e)
-                for uid, evs in by_user.items():
-                    sys_adapter.add_events(evs)
-                    sessions = sorted({e["session_id"] for e in evs})
-                    for s in dict.fromkeys(sessions):  # close each session ONCE
-                        sys_adapter._mem.close_session(s)
-            else:
-                sys_adapter.add_events(events)
-            if isinstance(sys_adapter, FullContextAdapter):
-                sys_adapter.user_id_budget = None
-            for c in cases:
-                sys_adapter.user_id = c["user_id"]
-                b = full_budget if sys_adapter.name == "full-context" else (
-                    budget_for(c["user_id"]) if sys_adapter.name == "memd" else 2000
-                )
-                run_case(rep, sys_adapter, c, longmemeval_synthetic.check_answer, budget_tokens=b)
-        finally:
-            sys_adapter.teardown()
-        rep.duration_s = time.time() - t0
-        reports.append(rep)
+    for adapter in (MemdAdapter, PlainRagAdapter, FullContextAdapter):
+        with _fresh_dir(data_dir, f"longmemeval-{adapter.name}") as d:
+            reports.append(_run_system(adapter(d), events, cases, budget_for, full_budget))
     return reports
 
 
+def _run_system(sys_adapter: SystemAdapter, events: list[dict], cases: list[dict],
+                budget_for: Callable[[str], int], full_budget: int) -> SuiteReport:
+    rep = SuiteReport(suite="longmemeval-synthetic", system=sys_adapter.name, harness_version=HARNESS_VERSION)
+    t0 = time.time()
+    sys_adapter.setup()
+    try:
+        if isinstance(sys_adapter, MemdAdapter):
+            # group writes per user; close sessions so facts exist
+            by_user: dict[str, list[dict]] = {}
+            for e in events:
+                by_user.setdefault(e["user_id"], []).append(e)
+            for uid, evs in by_user.items():
+                sys_adapter.add_events(evs)
+                sessions = sorted({e["session_id"] for e in evs})
+                for s in dict.fromkeys(sessions):  # close each session ONCE
+                    sys_adapter._mem.close_session(s)
+        else:
+            sys_adapter.add_events(events)
+        if isinstance(sys_adapter, FullContextAdapter):
+            sys_adapter.user_id_budget = None
+        for c in cases:
+            sys_adapter.user_id = c["user_id"]
+            b = full_budget if sys_adapter.name == "full-context" else (
+                budget_for(c["user_id"]) if sys_adapter.name == "memd" else 2000
+            )
+            run_case(rep, sys_adapter, c, longmemeval_synthetic.check_answer, budget_tokens=b)
+    finally:
+        sys_adapter.teardown()
+    rep.duration_s = time.time() - t0
+    return rep
+
+
 def run_halumem(data_dir: str | None = None) -> SuiteReport:
+    with _fresh_dir(data_dir, "halumem") as d:
+        return _run_halumem(MemdAdapter(d))
+
+
+def _run_halumem(memd: MemdAdapter) -> SuiteReport:
     events, cases = halumem_ops.generate_ops()
-    memd = MemdAdapter(_fresh_dir(data_dir))
     rep = SuiteReport(suite="halumem-ops", system="memd", harness_version=HARNESS_VERSION)
     t0 = time.time()
     memd.setup()
@@ -113,12 +132,12 @@ def run_halumem(data_dir: str | None = None) -> SuiteReport:
 def run_adversarial(data_dir: str | None = None) -> dict:
     from memd.engine.memory import Memory
 
-    d = _fresh_dir(data_dir)
-    mem = Memory(d)
-    try:
-        probes = adversarial.run_probes(mem)
-    finally:
-        mem.close()
+    with _fresh_dir(data_dir, "adversarial") as d:
+        mem = Memory(d)
+        try:
+            probes = adversarial.run_probes(mem)
+        finally:
+            mem.close()
     passed, score = adversarial.check_all(probes)
     return {
         "suite": adversarial.SUITE_NAME,
