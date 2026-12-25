@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import httpx
 
-if TYPE_CHECKING:  # imported lazily at run time: the client alone stays light
-    from memd.engine.memory import SearchResult
+from memd.engine.memory import SearchHit, SearchResult
 
 _log = logging.getLogger(__name__)
 
@@ -103,8 +102,6 @@ class HostedMemory:
 
     # -- reads --------------------------------------------------------
     def search(self, query: str, **kw) -> SearchResult:
-        from memd.engine.memory import SearchResult, SearchHit
-
         body: dict[str, Any] = {"query": query}
         for k in ("user_id", "session_id", "agent_id", "org_id", "budget_tokens", "as_of", "kinds",
                   "include_quarantined", "packing"):

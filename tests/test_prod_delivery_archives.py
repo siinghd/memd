@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import typing
 import zipfile
 
 import pytest
@@ -42,10 +43,13 @@ def test_the_wheel_and_the_sdist_carry_the_py_typed_marker(archives):
 
 
 def test_the_hosted_client_search_is_typed():
+    from memd.engine.memory import SearchResult
     from memd.sdk import HostedMemory
 
-    # `Any` would hide every mistake with the result from a type checker
-    assert HostedMemory.search.__annotations__["return"] == "SearchResult"
+    # `Any` would hide every mistake with the result from a type checker. The
+    # name must resolve at run time too: MCP servers and other schema builders
+    # read the annotations of the bound method
+    assert typing.get_type_hints(HostedMemory.search)["return"] is SearchResult
 
 
 def test_the_sdist_ships_no_partial_test_suite(archives):

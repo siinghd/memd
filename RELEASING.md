@@ -112,7 +112,7 @@ branch that changes the docs.
 4. **Check locally**, in a new virtualenv with the latest dependencies. An
    old virtualenv hides a failure that a new release of a dependency causes.
    ```bash
-   python -m venv /tmp/memd-release && . /tmp/memd-release/bin/activate
+   python -m venv --clear /tmp/memd-release && . /tmp/memd-release/bin/activate
    pip install -e ".[dev,mcp,fast]" build twine
    make test && make gate && make ten-min
    python bench/lme_gate.py --reranker none --require-data   # downloads ~280 MB one time

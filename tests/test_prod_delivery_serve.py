@@ -33,12 +33,23 @@ def _healthcheck_command() -> str:
     return m[1]
 
 
+@pytest.mark.parametrize("host, listen", [
+    ("::", None), ("::0", None), ("0:0:0:0:0:0:0:0", None),
+    ("::1", "::1"), ("0.0.0.0", "0.0.0.0"), ("127.0.0.1", "127.0.0.1"), ("localhost", "localhost")])
+def test_only_the_ipv6_wildcard_becomes_a_listener_on_both_families(host, listen):
+    from memd.server.http import listen_host
+
+    assert listen_host(host) == listen
+
+
 @pytest.mark.skipif(not socket.has_dualstack_ipv6(), reason="this host has no dual-stack IPv6")
-@pytest.mark.parametrize("argv", [["-m", "memd.cli", "serve", "--http"], ["-m", "memd.server.http"]])
-def test_host_double_colon_answers_ipv4_and_ipv6_and_the_healthcheck(tmp_path, argv):
+@pytest.mark.parametrize("argv, host", [
+    (["-m", "memd.cli", "serve", "--http"], "::"),
+    (["-m", "memd.server.http"], "::0")])  # another spelling of the same address
+def test_host_double_colon_answers_ipv4_and_ipv6_and_the_healthcheck(tmp_path, argv, host):
     port = _free_port()
     env = {**os.environ, "PYTHONPATH": SRC, "MEMD_DATA": str(tmp_path / "d"), "MEMD_EMBEDDER": "hash",
-           "MEMD_ADMIN_KEY": "admin-key-admin-key-admin-key", "MEMD_HOST": "::", "MEMD_PORT": str(port)}
+           "MEMD_ADMIN_KEY": "admin-key-admin-key-admin-key", "MEMD_HOST": host, "MEMD_PORT": str(port)}
     log = tmp_path / "server.log"
     with open(log, "wb") as out:
         p = subprocess.Popen([sys.executable, *argv], env=env, stdout=out, stderr=out)

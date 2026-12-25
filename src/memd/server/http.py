@@ -1,6 +1,7 @@
 """REST server - the substrate; SDK and MCP are thin over it."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import math
@@ -1031,6 +1032,16 @@ def create_app(
     return app
 
 
+def listen_host(host: str) -> str | None:
+    """The host to give uvicorn. asyncio makes an IPv6-only listener of "::"
+    (in any spelling), which refuses every IPv4 connection; None makes it
+    listen on every interface, in both families."""
+    try:
+        return None if ipaddress.IPv6Address(host) == ipaddress.IPv6Address("::") else host
+    except ValueError:  # an IPv4 address or a hostname
+        return host
+
+
 def main():  # pragma: no cover
     import uvicorn
 
@@ -1040,8 +1051,7 @@ def main():  # pragma: no cover
         admin_key=os.environ.get("MEMD_ADMIN_KEY"),
     )
     host = os.environ.get("MEMD_HOST", "127.0.0.1")
-    # as in memd.cli: "::" alone would refuse every IPv4 connection
-    uvicorn.run(app, host=None if host == "::" else host, port=port)
+    uvicorn.run(app, host=listen_host(host), port=port)
 
 
 if __name__ == "__main__":
