@@ -416,7 +416,24 @@ class NamespaceIndex:
             c.commit()
         elif int(v[0]) < SCHEMA_VERSION:
             self._rebuild_fts()
+        elif self._older_build_wrote():
+            # its hard delete drops entity_segments rows that other records need
+            with self._write_lock():
+                if self._older_build_wrote():
+                    self._write_segments_again(c)
+                    c.execute("INSERT OR REPLACE INTO meta(k,v) SELECT 'segments_seq', v FROM meta "
+                              "WHERE k='applied_seq'")
         self._fill_folded()
+
+    def _older_build_wrote(self) -> bool:
+        """It moves applied_seq alone (see mark_applied)."""
+        marks = dict(self._con.execute("SELECT k, v FROM meta WHERE k IN ('applied_seq', 'segments_seq')"))
+        return marks.get("applied_seq") != marks.get("segments_seq")
+
+    def _write_segments_again(self, c: sqlite3.Connection) -> None:
+        keys = [k for (k,) in c.execute("SELECT DISTINCT entity_key FROM entities")]
+        c.execute("DELETE FROM entity_segments")
+        self._add_segments(c, keys)
 
     # how long an open waits for another process's migration or fill (ms)
     MIGRATE_BUSY_MS = 600_000
@@ -464,9 +481,7 @@ class NamespaceIndex:
             for stmt in _FTS_DDL:
                 c.execute(stmt)
             c.execute("INSERT INTO fts(rowid, content, folded) SELECT rowid, content, folded FROM records")
-            keys = [k for (k,) in c.execute("SELECT DISTINCT entity_key FROM entities")]
-            c.execute("DELETE FROM entity_segments")
-            self._add_segments(c, keys)
+            self._write_segments_again(c)
             if int(v[0]) < 2:
                 # v1 -> v2 also halves stored vectors. Convert in place rather
                 # than dropping them: a rebuild would be correct (they are
@@ -786,11 +801,11 @@ class NamespaceIndex:
         durable in the log) - with the highest rowid so far, in the same
         transaction. A row above that mark is newer than the watermark - or
         an older build wrote it, which moves applied_seq alone (see
-        rows_past_mark)."""
+        rows_past_mark, _older_build_wrote)."""
         with self._lock:
             top = self._con.execute("SELECT MAX(rowid) FROM records").fetchone()[0] or 0
             self._con.executemany("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", [
-                ("applied_seq", str(int(seq))), ("applied_rowid", str(max(int(top), self._rowid_hwm)))])
+                ("applied_seq", str(int(seq))), ("segments_seq", str(int(seq))), ("applied_rowid", str(max(int(top), self._rowid_hwm)))])
             self._con.commit()
 
     def rows_past_mark(self) -> list[str]:

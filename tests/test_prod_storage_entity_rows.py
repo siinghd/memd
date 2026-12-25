@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from memd import Memory  # noqa: E402
 from memd.core.schema import MemoryRecord  # noqa: E402
+from memd.index import sqlite_index  # noqa: E402
 from memd.index.sqlite_index import IndexFilter, NamespaceIndex  # noqa: E402
 
 CFG = {"embedder": "hash", "hard_delete_deadline_ms": 10 ** 9}
@@ -176,9 +177,29 @@ def test_the_upgrade_repairs_lost_segments(tmp_path, version):
         m.close()
 
 
+def test_an_open_after_an_older_version_wrote_repairs_lost_segments(tmp_path):
+    """0.5.2 leaves the schema version as it is, and moves applied_seq alone."""
+    m = _open(tmp_path / "d")
+    rid = m.remember("Alice was hired by Globex", entity_keys=[KEY])
+    path = m.ns.index.path
+    m.close()
+    _damage(path, str(sqlite_index.SCHEMA_VERSION), stale=True)
+    con = sqlite3.connect(path)
+    con.execute("UPDATE meta SET v=CAST(v AS INTEGER)+1 WHERE k='applied_seq'")
+    con.commit()
+    con.close()
+    m = _open(tmp_path / "d")
+    try:
+        assert _lane(m) == {rid}
+        assert _tables(m) == _expected(m)
+    finally:
+        m.close()
+
+
 def test_rebuild_index_repairs_lost_segments(tmp_path):
     """A 0.5.2 that ran again after the upgrade (a rollback) leaves the
-    schema version as it is, so the next open does not repair."""
+    schema version as it is. The next open does not repair if it does not
+    see that (an unclean end of that version)."""
     m = _open(tmp_path / "d")
     rid = m.remember("Alice was hired by Globex", entity_keys=[KEY])
     path = m.ns.index.path
