@@ -55,6 +55,7 @@ def test_cache_hit_latency_observed_and_labeled(tmp_path):
     m = Memory(str(tmp_path / "d"))
     try:
         m.add("cache label probe", user_id="u1")
+        m.flush()   # its vector landing would make the first result stale
         m.search("cache label probe", user_id="u1")   # miss
         m.search("cache label probe", user_id="u1")   # hit
         snap = METRICS.snapshot()

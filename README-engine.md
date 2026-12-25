@@ -149,7 +149,10 @@ mem.add("we ship on Fridays", user_id="u1")  mem.add("...", user_id="u1")  # run
   namespace. The local path always goes through the lock or lease.
 - **Backpressure and timeouts.** A holder runs at most
   `forward_max_inflight` (64) forwarded calls at once, on a pool of that
-  many reused threads, over at most 256 connections. If a call waits 10 s
+  many reused threads, over at most 256 connections. When there are 256,
+  a new caller gets the place of the connection that was idle longest. A
+  connection with a call in progress keeps its place. A caller closes a
+  connection after 60 s with no call, and a holder after 90 s. If a call waits 10 s
   for a slot, the holder answers "overloaded", and the caller sends the
   call again. A call looks for a writer that answers for
   `forward_wait_s` (30 s on a local root, the lease TTL + 15 s on S3).
@@ -1028,6 +1031,20 @@ an env key off.
   of a UTF-16 pair) in a stored string, before the durable append. The
   `ValueError` (HTTP: 400) names the field and the index. In a query, memd
   reads a lone surrogate as U+FFFD.
+- **Times and ids that the index cannot store.** `t_event` and `valid_from`
+  are integers: milliseconds since the epoch, in 64 bits. memd also takes a
+  float or the text of an integer, and converts it. It refuses all other
+  values (an ISO date, NaN, a larger number) with a `ValueError` that names
+  the field, before the durable append. It also refuses an id that is a
+  list or an object, and a `meta` that is not an object. An older version
+  could put such a record in the log. When memd reads one again, it does
+  not index the record. It logs a warning, and
+  `memd_replay_records_skipped_total` (label `reason`) counts the record.
+  The other records of the namespace stay available.
+  A `meta` that is not an object is the exception: memd indexes that
+  record, with the value under the key `not_an_object`.
+- **After `close()`.** `Memory.close()` waits for the calls that are in
+  progress. A call that starts after it raises `NamespaceClosedError`.
 - **CJK text (Chinese, Japanese, Korean).** Both bm25 backends split a run
   of CJK characters into terms of two characters (bigrams), as Lucene's
   CJKAnalyzer does: "東京タワー" gives 東京, 京タ, タワ and ワー. A run of

@@ -40,8 +40,8 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 
 from memd.core import textnorm
-from memd.core.schema import (MemoryRecord, now_ms, records_from_jsonl, records_to_jsonl, ulid_new,
-                              ulid_ts_ms)
+from memd.core.schema import (Kind, LinkType, MemoryRecord, bindable, is_time, now_ms, records_from_jsonl,
+                              records_to_jsonl, ulid_new, ulid_ts_ms)
 from memd.metrics import METRICS
 from memd.index.sqlite_index import ImageAborted, NamespaceIndex
 from memd.storage.crypto import KeyCustodyError, KeyEnvelope, NullKeyEnvelope
@@ -220,25 +220,84 @@ def _require_unicode_records(records: list[MemoryRecord]) -> None:
     WAL; the index cannot hold it (UTF-8), and every replay raised: the
     namespace could not open again. Every write path ends here (the three
     doors, extraction, imports, a forwarded write served for another
-    process), so this is the backstop of Memory's own check."""
+    process), so this is the backstop of Memory's own check.
+
+    The same goes for every other value the index cannot hold (_index_fault):
+    a time past signed 64 bits, a list as an id."""
     for rec in records:
+        if not isinstance(rec.meta, dict):
+            raise ValueError(f"field 'meta' must be an object, not {type(rec.meta).__name__}")
         textnorm.require_unicode(rec.to_dict(), "")
+        fault = _index_fault(rec)
+        if fault is not None:
+            raise ValueError(fault[1])
+        if not _is_expiry(rec.meta.get("quarantine_expires")):
+            raise ValueError("field 'meta.quarantine_expires' must be a time in integer milliseconds "
+                             "(signed 64 bits)")
+
+
+def _is_expiry(value: object) -> bool:
+    """A quarantine expiry a fold can compare with the clock, or None."""
+    return value is None or is_time(value)
 
 
 def _require_unicode_ops(ops: list[dict]) -> None:
     for op in ops:
         textnorm.require_unicode(op, "op")
+        for k in ("id", "old", "new"):
+            if k in op and not isinstance(op[k], str):
+                raise ValueError(f"field 'op.{k}' must be a record id (a string), "
+                                 f"not {type(op[k]).__name__}")
+        if "at" in op and not is_time(op["at"]):
+            raise ValueError("field 'op.at' is out of range: a time is integer milliseconds "
+                             "in signed 64 bits")
+        if not _is_expiry(op.get("expires")):
+            raise ValueError("field 'op.expires' must be a time in integer milliseconds (signed 64 bits)")
 
 
-def _index_safe(rec: MemoryRecord) -> bool:
-    """Whether the index can hold `rec`: no lone surrogate in a string it
-    stores as written (the JSON columns escape one)."""
-    s = rec.scope
-    p = rec.provenance
-    parts = [rec.id, rec.kind, rec.content, s.org, s.agent, s.user, s.session, p.actor_id,
-             p.session_id, rec.time.superseded_by, rec.embedding_version, *rec.entity_keys,
-             str(rec.meta.get("link_type") or ""), str(rec.meta.get("target") or "")]
-    return textnorm.lone_surrogate("".join(x for x in parts if x)) < 0
+def _index_fault(rec: MemoryRecord) -> tuple[str, str] | None:
+    """Why the index cannot hold `rec` - (metric reason, message naming the
+    field) - or None. SQLite binds no list or dict and no integer past 64
+    bits, and UTF-8 no lone surrogate (the JSON columns escape one)."""
+    t, s, p = rec.time, rec.scope, rec.provenance
+    for name, v, optional in (("t_event", t.t_event, False), ("t_ingested", t.t_ingested, False),
+                              ("valid_from", t.valid_from, True),
+                              ("invalidated_at", t.invalidated_at, True)):
+        if not (is_time(v) or (optional and v is None)):
+            return "time_out_of_range", (f"field 'time.{name}' is out of range: a time is integer "
+                                         "milliseconds in signed 64 bits")
+    texts = {"id": rec.id, "kind": rec.kind, "content": rec.content}
+    texts.update((f"entity_keys[{i}]", k) for i, k in enumerate(rec.entity_keys))
+    ids = {"scope.org": s.org, "scope.agent": s.agent, "scope.user": s.user, "scope.session": s.session,
+           "provenance.actor_id": p.actor_id, "provenance.session_id": p.session_id,
+           "time.superseded_by": t.superseded_by, "embedding_version": rec.embedding_version}
+    if rec.kind == Kind.LINK and rec.meta.get("target"):   # a row of the links table
+        ids["meta.target"] = rec.meta["target"]
+        texts["meta.link_type"] = rec.meta.get("link_type", LinkType.REFERS_TO)
+    for name, v in texts.items():
+        if not isinstance(v, str):
+            return "unindexable_value", f"field {name!r} must be a string, not {type(v).__name__}"
+    for name, v in ids.items():
+        if not bindable(v):
+            return "unindexable_value", (f"field {name!r} must be a string (or an integer of at most "
+                                         f"64 bits), not {type(v).__name__}")
+    joined = "".join(v for v in (*texts.values(), *ids.values()) if isinstance(v, str))
+    if textnorm.lone_surrogate(joined) >= 0:
+        return "lone_surrogate", "a stored string has a lone surrogate; send valid Unicode"
+    return None
+
+
+def _usable_op(op: dict) -> dict:
+    """A logged op as every reader can apply it. delete([id]) logged an op
+    whose target is a list: it names no record, and each fold and replay
+    raised on it. It keeps its place in history (its seq) and does nothing.
+    An op with only a bad time still applies: a delete must not be undone."""
+    if not all(bindable(op.get(k)) for k in ("id", "old", "new")):
+        _log.error("a logged %s op names no record (%s): it is ignored", op.get("op"),
+                   ascii(op.get("id") or op.get("old") or op.get("new"))[:200])
+        return {"op": "ignored", "seq": op.get("seq", 0)}
+    bad = {k for k in ("at", "expires") if op.get(k) is not None and not is_time(op[k])}
+    return {k: v for k, v in op.items() if k not in bad} if bad else op
 
 
 def _frame_iter(data: bytes):
@@ -565,7 +624,12 @@ def _fold_events(
         if r.deleted:
             continue
         qexp = r.meta.get("quarantine_expires")
-        if qexp is not None and qexp <= now:
+        if not _is_expiry(qexp):
+            # a caller's meta, logged by a build without the write check:
+            # comparing it raised, so nothing folded or purged again. No
+            # expiry: a record in quarantine stays there
+            r.meta.pop("quarantine_expires")
+        elif qexp is not None and qexp <= now:
             r.meta.pop("quarantined", None)
             r.meta.pop("quarantine_expires", None)
             r.meta["quarantine_expired"] = True
@@ -1139,7 +1203,10 @@ class NamespaceStore:
         self._purge_owed = False
         self._evicted = False
         self._closed = False
-        self._torn_down = False   # close() ran: the lock is not ours any more
+        # close() let go of the namespace: it may be another writer's by now.
+        # Set last, so a close interrupted before that can be called again
+        self._released = False
+        self._close_mutex = threading.RLock()
         # scheduled physical purges: [(record_id, deadline_ms)] + id set - the
         # hard-delete deadline is only a guarantee if something can SEE when
         # it comes due without rescanning the whole ops log. The set keeps
@@ -2965,7 +3032,7 @@ class NamespaceStore:
         skipped that way."""
         if data[:1] == b"{":  # legacy single blob
             try:
-                return [json.loads(self._decrypt_frame(data))], len(data)
+                return [_usable_op(json.loads(self._decrypt_frame(data)))], len(data)
             except ValueError:
                 METRICS.inc("memd_storage_parse_errors_total", where="ops-replay", ns=self.namespace)
                 return [], len(data)
@@ -2989,7 +3056,7 @@ class NamespaceStore:
                 _log.warning("namespace %s: ops log damaged at byte %d; "
                              "resynchronized at byte %d", self.namespace, i, j)
             op, i = got
-            ops.append(op)
+            ops.append(_usable_op(op))
             last = max(last, op["seq"])
             good_end = i
         return ops, good_end
@@ -3266,7 +3333,7 @@ class NamespaceStore:
                 h = json.loads(head)
                 if isinstance(h.get("_seg"), dict):
                     fold_seq = int(h["_seg"].get("fold_seq", 0))
-                    ops = [op for op in h["_seg"].get("ops") or [] if isinstance(op, dict)]
+                    ops = [_usable_op(op) for op in h["_seg"].get("ops") or [] if isinstance(op, dict)]
                     before = {str(k): int(v) for k, v in (h["_seg"].get("before") or {}).items()}
                     recs_data = raw[first_nl + 1 :]
             except (ValueError, TypeError, AttributeError):
@@ -3416,9 +3483,9 @@ class NamespaceStore:
         return plain
 
     def _apply_to_index(self, records: list[MemoryRecord], ops: list[dict], from_replay: bool = False) -> None:
-        if not all(_index_safe(r) for r in records) or any(
+        if any(_index_fault(r) for r in records) or any(
                 textnorm.lone_surrogate(json.dumps(op, ensure_ascii=False)) >= 0 for op in ops if op):
-            records, ops = self._skip_lone_surrogates(records, ops)
+            records, ops = self._skip_unindexable(records, ops)
         items = [(r, None, "") for r in records]
         qflags = {r.id: bool(r.meta.get("quarantined")) for r in records}
         if items:
@@ -3451,24 +3518,33 @@ class NamespaceStore:
                 vec = np.frombuffer(bytes.fromhex(op["vec_hex"]), dtype=np.float32)
                 self.index.set_vector(op["id"], vec, op.get("model", ""))
 
-    def _skip_lone_surrogates(self, records: list[MemoryRecord], ops: list[dict]
-                              ) -> tuple[list[MemoryRecord], list[dict]]:
-        """The records and ops the index can hold. One with a lone surrogate
-        - in a log that a build without the append check wrote - is left
-        out of the index, logged and counted, never raised: a raise here
-        made every open of the namespace fail. The log keeps it (export
-        still holds it); every open skips it again."""
-        good = [r for r in records if _index_safe(r)]
-        good_ops = [op for op in ops if not op or textnorm.lone_surrogate(json.dumps(op, ensure_ascii=False)) < 0]
-        n = (len(records) - len(good)) + (len(ops) - len(good_ops))
-        if n:
-            METRICS.inc("memd_replay_records_skipped_total", n,
-                        help="logged records and ops left out of the index: a lone surrogate in a string",
-                        ns=self.namespace, reason="lone_surrogate")
-            bad = [ascii(r.id) for r in records if not _index_safe(r)] + [
-                ascii(op.get("id") or op.get("old")) for op in ops if op not in good_ops]
-            _log.error("namespace %s: %d logged record(s) or op(s) have a lone surrogate (not valid "
-                       "Unicode) and are left out of the index: %s", self.namespace, n, ", ".join(bad[:10]))
+    def _skip_unindexable(self, records: list[MemoryRecord], ops: list[dict]
+                          ) -> tuple[list[MemoryRecord], list[dict]]:
+        """The records and ops the index can hold. One it cannot (see
+        _index_fault) - in a log that a build without the append check
+        wrote - is left out of the index, logged and counted, never raised:
+        a raise here made every open of the namespace fail. The log keeps
+        it (export still holds it); every open skips it again."""
+        good, good_ops = [], []
+        bad: dict[str, list[str]] = {}
+        for r in records:
+            fault = _index_fault(r)
+            if fault is None:
+                good.append(r)
+            else:
+                bad.setdefault(fault[0], []).append(f"{ascii(r.id)} ({fault[1]})")
+        for op in ops:
+            if not op or textnorm.lone_surrogate(json.dumps(op, ensure_ascii=False)) < 0:
+                good_ops.append(op)
+            else:
+                bad.setdefault("lone_surrogate", []).append(
+                    f"{ascii(op.get('id') or op.get('old'))} (an op with a lone surrogate)")
+        for reason, what in bad.items():
+            METRICS.inc("memd_replay_records_skipped_total", len(what),
+                        help="logged records and ops left out of the index: it cannot hold a value of theirs",
+                        ns=self.namespace, reason=reason)
+            _log.error("namespace %s: %d logged record(s) or op(s) hold a value the index cannot "
+                       "store and are left out of it: %s", self.namespace, len(what), ", ".join(what[:10]))
         return good, good_ops
 
     def _persist_manifest(self, fence: bool = True) -> None:
@@ -4570,16 +4646,20 @@ class NamespaceStore:
     def close(self) -> None:
         """Commit, collect, and let go of everything. The log handle, the
         index and the namespace's lock or lease are released whatever fails
-        before them - nothing would retry a close, and a lock left behind
-        kept every other process out until this one ended. A manifest commit
-        that failed is raised after that: no acked write is lost with it (the
-        logs are durable, and the next open replays them)."""
+        before them: a lock left behind kept every other process out until
+        this one ended. A manifest commit that failed is raised after that:
+        no acked write is lost with it (the logs are durable, and the next
+        open replays them). An interrupted close (Ctrl-C) can be repeated;
+        after a finished one this does nothing: the namespace may be another
+        writer's by then, and its garbage is not ours to collect."""
         if self._pid != os.getpid():
             return   # a forked child: all of it is the parent's
+        with self._close_mutex:
+            if not self._released:
+                self._close_and_release()
+
+    def _close_and_release(self) -> None:
         with self._lock:
-            if self._torn_down:
-                return   # (another writer may hold the namespace by now)
-            self._torn_down = True
             if not self._closed:
                 # closed - not destroyed - from here on: a caller still
                 # holding this store (a forwarded call that outlived the
@@ -4643,6 +4723,7 @@ class NamespaceStore:
                 # not a clean end while a commit may still land: the next
                 # holder of an S3 lease then fences the logs first
                 self._release_ownership(clean=committed)
+                self._released = True
         if failed is not None:
             raise failed
 
@@ -4793,6 +4874,7 @@ class StorageEngine:
         self._pinned: set[str] = set()
         self.max_open_namespaces = max(1, int(max_open_namespaces))
         self._lock = threading.RLock()
+        self._closed = False   # set by close(): nothing opens after it
         # ns -> [lock, users]: serializes opening (and destroying) ONE
         # namespace without holding the engine lock (see namespace())
         self._opening: dict[str, list] = {}
@@ -5054,9 +5136,16 @@ class StorageEngine:
                 if ent[1] == 0 and self._opening.get(ns) is ent:
                     del self._opening[ns]
 
+    def _refuse_if_closed(self) -> None:
+        """A namespace opened after close() held its lock until the process
+        ended, and every other process waited for a writer that was gone."""
+        if self._closed:
+            raise NamespaceClosedError("this Memory is closed")
+
     def namespace(self, ns: str) -> NamespaceStore:
         refuse_after_fork(self._pid)
         ns = _validate_ns(ns)
+        self._refuse_if_closed()
         if self.read_only:
             return self.replica(ns)
         evicted: list[tuple[str, NamespaceStore, list]] = []
@@ -5100,8 +5189,13 @@ class StorageEngine:
                     )
                     opened = True
                     with self._lock:
-                        self._namespaces[ns] = nstore
-                        evicted = self._evict_locked()
+                        closed = self._closed   # (closed while it opened)
+                        if not closed:
+                            self._namespaces[ns] = nstore
+                            evicted = self._evict_locked()
+                    if closed:
+                        nstore.close()
+                        self._refuse_if_closed()
         notes: list[tuple[str, dict]] = []
         for name, victim, ent in evicted:  # outside the engine lock (see _evict_locked)
             notes += self._close_claimed(name, victim, ent, held=True)
@@ -5322,6 +5416,7 @@ class StorageEngine:
         ns = _validate_ns(ns)
         if self.read_only:
             raise ReadOnlyError(f"namespace {ns!r}: a read-only engine never destroys a namespace")
+        self._refuse_if_closed()
         with self._ns_open_lock(ns):  # an open in flight completes first
             return self._destroy_namespace(ns)
 
@@ -5364,6 +5459,8 @@ class StorageEngine:
     def close(self) -> None:
         if self._pid != os.getpid():
             return   # a forked child: all of it is the parent's
+        with self._lock:
+            self._closed = True
         self._sweep_stop.set()
         if self._sweeper is not None and self._sweeper is not threading.current_thread():
             self._sweeper.join(timeout=10.0)
@@ -5374,23 +5471,27 @@ class StorageEngine:
         for lock in opening:
             with lock:
                 pass
-        # Out of the table under the engine lock, closed OUTSIDE it: a clean
+        # Claimed under the engine lock, closed OUTSIDE it: a clean
         # close lists and collects the namespace's objects, and that must
         # not hold every other namespace's open (see _evict_locked). Each
         # keeps its open lock until it is closed, so it is not reopened
         # meanwhile; one a destroy is claiming stays for the destroy.
-        claimed: list[tuple[str, NamespaceStore, list]] = []
+        # It leaves the table only once closed: a close() that is interrupted
+        # (Ctrl-C) can then be repeated, and finds what is still open.
         with self._lock:
-            for name in list(self._namespaces):
-                ent = self._claim_open_locked(name)
-                if ent is None:
-                    continue
-                claimed.append((name, self._namespaces.pop(name), ent))
+            names = list(self._namespaces)
         notes: list[tuple[str, dict]] = []
-        for name, nstore, ent in claimed:
-            with nstore._lock:  # an operation in flight on it finishes first
-                pass
+        for name in names:
+            with self._lock:
+                nstore = self._namespaces.get(name)
+                ent = self._claim_open_locked(name) if nstore is not None else None
+            if ent is None:
+                continue
+            # (its close waits for an operation in flight on it)
             notes += self._close_claimed(name, nstore, ent, held=False)
+            with self._lock:
+                if self._namespaces.get(name) is nstore:
+                    del self._namespaces[name]
         # ANN sidecars save in the background at close (evictions included):
         # let those saves land before the process may exit
         from memd.index import ann_usearch

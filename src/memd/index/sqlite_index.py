@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from memd.core import textnorm
-from memd.core.schema import MemoryRecord, Scope, Source, now_ms
+from memd.core.schema import MemoryRecord, Scope, Source, now_ms, ulid_new
 from memd.metrics import METRICS
 
 # entity segments are dot-parts of normalize_entity_key output: folded
@@ -354,6 +354,8 @@ class NamespaceIndex:
             DROP INDEX IF EXISTS ix_rec_session;
             CREATE INDEX IF NOT EXISTS ix_rec_session_t ON records(scope_session, kind, t_event);
             CREATE INDEX IF NOT EXISTS ix_rec_valid ON records(invalidated_at, deleted);
+            -- few records have one: next_valid_from() is a seek
+            CREATE INDEX IF NOT EXISTS ix_rec_valid_from ON records(valid_from) WHERE valid_from IS NOT NULL;
             CREATE TABLE IF NOT EXISTS vectors(
               id TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
               dim INTEGER NOT NULL,
@@ -1094,6 +1096,10 @@ class NamespaceIndex:
                 if int(c.execute("PRAGMA auto_vacuum").fetchone()[0]) != 2:
                     c.execute("PRAGMA auto_vacuum=INCREMENTAL")
                     c.execute("VACUUM")
+                    # it may renumber the rowids these marks compare with;
+                    # without its mark a closed session's taint applies again
+                    c.execute("DELETE FROM meta WHERE k LIKE 'session_closed:%'")
+                    c.commit()
                 else:
                     c.execute("PRAGMA incremental_vacuum").fetchall()
                 self._invalidate_stats()
@@ -2190,6 +2196,59 @@ class NamespaceIndex:
         args.append(limit)
         with self._lock:
             return int(self._con.execute(sql, args).fetchone()[0])
+
+    def max_rowid(self) -> int:
+        """The newest row's rowid (0: none). Rowids grow in ingestion order."""
+        with self._read() as c:
+            return int(c.execute("SELECT MAX(rowid) FROM records").fetchone()[0] or 0)
+
+    def session_min_source(self, session_id: str, after_rowid: int = 0) -> int | None:
+        """The lowest trust tier among a session's raw records past
+        `after_rowid`, or None. Deleted and quarantined ones count: the
+        session has read them. O(the session's raw records)."""
+        with self._read() as c:
+            row = c.execute("SELECT MIN(source) FROM records WHERE scope_session = ? "
+                            "AND kind = 'raw_event' AND rowid > ?", (session_id, after_rowid)).fetchone()
+        return None if row[0] is None else int(row[0])
+
+    def note_session_tiers(self, tiers: dict[str, int]) -> None:
+        """Remember, under each meta key, that a session read content of a
+        trust tier: {tier: a mark new with every note}. session_min_source
+        finds raw records only, and only until a purge."""
+        with self._lock:
+            if self._closed:
+                return   # (the append that follows refuses the write)
+            for key, tier in tiers.items():
+                noted = {**self.session_tiers(key), tier: ulid_new()}
+                self._con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (key, json.dumps(noted)))
+            self._con.commit()
+
+    def session_tiers(self, key: str) -> dict[int, str]:
+        """What note_session_tiers left under `key`."""
+        with self._lock:
+            row = self._con.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+        return {int(tier): mark for tier, mark in json.loads(row[0]).items()} if row else {}
+
+    def end_session_tiers(self, key: str, ended: dict[int, str]) -> None:
+        """Forget the notes in `ended`, an earlier session_tiers(key): one
+        made again since has another mark, and stays."""
+        with self._lock:
+            noted = self.session_tiers(key)
+            left = {tier: mark for tier, mark in noted.items() if ended.get(tier) != mark}
+            if left == noted:
+                return
+            if left:
+                self._con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (key, json.dumps(left)))
+            else:
+                self._con.execute("DELETE FROM meta WHERE k=?", (key,))
+            self._con.commit()
+
+    def next_valid_from(self, after_ms: int) -> int | None:
+        """The first moment after `after_ms` at which a record becomes valid."""
+        with self._read() as c:
+            row = c.execute("SELECT valid_from FROM records WHERE valid_from > ? "
+                            "ORDER BY valid_from LIMIT 1", (after_ms,)).fetchone()
+        return None if row is None else int(row[0])
 
     def records_of_session(
         self,

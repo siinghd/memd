@@ -47,7 +47,7 @@ def test_taint_store_bounded_and_dropped_on_close(tmp_path):
             m.add(f"session churn {i}", session_id=f"s{i}", user_id="u1")
         assert len(m._taints) <= 5, "taint map must stay bounded"
         m.close_session("s19")
-        assert "s19" not in m._taints._taints
+        assert (m.ns.namespace, "s19") not in m._taints._taints
     finally:
         m.close()
 
@@ -96,6 +96,7 @@ def test_search_cache_hit_and_invalidation(tmp_path):
     m = Memory(str(tmp_path / "d"))
     try:
         m.add("caching probe content alpha", user_id="u1")
+        m.flush()   # its vector landing would make the first result stale
         r1 = m.search("caching probe", user_id="u1")
         from memd.metrics import METRICS
         before = METRICS.snapshot()["counters"].get("memd_search_cache_hits_total", [])

@@ -13,6 +13,7 @@ expiry.
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 
 from memd.core import textnorm
@@ -113,11 +114,49 @@ class QuarantineVerdict:
     expires_ms: int | None = None
 
 
+class _Windows:
+    """Recent events per (namespace, key), at most `cap` keys in all.
+
+    One policy serves every namespace, so the bound is shared, but a full map
+    evicts the oldest key of a namespace that holds more than its share: a
+    tenant that floods it drops its own windows, not another tenant's."""
+
+    def __init__(self, cap: int):
+        self.cap = max(1, cap)
+        self._maps: dict[str, dict[str, list]] = {}
+        self._len = 0
+
+    def __len__(self) -> int:
+        return self._len
+
+    def bucket(self, namespace: str, key: str) -> list:
+        """The events of one key, to change in place."""
+        got = self._maps.get(namespace, {}).get(key)
+        if got is None:
+            if self._len >= self.cap:
+                self._evict(namespace)
+            got = self._maps.setdefault(namespace, {})[key] = []
+            self._len += 1
+        return got
+
+    def _evict(self, namespace: str) -> None:
+        # a flood pays for itself, in O(1); else the largest namespace pays
+        own = len(self._maps.get(namespace, ()))
+        victim = (namespace if own > self.cap // len(self._maps)
+                  else max(self._maps, key=lambda ns: len(self._maps[ns])))
+        keys = self._maps[victim]
+        del keys[next(iter(keys))]
+        self._len -= 1
+        if not keys:
+            del self._maps[victim]
+
+
 class QuarantinePolicy:
     """Anomaly checks on the async path (MINJA's repeated-injection shape:
-    many near-identical untrusted writes in a short window). All tracking
-    structures are bounded: windows prune per call, and the content-bucket
-    map evicts oldest keys beyond `max_buckets`."""
+    many near-identical untrusted writes in a short window). Counted per
+    namespace: what one tenant writes never hides another tenant's record.
+    All tracking structures are bounded: windows prune per call, and the
+    maps evict beyond `max_actors` / `max_buckets` keys (see _Windows)."""
 
     def __init__(
         self,
@@ -136,17 +175,22 @@ class QuarantinePolicy:
         self.default_ttl_ms = default_ttl_ms
         self.max_buckets = max_buckets
         self.max_actors = max_actors
-        self._actor_events: dict[str, list[int]] = {}
-        self._content_events: dict[str, list[tuple[int, str]]] = {}
+        self._lock = threading.Lock()   # writers of every namespace call check()
+        self._actor_events = _Windows(max_actors)      # -> [ingested ms]
+        self._content_events = _Windows(max_buckets)   # -> [(ingested ms, record id)]
 
     def check(self, records: list[MemoryRecord]) -> dict[str, QuarantineVerdict]:
+        with self._lock:
+            return self._check(records)
+
+    def _check(self, records: list[MemoryRecord]) -> dict[str, QuarantineVerdict]:
         now = now_ms()
         verdicts: dict[str, QuarantineVerdict] = {}
-        by_actor: dict[str, list[MemoryRecord]] = {}
+        by_actor: dict[tuple[str, str], list[MemoryRecord]] = {}
         for r in records:
             actor = r.provenance.actor_id or f"src:{r.provenance.source.name}"
-            by_actor.setdefault(actor, []).append(r)
-        for actor, recs in by_actor.items():
+            by_actor.setdefault((r.namespace, actor), []).append(r)
+        for (namespace, actor), recs in by_actor.items():
             # Rate-limit quarantine targets untrusted/automated writers
             # (MINJA shape). Human-tier bulk imports (USER/AGENT only) are a
             # legitimate pattern - the threat model scopes out self-poisoning of one's own
@@ -154,11 +198,9 @@ class QuarantinePolicy:
             min_tier = min(int(r.provenance.source) for r in recs)
             if min_tier >= int(Source.AGENT):
                 continue
-            events = [t for t in self._actor_events.get(actor, []) if t > now - self.rate_window_ms]
+            events = self._actor_events.bucket(namespace, actor)
+            events[:] = [t for t in events if t > now - self.rate_window_ms]
             events.extend([r.time.t_ingested for r in recs])
-            if len(self._actor_events) >= self.max_actors and actor not in self._actor_events:
-                self._actor_events.pop(next(iter(self._actor_events)), None)
-            self._actor_events[actor] = events
             if len(events) > self.rate_max_writes:
                 for r in recs:
                     verdicts[r.id] = QuarantineVerdict(
@@ -178,12 +220,8 @@ class QuarantinePolicy:
                 if len(t.rstrip("0123456789")) > 2 or textnorm.is_cjk_term(t)
             ]
             key_tokens = "|".join(sorted(toks)[:12])
-            bucket = self._content_events.get(key_tokens)
-            if bucket is not None:
-                bucket[:] = [(t, rid) for t, rid in bucket if t > now - self.dup_window_ms]
-            if len(self._content_events) >= self.max_buckets and key_tokens not in self._content_events:
-                self._content_events.pop(next(iter(self._content_events)), None)
-            bucket = self._content_events.setdefault(key_tokens, [])
+            bucket = self._content_events.bucket(r.namespace, key_tokens)
+            bucket[:] = [(t, rid) for t, rid in bucket if t > now - self.dup_window_ms]
             bucket.append((r.time.t_ingested, r.id))
             if len(bucket) > self.dup_max_repeats:
                 verdicts[r.id] = QuarantineVerdict(

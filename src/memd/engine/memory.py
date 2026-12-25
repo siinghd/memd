@@ -14,12 +14,15 @@ packing as an experimental opt-in).
 from __future__ import annotations
 
 import contextlib
+import functools
+import hashlib
 import json
 import logging
 import os
 import queue
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from dataclasses import replace as _dc_replace
 from contextlib import ExitStack as _ExitStack
@@ -29,7 +32,8 @@ from typing import Any, Callable
 import numpy as np
 
 from memd.core import textnorm
-from memd.core.schema import ExtractorInfo, Kind, MemoryRecord, Scope, Source, now_ms, ulid_new
+from memd.core.schema import (ExtractorInfo, Kind, MemoryRecord, Scope, Source, is_time, now_ms, parse_time,
+                              require_bindable, ulid_new)
 from memd.engine import forward as _fw
 from memd.index.ann_usearch import requested_vector_index, resolve_vector_index, vector_index_config
 from memd.index.sqlite_index import IndexFilter
@@ -63,7 +67,12 @@ from memd.query.rerank import (
 )
 from memd.storage.audit import AuditLog, BufferedAuditLog
 from memd.storage.crypto import envelope_from_config
-from memd.storage.engine import NamespaceBusyError, StorageEngine, refuse_after_fork
+from memd.storage.engine import (
+    NamespaceBusyError,
+    NamespaceClosedError,
+    StorageEngine,
+    refuse_after_fork,
+)
 from memd.storage.objectstore import LocalObjectStore, ReadOnlyError, count_io
 
 _log = logging.getLogger(__name__)
@@ -109,6 +118,63 @@ class _Run:
 
 
 _HERE = _Run(True)
+
+
+class _Gate:
+    """The public calls running in a Memory. close() shuts it - a new call
+    raises NamespaceClosedError - and waits for the ones inside, so an
+    acknowledged write also has its audit entry and its place in the embed
+    queue before the workers stop. A nested call (forget -> find_ids) is
+    part of the outer one. A call this thread runs for another process is
+    not counted: the forwarding endpoint drains those itself."""
+
+    def __init__(self) -> None:
+        self._cv = threading.Condition()
+        self._running = 0
+        self._shut = False
+        self._mine = threading.local()
+
+    @contextlib.contextmanager
+    def call(self):
+        depth = getattr(self._mine, "depth", 0)
+        count = depth == 0 and getattr(_SERVING, "ids", _NOT_SERVING) is _NOT_SERVING
+        if count:
+            with self._cv:
+                if self._shut:
+                    raise NamespaceClosedError("this Memory is closed")
+                self._running += 1
+        self._mine.depth = depth + 1
+        try:
+            yield
+        finally:
+            self._mine.depth = depth
+            if count:
+                with self._cv:
+                    self._running -= 1
+                    self._cv.notify_all()
+
+    def shut(self) -> None:
+        """Refuse new calls."""
+        with self._cv:
+            self._shut = True
+
+    def drain(self, timeout_s: float) -> None:
+        # (a close() from inside a call - a signal handler - must not wait
+        # for the call it interrupted)
+        own = 1 if getattr(self._mine, "depth", 0) else 0
+        with self._cv:
+            self._cv.wait_for(lambda: self._running <= own, timeout=max(0.0, timeout_s))
+
+
+def _while_open(fn):
+    """A public method of an embedded Memory: refused once it is closed."""
+    @functools.wraps(fn)
+    def call(self, *args, **kwargs):
+        if self._impl is not None:
+            return fn(self, *args, **kwargs)
+        with self._calls.call():
+            return fn(self, *args, **kwargs)
+    return call
 
 
 def _source_name(source) -> str | None:
@@ -229,8 +295,15 @@ class SearchResult:
 class SessionTaint:
     """Session taint: explicit writes inherit the session's lowest ingested
     trust tier - an agent processing web content cannot mint user-tier facts
-    from it."""
+    from it.
+
+    In memory only a cache: `seeded` says that min_tier also covers what
+    the index knows of the session (see Memory._taint_cap), which outlives a
+    restart and an LRU eviction. `noted` is the lowest tier this process
+    wrote there since the session's last close began (_note_taint)."""
     min_tier: int = 5
+    seeded: bool = False
+    noted: int = 5
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def observe(self, tier: int) -> None:
@@ -239,33 +312,41 @@ class SessionTaint:
 
 
 class TaintStore:
-    """Bounded session-taint map: sessions are dropped on close and on LRU
+    """Bounded session-taint map, keyed by (namespace, session id): one
+    Memory serves every namespace, and tenants use the same session names.
+    Sessions are dropped on close and on LRU
     overflow (oldest first) so a long-lived process can't leak memory.
     Dict mutations are serialized: server threadpools hit get() concurrently."""
 
     def __init__(self, max_sessions: int = 10_000):
-        self._taints: "dict[str, SessionTaint]" = {}
+        self._taints: "dict[tuple[str, str], SessionTaint]" = {}
         self._lock = threading.Lock()
         self.max_sessions = max_sessions
 
-    def get(self, session_id: str) -> SessionTaint:
+    def get(self, namespace: str, session_id: str) -> SessionTaint:
+        key = (namespace, str(session_id))
         with self._lock:
-            t = self._taints.get(session_id)
+            t = self._taints.get(key)
             if t is None:
                 if len(self._taints) >= self.max_sessions:
                     oldest = next(iter(self._taints))
                     self._taints.pop(oldest, None)
                 t = SessionTaint()
-                self._taints[session_id] = t
+                self._taints[key] = t
             else:
                 # refresh LRU position
-                self._taints.pop(session_id, None)
-                self._taints[session_id] = t
+                self._taints.pop(key, None)
+                self._taints[key] = t
             return t
 
-    def drop(self, session_id: str) -> None:
+    def drop(self, namespace: str, session_id: str) -> None:
         with self._lock:
-            self._taints.pop(session_id, None)
+            self._taints.pop((namespace, str(session_id)), None)
+
+    def drop_namespace(self, namespace: str) -> None:
+        with self._lock:
+            for key in [k for k in self._taints if k[0] == namespace]:
+                del self._taints[key]
 
     def __len__(self) -> int:
         with self._lock:
@@ -297,7 +378,10 @@ def _guard_input(content: str, meta: dict[str, Any] | None, **fields: Any) -> No
     stored string - the content, the meta keys and values, and `fields`
     (ids, scope, entity keys) - must be valid Unicode: a lone surrogate
     made the WAL unreplayable (see storage.engine._require_unicode_records,
-    the backstop for the paths that do not come through here)."""
+    the backstop for the paths that do not come through here). `meta` must
+    be a dict: the log took a list, and no open could read it back."""
+    if meta and not isinstance(meta, dict):
+        raise ValueError(f"field 'meta' must be an object, not {type(meta).__name__}")
     textnorm.require_unicode({"content": content, "meta": meta, **fields}, "")
     if len(content.encode("utf-8", errors="replace")) > MAX_CONTENT_BYTES:
         raise ValueError(f"content exceeds {MAX_CONTENT_BYTES} byte cap")
@@ -308,6 +392,35 @@ def _guard_input(content: str, meta: dict[str, Any] | None, **fields: Any) -> No
             raise ValueError(f"meta not JSON-serializable: {e}") from e
         if len(blob.encode()) > MAX_META_BYTES:
             raise ValueError(f"serialized meta exceeds {MAX_META_BYTES} byte cap")
+        expires = meta.get("quarantine_expires")
+        if expires is not None and not is_time(expires):
+            # the engine's own key: every fold compares it with the clock
+            raise ValueError("field 'meta.quarantine_expires' must be a time in integer milliseconds "
+                             f"since the Unix epoch, not {str(expires)[:40]!r}")
+
+
+def _guard_ids(prefix: str = "", **ids: Any) -> None:
+    """The ids of a write: what the index cannot bind (a list, a dict) is
+    refused here, before the log takes it."""
+    for name, value in ids.items():
+        require_bindable(value, prefix + name)
+
+
+def _guard_record_id(record_id: Any) -> None:
+    if not isinstance(record_id, str):
+        # delete(m.add(...)) is an easy mistake: add() returns a list
+        raise ValueError(f"a record id must be a string, not {type(record_id).__name__}")
+
+
+def _event_checked(e: Any, i: int) -> Any:
+    """One event of a batch, its ids checked and its t_event an integer."""
+    if not isinstance(e, dict):
+        return e
+    _guard_ids(f"events[{i}].", **{k: e.get(k) for k in
+                                   ("session_id", "user_id", "agent_id", "org_id", "actor_id")})
+    if e.get("t_event") is None:
+        return e
+    return {**e, "t_event": parse_time(e["t_event"], f"events[{i}].t_event")}
 
 
 def _guard_kind(kind: str) -> str:
@@ -508,8 +621,6 @@ class _NullAuditLog:
 def forget_fingerprint(ids: list[str]) -> str:
     """Identifies the exact set of ids a forget() preview showed: a confirm
     that passes it back deletes nothing unless it would delete that set."""
-    import hashlib
-
     return hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()[:32]
 
 
@@ -607,7 +718,9 @@ class _MaintenanceWorker:
 class _SearchCache:
     """Tiny LRU for identical repeat queries (agents re-ask similar prompts).
     Keyed by (ns, query, scope, budget, as_of, kinds); entries die on any
-    write via an epoch counter - O(1) hit/miss, zero staleness.
+    write via an epoch counter - O(1) hit/miss, zero staleness. An entry of
+    the current view also dies at `expires_ms`: when the next record's
+    valid_from arrives, the answer changes without a write.
 
     Bounded by BYTES, not just entries: a caller may legally request
     budget_tokens up to 128K, so one entry can approach ~0.5MB. Entry-count
@@ -622,6 +735,7 @@ class _SearchCache:
         self.capacity = capacity
         self._lock = threading.Lock()
         self._map: "OrderedDict[tuple, Any]" = OrderedDict()
+        self._expires: dict[tuple, int] = {}   # only entries that have one
         self._bytes = 0
 
     @staticmethod
@@ -636,31 +750,40 @@ class _SearchCache:
         import threading
 
         with self._lock:
-            v = self._map.pop(key, None)
-            if v is not None:
-                self._map[key] = v  # refresh LRU
+            v = self._map.get(key)
+            if v is None:
+                return None
+            due = self._expires.get(key)
+            if due is not None and now_ms() >= due:
+                self._drop_locked(key)
+                return None
+            self._map.move_to_end(key)  # refresh LRU
             return v
 
-    def put(self, key, value) -> None:
+    def _drop_locked(self, key) -> None:
+        self._bytes -= self._size(self._map.pop(key))
+        self._expires.pop(key, None)
+
+    def put(self, key, value, expires_ms: int | None = None) -> None:
         with self._lock:
             n = self._size(value)
             if n > self.MAX_ENTRY_BYTES:
                 return  # oversized context: serve once, don't pin RAM
             while self._map and self._bytes + n > self.MAX_TOTAL_BYTES:
-                _, old = self._map.popitem(last=False)
-                self._bytes -= self._size(old)
+                self._drop_locked(next(iter(self._map)))
             if key in self._map:  # replace: subtract old footprint first
-                self._bytes -= self._size(self._map[key])
-                del self._map[key]
+                self._drop_locked(key)
             self._map[key] = value
+            if expires_ms is not None:
+                self._expires[key] = expires_ms
             self._bytes += n
             while len(self._map) > self.capacity:
-                _, old = self._map.popitem(last=False)
-                self._bytes -= self._size(old)
+                self._drop_locked(next(iter(self._map)))
 
     def clear(self) -> None:
         with self._lock:
             self._map.clear()
+            self._expires.clear()
             self._bytes = 0
 
 
@@ -807,6 +930,63 @@ class Memory:
             self._impl = HostedMemory(api_key=api_key, base_url=base_url or "http://localhost:8700",
                                       namespace=namespace, transport=transport)
             return
+        try:
+            self._start(path, namespace, cfg, encrypt=encrypt, read_only=read_only, forwarding=forwarding)
+        except BaseException:
+            # nobody gets this object, so nobody can close it: what it holds
+            # - the namespace's lock, the endpoint, the workers - would stay
+            # until the process ends and keep every other process out
+            self._abandon()
+            raise
+
+    def _resolve_config(self, cfg: dict[str, Any]) -> None:
+        """What the configuration alone decides, before anything is opened:
+        a wrong value raises while there is nothing to release."""
+        self.embedder: Embedder = resolve_embedder(cfg)
+        self.fuse_vector: bool = resolve_fuse_vector(cfg, self.embedder)
+        reranker = resolve_reranker(cfg)
+        self.rerank: RerankStage | None = (
+            RerankStage(reranker, k=int(cfg.get("rerank_k", DEFAULT_RERANK_K))) if reranker else None)
+        self.pack_mode: str = resolve_pack_mode(cfg)
+        self.packing: str = resolve_packing(cfg)
+        self.pack_resolve_dates: bool = resolve_pack_resolve_dates(cfg)
+        self.rerank_gate: float = float(cfg.get("rerank_gate", DEFAULT_RERANK_GATE))
+        self._lexical_flush_drain_s = float(cfg.get("lexical_flush_drain_s", 60.0))
+        self._vector_flush_drain_s = float(cfg.get("vector_flush_drain_s", 60.0))
+        self.extractor: Extractor = resolve_extractor(cfg)
+        self.quarantine = QuarantinePolicy(
+            rate_max_writes=int(cfg.get("rate_max_writes", 120)),
+            dup_max_repeats=int(cfg.get("dup_max_repeats", 5)),
+        )
+        # Privacy: search queries are user content. Audit stores a short hash
+        # by default (correlation without exposure); opt in to text for debug.
+        self._audit_query_text = bool(cfg.get("audit_query_text", False))
+        # Physical-purge window for hard deletes (hosted compliance
+        # tiers may tighten it; the deadline is self-enforced, see
+        # _enforce_purge_deadlines)
+        self._purge_deadline_ms = int(cfg.get("hard_delete_deadline_ms", HARD_DELETE_PURGE_MS))
+        self._taints = TaintStore(max_sessions=int(cfg.get("max_tracked_sessions", 10_000)))
+        self._qcache = _SearchCache()
+        self._qepochs: dict[str, int] = {}
+        self._epoch_lock = threading.Lock()
+        self._taint_lock = threading.Lock()   # orders _note_taint and _taint_sweep
+        self._consolidation_guard = threading.Lock()
+        self._consolidation_locks: "weakref.WeakValueDictionary[str, Any]" = weakref.WeakValueDictionary()
+        self._embed_close_drain_s = float(cfg.get("embed_close_drain_s", 30.0))
+        self._embed_flush_drain_s = float(cfg.get("embed_flush_drain_s", 60.0))
+        self._embed_max_chars = int(cfg.get("embed_max_chars", DEFAULT_EMBED_MAX_CHARS))
+        self._embed_batch = int(cfg.get("embed_batch", 32))
+        self._embed_max_queue = int(cfg.get("embed_max_queue", 5_000))
+        self._vector_selfheal = bool(cfg.get("vector_selfheal", True))
+
+    def _start(self, path: str, namespace: str, cfg: dict[str, Any], *, encrypt: bool,
+               read_only: bool, forwarding: str | None) -> None:
+        self._calls = _Gate()
+        self._close_lock = threading.Lock()
+        self._close_thread: int | None = None   # the thread running close()
+        self._close_done: set[str] = set()      # its steps that finished
+        self._abandoned = False
+        self._resolve_config(cfg)
         store = None
         if str(path).startswith("s3://"):
             # Remote source of truth. Two things stay LOCAL and must, so the
@@ -929,43 +1109,11 @@ class Memory:
             self._fwd_audit = _ForwardedAudit(self, namespace, self._audit_flush_every)
             if self._fwd_server is not None:
                 self._fwd_server.start()
-        try:
-            # None: another process holds it - this facade's calls on it are
-            # forwarded there, until the holder goes away and one takes it
-            self.ns: Any = self._open_facade_namespace(namespace)
-        except BaseException:
-            self._stop_forwarding()
-            raise
-        self.embedder: Embedder = resolve_embedder(cfg)
-        self.fuse_vector: bool = resolve_fuse_vector(cfg, self.embedder)
-        reranker = resolve_reranker(cfg)
-        self.rerank: RerankStage | None = (
-            RerankStage(reranker, k=int(cfg.get("rerank_k", DEFAULT_RERANK_K))) if reranker else None)
-        self.pack_mode: str = resolve_pack_mode(cfg)
-        self.packing: str = resolve_packing(cfg)
-        self.pack_resolve_dates: bool = resolve_pack_resolve_dates(cfg)
-        self.rerank_gate: float = float(cfg.get("rerank_gate", DEFAULT_RERANK_GATE))
-        self._lexical_flush_drain_s = float(cfg.get("lexical_flush_drain_s", 60.0))
-        self._vector_flush_drain_s = float(cfg.get("vector_flush_drain_s", 60.0))
-        self.extractor: Extractor = resolve_extractor(cfg)
-        self.quarantine = QuarantinePolicy(
-            rate_max_writes=int(cfg.get("rate_max_writes", 120)),
-            dup_max_repeats=int(cfg.get("dup_max_repeats", 5)),
-        )
-        # Privacy: search queries are user content. Audit stores a short hash
-        # by default (correlation without exposure); opt in to text for debug.
-        self._audit_query_text = bool(cfg.get("audit_query_text", False))
-        # Physical-purge window for hard deletes (hosted compliance
-        # tiers may tighten it; the deadline is self-enforced, see
-        # _enforce_purge_deadlines)
-        self._purge_deadline_ms = int(cfg.get("hard_delete_deadline_ms", HARD_DELETE_PURGE_MS))
-        self._taints = TaintStore(max_sessions=int(cfg.get("max_tracked_sessions", 10_000)))
+        # None: another process holds it - this facade's calls on it are
+        # forwarded there, until the holder goes away and one takes it
+        self.ns: Any = self._open_facade_namespace(namespace)
         self._metrics_dumper = auto_dumper_from_env()  # MEMD_METRICS_PATH opt-in
         preset_core(METRICS, ns=namespace)  # single registration: series exist from t=0
-        self._qcache = _SearchCache()
-        self._qepochs: dict[str, int] = {}
-        self._embed_close_drain_s = float(cfg.get("embed_close_drain_s", 30.0))
-        self._embed_flush_drain_s = float(cfg.get("embed_flush_drain_s", 60.0))
         self._maint = _MaintenanceWorker(self._run_maintenance)
         # Purge deadlines at open, too: a purge that came due while the process was down
         # - or one the format-1 migration recovered from the audit ledger, due
@@ -974,12 +1122,11 @@ class Memory:
         self.engine.open_hook = lambda _name, store: self._enforce_purge_deadlines(store)
         if self.ns is not None:
             self._enforce_purge_deadlines(self.ns)
-        self._embed_max_chars = int(cfg.get("embed_max_chars", DEFAULT_EMBED_MAX_CHARS))
         self._embed_worker = _EmbedWorker(
             self.embedder,
             self._apply_vectors,
-            batch_size=int(cfg.get("embed_batch", 32)),
-            max_queue=int(cfg.get("embed_max_queue", 5_000)),
+            batch_size=self._embed_batch,
+            max_queue=self._embed_max_queue,
             max_chars=self._embed_max_chars,
         )
         if self.ns is not None:
@@ -1002,7 +1149,6 @@ class Memory:
             # takes seconds to load (a first download is ~1GB) and the Jev SDK
             # ~1s to import - either would eat the first search's deadline
             threading.Thread(target=self._load_reranker, daemon=True, name="memd-rerank-load").start()
-        self._vector_selfheal = bool(cfg.get("vector_selfheal", True))
         if self.ns is not None:
             self._report_vector_health(self.ns)
         self._fwd_ready.set()
@@ -1020,11 +1166,33 @@ class Memory:
                 raise
         return self.engine.namespace(name) if self._fwd.probe(name) else None
 
-    def _stop_forwarding(self) -> None:
+    def _abandon(self) -> None:
+        """Undo a constructor that raised, wherever it stopped: attributes
+        may be missing. Nothing was acknowledged through this object, so
+        nothing is drained for long, and no step hides the first error."""
+        def step(fn, *args, **kwargs) -> None:
+            try:
+                fn(*args, **kwargs)
+            except Exception as ex:  # noqa: BLE001 - the constructor's error is the one to raise
+                _log.warning("memd: cleaning up after a failed open: %s: %s", type(ex).__name__, ex)
+
+        have = self.__dict__.get
+        self._abandoned = True
+        if have("_fwd_ready") is not None:
+            self._fwd_ready.set()   # forwarded calls waiting for the open: refused now
         if self._fwd_server is not None:
-            self._fwd_server.stop(drain_s=float(getattr(self, "_embed_close_drain_s", 30.0)))
+            step(self._fwd_server.stop, drain_s=1.0)
+        for name in ("_metrics_dumper", "_embed_worker", "_maint"):
+            if have(name) is not None:
+                step(have(name).stop)
+        if have("rerank") is not None:
+            step(self.rerank.close)
+        for ledger in list((have("_audits") or {}).values()):
+            step(ledger.flush)   # what the open itself deleted (segment_gc, ...)
+        if have("engine") is not None:
+            step(self.engine.close)
         if self._fwd is not None:
-            self._fwd.close()
+            step(self._fwd.close)
 
     def _forward(self, namespace: str | None, op: str, args: Any = None, n_ids: int = 0, *,
                  write: bool = True) -> _Run:
@@ -1067,6 +1235,8 @@ class Memory:
         the writer, nothing applied; the caller finds the writer again)."""
         if not self._fwd_ready.wait(10.0):
             raise _fw.ForwardNotReady("the namespace's writer is still opening")
+        if self._abandoned:
+            raise _fw.ForwardNotReady("the namespace's writer failed to open")
         if not self.engine.holds(ns):
             raise NamespaceBusyError(f"namespace {ns!r} is not held by this process")
         fn = _SERVED.get(op)
@@ -1096,6 +1266,7 @@ class Memory:
 
     # ------------------------------------------------------------------ writes
 
+    @_while_open
     def add(
         self,
         content: str,
@@ -1125,6 +1296,9 @@ class Memory:
                      org_id=org_id, role=role, kind=kind, actor_id=actor_id,
                      source=source if isinstance(source, str) else None)
         _guard_kind(kind)
+        _guard_ids(session_id=session_id, user_id=user_id, agent_id=agent_id, org_id=org_id,
+                   actor_id=actor_id)
+        t_event = parse_time(t_event, "t_event")
         run = self._forward(namespace, "add", lambda: dict(
             content=content, session_id=session_id, user_id=user_id, agent_id=agent_id,
             org_id=org_id, role=role, kind=kind, source=_source_name(source), actor_id=actor_id,
@@ -1157,21 +1331,23 @@ class Memory:
             if v.expires_ms:
                 rec.meta["quarantine_expires"] = v.expires_ms
             METRICS.inc("memd_quarantined_total", ns=ns.namespace, reason=v.reason or "unknown")
+        seen = {session_id: int(src)} if session_id else {}
+        self._note_taint(ns, seen)
         t0 = time.monotonic()
         ns.append([rec])
         METRICS.observe("memd_write_ack_ms", (time.monotonic() - t0) * 1000,
                         help="durable write ack latency (ms)", ns=ns.namespace)
+        self._note_taint(ns, seen)
         self._bump_epoch(ns.namespace)
         METRICS.inc("memd_writes_total", help="raw/explicit lane writes", ns=ns.namespace, kind=kind, source=src.name.lower())
         if v.quarantined:
             ns.index.mark_quarantined(rec.id, True)
         else:
             self._embed_worker.submit(ns.namespace, rec.id, rec.content)
-        if session_id:
-            self._taint(session_id).observe(int(src))
         self._audit_for(ns.namespace).append(actor=actor_id or role, action="add", target=rec.id, detail={"kind": kind, "source": src.name})
         return [rec.id]
 
+    @_while_open
     def add_events(
         self,
         events: list[dict],
@@ -1189,6 +1365,7 @@ class Memory:
             raise ValueError(f"batch exceeds {MAX_BATCH_EVENTS} events; split the call")
         for i, e in enumerate(events):
             textnorm.require_unicode(e, f"events[{i}]")
+        events = [_event_checked(e, i) for i, e in enumerate(events)]
         run = self._forward(namespace, "add_events", lambda: {"events": [
             dict(e, source=_source_name(e["source"])) if isinstance(e, dict) and "source" in e else e
             for e in events]}, n_ids=len(events))
@@ -1198,7 +1375,7 @@ class Memory:
         if self._applied(ns, run.ids):
             return list(run.ids)
         records: list[MemoryRecord] = []
-        taint_updates: list[tuple[str, int]] = []
+        seen: dict[str, int] = {}   # the lowest tier each session reads here
         for i, e in enumerate(events):
             _guard_input(e["content"], e.get("meta"))
             _guard_kind(e.get("kind", Kind.RAW_EVENT))
@@ -1222,7 +1399,7 @@ class Memory:
             )
             records.append(rec)
             if session_id:
-                taint_updates.append((session_id, int(src)))
+                seen[session_id] = min(int(src), seen.get(session_id, int(src)))
         verdicts = self.quarantine.check(records)
         quarantined_flags: dict[str, bool] = {}
         for rec in records:
@@ -1232,10 +1409,12 @@ class Memory:
                 if v.expires_ms:
                     rec.meta["quarantine_expires"] = v.expires_ms
                 quarantined_flags[rec.id] = True
+        self._note_taint(ns, seen)
         t0 = time.monotonic()
         ns.append(records)
         METRICS.observe("memd_write_ack_ms", (time.monotonic() - t0) * 1000,
                         help="durable write ack latency (ms)", ns=ns.namespace, batched="true")
+        self._note_taint(ns, seen)
         self._bump_epoch(ns.namespace)
         METRICS.inc("memd_writes_total", len(records), ns=ns.namespace, kind="batch", source="mixed")
         for rec in records:
@@ -1243,8 +1422,6 @@ class Memory:
                 ns.index.mark_quarantined(rec.id, True)
             else:
                 self._embed_worker.submit(ns.namespace, rec.id, rec.content)
-        for sid, tier in taint_updates:
-            self._taint(sid).observe(tier)
         self._audit_for(ns.namespace).append(
             actor="batch", action="add_events", target=f"{len(records)} events",
             detail={"quarantined": len(quarantined_flags)},
@@ -1252,6 +1429,7 @@ class Memory:
         self._enforce_purge_deadlines(ns)
         return [r.id for r in records]
 
+    @_while_open
     def remember(
         self,
         content: str,
@@ -1281,6 +1459,9 @@ class Memory:
                      user_id=user_id, agent_id=agent_id, org_id=org_id, actor_id=actor_id,
                      source=source if isinstance(source, str) else None)
         _guard_kind(kind)
+        _guard_ids(session_id=session_id, user_id=user_id, agent_id=agent_id, org_id=org_id,
+                   actor_id=actor_id)
+        t_event, valid_from = parse_time(t_event, "t_event"), parse_time(valid_from, "valid_from")
         run = self._forward(namespace, "remember", lambda: dict(
             content=content, kind=kind, entity_keys=entity_keys, session_id=session_id,
             user_id=user_id, agent_id=agent_id, org_id=org_id, source=_source_name(source),
@@ -1292,7 +1473,7 @@ class Memory:
             return run.ids[0]
         src = source if isinstance(source, Source) else Source.parse(source)
         if session_id:
-            cap = self._taint(session_id).min_tier
+            cap = self._taint_cap(ns, session_id)
             if int(src) > cap:
                 src = Source(cap)
         org_id, agent_id = org_id or None, agent_id or None
@@ -1313,19 +1494,42 @@ class Memory:
             valid_from=valid_from,
             record_id=run.ids[0] if run.ids else None,
         )
-        # consolidate BEFORE the durable append so demotion metadata is atomic
-        pairs = self._consolidate_explicit(ns, rec)
-        t0 = time.monotonic()
-        ns.append([rec])
-        METRICS.observe("memd_write_ack_ms", (time.monotonic() - t0) * 1000,
-                        help="durable write ack latency (ms)", ns=ns.namespace)
-        self._bump_epoch(ns.namespace)
-        self._apply_supersedence(ns, pairs)
+        with self._consolidating(ns.namespace) if ekeys else contextlib.nullcontext():
+            # consolidate BEFORE the durable append so demotion metadata is atomic
+            pairs = self._consolidate_explicit(ns, rec)
+            t0 = time.monotonic()
+            ns.append([rec])
+            METRICS.observe("memd_write_ack_ms", (time.monotonic() - t0) * 1000,
+                            help="durable write ack latency (ms)", ns=ns.namespace)
+            self._bump_epoch(ns.namespace)
+            if pairs:
+                try:
+                    self._apply_supersedence(ns, pairs)
+                finally:
+                    # a search between the append and here cached both facts
+                    self._bump_epoch(ns.namespace)
         METRICS.inc("memd_writes_total", help="raw/explicit lane writes", ns=ns.namespace, kind=kind, source=src.name.lower())
         METRICS.inc("memd_remembers_total", ns=ns.namespace)
         self._embed_worker.submit(ns.namespace, rec.id, rec.content)
         self._audit_for(ns.namespace).append(actor=actor_id or "explicit", action="remember", target=rec.id, detail={"entity_keys": ekeys})
         return rec.id
+
+    @contextlib.contextmanager
+    def _consolidating(self, ns_name: str):
+        """Hold from the read of an entity cluster until its supersedence is
+        applied. Without it, parallel writers of one key each read the old
+        cluster, none superseded the others, and every value stayed current.
+
+        One lock per namespace, taken before any store or index lock. Not
+        the store's own lock: a write without an entity key does not take
+        this one and still shares its fsync with others. The map is weak -
+        an entry lives as long as somebody holds or waits for the lock."""
+        with self._consolidation_guard:
+            lock = self._consolidation_locks.get(ns_name)
+            if lock is None:
+                lock = self._consolidation_locks[ns_name] = threading.Lock()
+        with lock:
+            yield
 
     def _consolidate_explicit(self, ns, rec: MemoryRecord) -> list[tuple[str, str]]:
         """Cluster-local supersedence for explicit writes. Mutates rec.meta
@@ -1359,6 +1563,7 @@ class Memory:
         ns.append_ops(ops)
         ns.index.apply_ops_batch(ops)
 
+    @_while_open
     def observe(
         self,
         messages: list[dict],
@@ -1485,12 +1690,11 @@ class Memory:
     def _audit_target_for_query(self, query: str) -> str:
         if self._audit_query_text:
             return query[:80]
-        import hashlib
-
         # surrogatepass: a lone surrogate (JSON lets "\ud800" through) is not
         # UTF-8, and plain encode() made search() raise UnicodeEncodeError
         return "q:" + hashlib.sha256(query.encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
+    @_while_open
     def search(
         self,
         query: str,
@@ -1528,6 +1732,7 @@ class Memory:
             raise ValueError(f"query exceeds {MAX_QUERY_CHARS} char cap")
         if packing is not None:
             packing = check_packing(packing)
+        as_of = parse_time(as_of, "as_of")
         impl = self._hosted()
         if impl is not None:
             return impl.search(query, user_id=user_id, session_id=session_id,
@@ -1559,6 +1764,7 @@ class Memory:
                 agent_id, org_id, budget_tokens, as_of, kinds, include_quarantined,
                 rerank, packing) -> SearchResult:
         ns_name = ns_idx.namespace
+        read_ms = now_ms()   # before the lanes read: see the cache put below
         cache_key = (
             ns_name, query,
             (user_id, session_id, agent_id, org_id),
@@ -1745,7 +1951,10 @@ class Memory:
         if not degraded:
             # a result served while the reranker was failing must not
             # outlive the outage
-            self._qcache.put(cache_key, result)
+            # (the first valid_from after the read BEGAN: one that passed
+            # while it ran may not be in this result)
+            self._qcache.put(cache_key, result,
+                             ns.index.next_valid_from(read_ms) if as_of is None else None)
         return result
 
     def _rerank(self, query: str, lane_hits: dict[str, list], fused: list[FusedItem],
@@ -1864,6 +2073,7 @@ class Memory:
             _log.exception("memd: reranker %s failed to load; searches keep their own order",
                            self.rerank.name)
 
+    @_while_open
     def pack(
         self,
         messages: list[dict],
@@ -1899,6 +2109,7 @@ class Memory:
         out.insert(insert_at, block)
         return out
 
+    @_while_open
     def get(self, record_id: str, *, history: bool = False, include_deleted: bool = False,
             namespace: str | None = None, consistency: str | None = None,
             max_staleness_ms: int | None = None, read_info: dict | None = None) -> dict | None:
@@ -2007,6 +2218,7 @@ class Memory:
 
     # ------------------------------------------------------------------ lifecycle
 
+    @_while_open
     def session_raw_count(self, session_id: str, *, user_id: str | None = None,
                           namespace: str | None = None) -> int:
         """How many raw records close_session() would hand the extractor."""
@@ -2018,6 +2230,7 @@ class Memory:
         with self._serving(ns):
             return ns.index.count_session_raw(session_id, user_id=user_id)
 
+    @_while_open
     def close_session(
         self,
         session_id: str,
@@ -2067,6 +2280,7 @@ class Memory:
         ns.index.flush()
         self._audit_for(ns.namespace).flush()
         t0 = time.monotonic()
+        swept = self._taint_sweep(ns, session_id)   # what the session reads from here on is the next one's
         seg_records = ns.index.records_of_session(session_id, user_id=user_id)
         to_extract = seg_records if extract_limit is None else seg_records[:max(0, int(extract_limit))]
         try:
@@ -2103,11 +2317,12 @@ class Memory:
             self._audit_for(ns.namespace).append(actor="system", action="extraction_capped", target=session_id,
                                                  detail={"raw_skipped": len(seg_records) - len(to_extract),
                                                          "facts_capped": facts_capped})
-        facts_written, consolidation = self._write_facts(ns, extracted, seg_records)
+        with self._consolidating(ns.namespace):   # (the extraction ran outside it)
+            facts_written, consolidation = self._write_facts(ns, extracted, seg_records)
         # the facts are durable: a fold that refuses (a damaged log frame)
         # leaves the session unfolded - "" - and is surfaced, never raised
         seg_name = ns.maintain_rotate(f"session-close:{session_id}")
-        self._taints.drop(session_id)  # taint is per-session; closed = gone
+        self._end_taint(ns, session_id, swept)  # taint is per-session; closed = gone
         self._enforce_purge_deadlines(ns)  # segment fold enforces due purges too
         self._audit_for(ns.namespace).append(actor="system", action="close_session", target=session_id,
                           detail={"facts": facts_written, "segment": seg_name})
@@ -2265,11 +2480,13 @@ class Memory:
 
     # ------------------------------------------------------------------ deletion / export
 
+    @_while_open
     def delete(self, record_id: str, *, hard: bool = False, actor: str = "api", namespace: str | None = None) -> bool:
         impl = self._hosted()
         if impl is not None:
             return impl.delete(record_id, hard=hard, namespace=namespace)
         self._writable("delete")
+        _guard_record_id(record_id)
         run = self._forward(namespace, "delete", lambda: dict(record_id=record_id, hard=hard, actor=actor))
         if not run.here:
             return run.result
@@ -2287,6 +2504,7 @@ class Memory:
             self._enforce_purge_deadlines(ns)
         return ok
 
+    @_while_open
     def delete_many(
         self,
         record_ids: list[str],
@@ -2311,6 +2529,8 @@ class Memory:
         ids = [rid for rid in record_ids if rid]
         if not ids:
             return 0
+        for rid in ids:
+            _guard_record_id(rid)
         run = self._forward(namespace, "delete_many", lambda: dict(record_ids=ids, hard=hard, actor=actor))
         if not run.here:
             return run.result
@@ -2354,9 +2574,12 @@ class Memory:
                     return False
                 self._reembed_store(store)
                 return True
-            if self.engine.peek_namespace(ns_name) is None:
+            store = self.engine.peek_namespace(ns_name)
+            if store is None:
                 return False
-            self.reembed(namespace=ns_name)
+            # (not reembed(): this job also runs while close() drains, when
+            # a public call is refused)
+            self._reembed_store(store)
             return True
         return self._run_due_purge(job)
 
@@ -2405,6 +2628,7 @@ class Memory:
                                   "hard_deleted_purged": rep.hard_deleted_purged})
         return True
 
+    @_while_open
     def find_ids(
         self,
         query: str,
@@ -2420,6 +2644,7 @@ class Memory:
         """Unbounded id resolution for destructive flows (forget): fusion over
         all lanes with NO token-budget packing cap - a delete-by-query must
         never silently miss matches beyond a packing budget."""
+        as_of = parse_time(as_of, "as_of")
         impl = self._hosted()
         if impl is not None:
             return impl.find_ids(query, user_id=user_id, session_id=session_id,
@@ -2506,6 +2731,7 @@ class Memory:
             floor = max(floor, float(np.median(scores)) + _VECTOR_ONLY_MEDIAN_MARGIN)
         return floor
 
+    @_while_open
     def forget(
         self,
         query: str,
@@ -2527,6 +2753,7 @@ class Memory:
         kinds, scope) - a preview's. `expected`: the preview's
         forget_fingerprint(); if what would be deleted now differs, nothing
         is deleted and ForgetPreviewMismatch is raised."""
+        as_of = parse_time(as_of, "as_of")
         impl = self._hosted()
         if impl is not None:
             return impl.forget(query, confirm=True, user_id=user_id,
@@ -2569,6 +2796,7 @@ class Memory:
             raise RuntimeError("open_namespaces is embedded-only")
         return self.engine.open_namespaces()
 
+    @_while_open
     def destroy_namespace(self, namespace: str | None = None, actor: str = "api") -> bool:
         impl = self._hosted()
         if impl is not None:
@@ -2597,6 +2825,7 @@ class Memory:
         ns_store.mark_destroyed()
         ok = self.engine.destroy_namespace(name)
         self._bump_epoch(name)
+        self._taints.drop_namespace(name)
         # The shredded namespace's ledger was encrypted under a data key that
         # no longer exists: its buffered tail is undecryptable, and appending
         # to it would re-create BOTH the object and a fresh data key beneath a
@@ -2624,6 +2853,7 @@ class Memory:
     # see export_stream
     last_export_skipped_frames = 0
 
+    @_while_open
     def export_stream(self, namespace: str | None = None) -> "ExportStream":
         """Streaming export whose fold has already run: iterate it for the
         NDJSON lines (O(1) line-sized buffers). Its `skipped` - the
@@ -2660,6 +2890,7 @@ class Memory:
         """Streaming export: NDJSON lines (see export_stream)."""
         yield from self.export_stream(namespace=namespace)
 
+    @_while_open
     def export_jsonl(self, namespace: str | None = None) -> bytes:
         """Buffered variant (CLI/SDK convenience). Emits its own metrics +
         one audit record; prefer export_stream() on streaming surfaces.
@@ -2700,6 +2931,7 @@ class Memory:
             detail["skipped_frames"] = list(skipped)
         self._audit_for(name).append(actor="export", action="export", target=name, detail=detail)
 
+    @_while_open
     def compact(self, force: bool = False, namespace: str | None = None) -> dict:
         impl = self._hosted()
         if impl is not None:
@@ -2721,6 +2953,7 @@ class Memory:
         self._audit_for(ns.namespace).append(actor="maintenance", action="compact", target=ns.namespace, detail=rep.__dict__)
         return rep.__dict__
 
+    @_while_open
     def stats(self, namespace: str | None = None) -> dict:
         impl = self._hosted()
         if impl is not None:
@@ -2818,14 +3051,76 @@ class Memory:
                 self._shredded.pop(namespace, None)
         return store
 
-    def _taint(self, session_id: str) -> SessionTaint:
-        return self._taints.get(session_id)
+    def _taint(self, namespace: str, session_id: str) -> SessionTaint:
+        return self._taints.get(namespace, session_id)
+
+    def _taint_cap(self, ns, session_id: str) -> int:
+        """The lowest tier the session has seen since it was last closed.
+        The first ask reads it from the index: the map in memory starts
+        empty after a restart and forgets sessions past its bound, and a web
+        page's session then wrote user-tier facts. The session's raw records
+        count beside what _note_taint left there: an older build noted
+        nothing, and a rebuilt index has only the records."""
+        t = self._taint(ns.namespace, session_id)
+        if not t.seeded:
+            closed_at = int(ns.index.get_meta(self._session_key("closed", session_id)) or 0)
+            for seen in (ns.index.session_min_source(session_id, after_rowid=closed_at),
+                         min(ns.index.session_tiers(self._session_key("tier", session_id)), default=None)):
+                if seen is not None:
+                    t.observe(seen)
+            t.seeded = True
+        return t.min_tier
+
+    def _note_taint(self, ns, seen: dict[str, int]) -> None:
+        """Each session in `seen` reads content of that tier: lower its cap,
+        and note a tier below USER in the index, which a record of another
+        kind or a purged one does not show later. One write per session and
+        tier, not one per event. A write calls this before its append - a
+        crash between the two must not lose the taint - and after it, for a
+        close_session that began in between."""
+        due = {}
+        for sid, tier in seen.items():
+            t = self._taint(ns.namespace, sid)
+            t.observe(tier)
+            if tier < t.noted:
+                due[sid] = (t, tier)
+        if not due:
+            return
+        with self._taint_lock:
+            ns.index.note_session_tiers({self._session_key("tier", sid): tier for sid, (_, tier) in due.items()})
+            for t, tier in due.values():
+                t.noted = min(t.noted, tier)
+
+    def _taint_sweep(self, ns, session_id: str) -> tuple[int, dict[int, str]]:
+        """What a closing session's taint covers: (the last rowid, the
+        notes). `noted` is reset first, so that whatever the session reads
+        from here on is noted again and outlives the close."""
+        with self._taint_lock:
+            self._taint(ns.namespace, session_id).noted = int(Source.USER)
+            return ns.index.max_rowid(), ns.index.session_tiers(self._session_key("tier", session_id))
+
+    def _end_taint(self, ns, session_id: str, swept: tuple[int, dict[int, str]]) -> None:
+        """A closed session's taint ends; its records stay. A mark in the
+        index says up to which one, for a later session of the same id. The
+        index is derived: rebuilt without the mark, the old taint applies
+        again - the safe side."""
+        seen = ns.index.session_min_source(session_id)
+        if seen is not None and seen < int(Source.USER):
+            ns.index.set_meta(self._session_key("closed", session_id), str(swept[0]))
+        ns.index.end_session_tiers(self._session_key("tier", session_id), swept[1])
+        self._taints.drop(ns.namespace, session_id)
+
+    @staticmethod
+    def _session_key(what: str, session_id: str) -> str:
+        # hashed: a session id may name a person, and no purge scrubs meta
+        return f"session_{what}:" + hashlib.sha256(str(session_id).encode()).hexdigest()[:32]
 
     def _bump_epoch(self, ns: str | None = None) -> None:
         """Invalidate the search cache for one namespace on write (O(1));
         other namespaces' cached contexts stay valid."""
         name = ns or self.namespace_name
-        self._qepochs[name] = self._qepochs.get(name, 0) + 1
+        with self._epoch_lock:   # a lost increment would revive a stale entry
+            self._qepochs[name] = self._qepochs.get(name, 0) + 1
         # drop stale entries lazily: full clear only when cache grows past cap
         if len(self._qcache._map) > self._qcache.capacity:
             self._qcache.clear()
@@ -2854,7 +3149,11 @@ class Memory:
         # one batch: one index lock hold and one ANN sidecar change
         with self._holding(ns):
             ns.index.set_vectors(list(ids), [vecs[i] for i in range(len(ids))], self.embedder.name)
+        if self.fuse_vector:
+            # a search cached before its record's vector landed misses it
+            self._bump_epoch(ns.namespace)
 
+    @_while_open
     def reembed(self, *, namespace: str | None = None, batch_size: int = 256) -> dict:
         """Batch re-embedding job: rebuild the vector lane from raw.
 
@@ -2905,6 +3204,7 @@ class Memory:
         return {"namespace": ns.namespace, "missing": len(stale), "embedded": done,
                 "model": self.embedder.name}
 
+    @_while_open
     def flush(self) -> None:
         impl = self._hosted()
         if impl is not None:
@@ -2956,42 +3256,69 @@ class Memory:
             return impl.close()
         if self.engine._pid != os.getpid():
             return None   # a forked child: all of it is the parent's to close
-        # first: forwarded calls already running finish while this process
-        # still holds their namespaces; new ones are answered "not the
-        # writer" and their callers take the namespaces once released below
-        if self._fwd_server is not None:
-            self._fwd_server.stop(drain_s=float(self._embed_close_drain_s))
-        if self._fwd_audit is not None:
-            self._fwd_audit.flush()
-        if getattr(self, "_metrics_dumper", None):
-            self._metrics_dumper.stop()
-        # bounded drain before stopping: a clean close should not silently
-        # discard the vector lane it was asked to persist
-        self._embed_worker.stop(drain_timeout_s=float(self._embed_close_drain_s))
-        # a purge's scrub waiting for a reader of the index (one memd does
-        # not control may hold on indefinitely) would hold the drain below:
-        # it stops waiting, and the next open finishes it
-        self.engine.stop_waiting()
-        self._maint.stop(drain_timeout_s=float(self._embed_close_drain_s))
-        if self.rerank is not None:
-            self.rerank.close()
-        ns = self.ns
-        if ns is not None and not ns._closed:
-            with self._holding(ns):
-                ns.index.flush()
-        self._flush_all_audits()
-        try:
-            if ns is not None:
-                ns.close()
-        finally:
-            # also when the facade's namespace could not commit its manifest:
-            # the other namespaces must still be closed and released
-            self.engine.close()
-            if self._fwd is not None:
-                self._fwd.close()
+        me = threading.get_ident()
+        if self._close_thread == me:
+            return   # called inside close() (a signal handler): the outer one finishes
+        self._calls.shut()
+        # a second close() waits here: when it returns, the namespace is
+        # released, whichever of them did it
+        with self._close_lock:
+            try:
+                self._close_thread = me
+                self._close_steps()
+            finally:
+                self._close_thread = None
+
+    def _close_steps(self) -> None:
+        """What close() does, in order. Finished steps are remembered, so a
+        close() that was interrupted (Ctrl-C) can be called again and does
+        the rest. A step that raises does not stop the later ones - they
+        release the namespace - and the first error is raised at the end."""
+        drain_s = float(self._embed_close_drain_s)
+        steps: list[tuple[str, Callable[[], Any]]] = [
+            # first: forwarded calls already running finish while this process
+            # still holds their namespaces; new ones are answered "not the
+            # writer" and their callers take the namespaces once released below
+            ("endpoint", lambda: self._fwd_server and self._fwd_server.stop(drain_s=drain_s)),
+            ("calls", lambda: self._calls.drain(drain_s)),   # this process's own calls, too
+            ("forwarded audit", lambda: self._fwd_audit and self._fwd_audit.flush()),
+            ("metrics", lambda: self._metrics_dumper and self._metrics_dumper.stop()),
+            # bounded drain before stopping: a clean close should not silently
+            # discard the vector lane it was asked to persist
+            ("embed worker", lambda: self._embed_worker.stop(drain_timeout_s=drain_s)),
+            # a purge's scrub waiting for a reader of the index (one memd does
+            # not control may hold on indefinitely) would hold the drain below:
+            # it stops waiting, and the next open finishes it
+            ("scrub", self.engine.stop_waiting),
+            ("maintenance", lambda: self._maint.stop(drain_timeout_s=drain_s)),
+            ("reranker", lambda: self.rerank and self.rerank.close()),
+            ("index", self._flush_own_index),
+            ("audit", self._flush_all_audits),
+            ("namespace", lambda: self.ns and self.ns.close()),
+            ("engine", self.engine.close),
+            ("forwarding client", lambda: self._fwd and self._fwd.close()),
             # a clean close collects what a crash orphaned (segment_gc /
             # snapshot_gc entries): make those entries durable too
-            self._flush_all_audits()
+            ("collected audit", self._flush_all_audits),
+        ]
+        error: Exception | None = None
+        for name, step in steps:
+            if name in self._close_done:
+                continue
+            try:
+                step()
+            except Exception as ex:  # noqa: BLE001 - raised below, once the namespace is released
+                _log.warning("memd: close: %s: %s: %s", name, type(ex).__name__, ex)
+                error = error or ex
+            else:
+                self._close_done.add(name)
+        if error is not None:
+            raise error
+
+    def _flush_own_index(self) -> None:
+        if self.ns is not None and not self.ns._closed:
+            with self._holding(self.ns):
+                self.ns.index.flush()
 
 
 # ---------------------------------------------------------------- forwarding

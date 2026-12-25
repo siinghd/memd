@@ -98,10 +98,18 @@ Every record has a **source tier**: `user` (5) > `agent` (4) > `tool` (3) >
 fences content from lower tiers as data, and never puts it in instruction
 position. memd caps an explicit `remember` inside a session at the lowest
 tier that session has seen (taint). This way, a session that read a web page
-cannot launder it into a `user`-tier fact. memd **quarantines** bursts of
+cannot launder it into a `user`-tier fact. The taint belongs to one session
+in one namespace. It stays after a restart and after a hard delete of the
+page, and `close_session` ends it. memd keeps the taint in the local index.
+Sometimes memd must build the index again from the log: after the loss of the
+cache, or on a new node without a snapshot. Then it reads the taint only from
+the `raw_event` records that remain. It does not count content that you added
+with a different `kind`, or that a purge removed.
+memd **quarantines** bursts of
 writes and repeated near-identical content. It stores them, but keeps them
 out of search until the quarantine expires (unless the search asks for
-`include_quarantined`).
+`include_quarantined`). memd counts these writes for each namespace, so the
+writes of one tenant do not change the counts of a different tenant.
 
 ## Retrieval: planner, lanes, fusion, packing
 

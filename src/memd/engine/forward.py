@@ -72,7 +72,10 @@ _SEQ = struct.Struct(">Q")
 _MAC_LEN = 32
 MAX_FRAME = 256 << 20
 _MAX_HELLO = 4096          # handshake frames: before authentication, keep them small
-_IDLE_S = 600.0            # an idle authenticated connection is closed after this
+_IDLE_S = 90.0             # an idle authenticated connection is closed after this (longer than a
+#                            caller keeps one: ForwardClient.POOL_IDLE_S, plus its sweep)
+_IO_S = 600.0              # one read or write while a call runs (a slow reader of an export)
+_EVICT_IDLE_S = 1.0        # at max_conns, a new connection may replace one idle for this long
 _DONE_MAX = 8192           # write results remembered for a repeated request id...
 _DONE_TTL_S = 900.0        # ...for this long
 _STREAM_CHUNK = 256 << 10  # an export streams in chunks of whole lines about this big
@@ -333,6 +336,13 @@ def _shutdown(sock: socket.socket) -> None:
         pass
 
 
+def _readable(sock: socket.socket) -> bool:
+    """Whether a read would return at once: data, an end of stream, an error."""
+    poller = select.poll()
+    poller.register(sock, select.POLLIN | select.POLLERR | select.POLLHUP)
+    return bool(poller.poll(0))
+
+
 def _jdump(obj) -> bytes:
     return json.dumps(obj, separators=(",", ":"), default=_jdefault).encode()
 
@@ -499,7 +509,9 @@ class ForwardServer:
         self.holder = holder_string(address, self.endpoint_id)
         self._lock = threading.Lock()
         self._idle = threading.Condition(self._lock)
-        self._conns: set[socket.socket] = set()
+        # every connection -> since when it has been idle (monotonic); None
+        # while it shakes hands or runs a call
+        self._conns: dict[socket.socket, float | None] = {}
         self._inflight = 0
         self._slots = threading.BoundedSemaphore(max(1, int(cfg.max_inflight)))
         # Calls run on these threads, never on a connection's own: a thread
@@ -523,10 +535,9 @@ class ForwardServer:
     def stop(self, drain_s: float = 30.0) -> None:
         """Stop serving: new calls are answered "not owner" (the callers
         find the next writer), calls already running finish - within
-        `drain_s` - and then every connection is closed."""
+        `drain_s` - and then every connection is closed. Safe to repeat:
+        after an interrupted stop, the next one finishes it."""
         with self._lock:
-            if self._closing:
-                return
             self._closing = True
         try:
             self._sock.shutdown(socket.SHUT_RDWR)
@@ -563,9 +574,16 @@ class ForwardServer:
             except OSError:
                 return                      # closed (stop)
             with self._lock:
-                refuse = self._closing or len(self._conns) >= self.cfg.max_conns
+                victim = self._longest_idle_locked() if len(self._conns) >= self.cfg.max_conns else None
+                refuse = self._closing or (victim is None and len(self._conns) >= self.cfg.max_conns)
                 if not refuse:
-                    self._conns.add(conn)
+                    if victim is not None:
+                        del self._conns[victim]
+                    self._conns[conn] = None
+            if victim is not None and not refuse:
+                METRICS.inc("memd_forward_idle_evictions_total",
+                            help="idle forwarded connections closed to let a new caller in")
+                _shutdown(victim)           # its thread, blocked reading, ends and closes it
             if refuse:
                 METRICS.inc("memd_forward_refused_total", reason="connections",
                             help="forwarded connections refused (too many at once, or closing)")
@@ -573,6 +591,24 @@ class ForwardServer:
                 continue
             threading.Thread(target=self._serve_conn, args=(conn,), daemon=True,
                              name="memd-forward-conn").start()
+
+    def _longest_idle_locked(self) -> socket.socket | None:
+        """The connection idle longest, if for _EVICT_IDLE_S. Callers keep up
+        to 16 each for reuse: idle ones alone filled the limit, and a new
+        process was refused although nothing ran."""
+        idle = [(at, c) for c, at in self._conns.items() if at is not None]
+        at, conn = min(idle, key=lambda e: e[0], default=(None, None))
+        return conn if at is not None and time.monotonic() - at >= _EVICT_IDLE_S else None
+
+    def _mark(self, conn: socket.socket, idle: bool) -> bool:
+        """Note that a connection waits for a call, or runs one. False: it was
+        closed for a new caller meanwhile - a call that arrived on it is not
+        run, and its caller sends it again on another connection."""
+        with self._lock:
+            if conn not in self._conns:
+                return False
+            self._conns[conn] = time.monotonic() if idle else None
+            return True
 
     def _serve_conn(self, conn: socket.socket) -> None:
         ch = _Channel(conn, b"s")
@@ -587,12 +623,17 @@ class ForwardServer:
             cut.cancel()
             if not ok:
                 return
-            conn.settimeout(_IDLE_S)
             while True:
+                conn.settimeout(_IDLE_S)
+                if not self._mark(conn, idle=True):
+                    return
                 kind, body = ch.recv()
+                if not self._mark(conn, idle=False):
+                    return
                 req = _json_object(body) if kind == _REQUEST else None
                 if req is None:
                     return
+                conn.settimeout(_IO_S)
                 self._handle(ch, req)
         except _AuthFailed as ex:
             self._refused(ch, str(ex))
@@ -603,7 +644,7 @@ class ForwardServer:
         finally:
             cut.cancel()
             with self._lock:
-                self._conns.discard(conn)
+                self._conns.pop(conn, None)
             ch.close()
 
     def _handshake(self, ch: _Channel) -> bool:
@@ -836,13 +877,16 @@ class ForwardClient:
         self.secret = secret
         self.client_id = client_id[:128]
         self._lock = threading.Lock()
-        self._pool: dict[tuple, list[_Channel]] = {}
+        self._pool: dict[tuple, list[tuple[float, _Channel]]] = {}
         self._closed = False
+        self._stop = threading.Event()
+        self._sweeper: threading.Thread | None = None   # runs while the pool holds anything
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
             pool, self._pool = self._pool, {}
+        self._stop.set()
         for chans in pool.values():
             for _t, ch in chans:
                 ch.close()
@@ -859,23 +903,47 @@ class ForwardClient:
                 chans = self._pool.setdefault(key, [])
                 if len(chans) < self.POOL_IDLE:
                     chans.append((time.monotonic(), ch))
+                    if self._sweeper is None:
+                        self._sweeper = threading.Thread(target=self._sweep, daemon=True,
+                                                         name="memd-forward-pool")
+                        self._sweeper.start()
                     return
         ch.close()
 
+    def _sweep(self) -> None:
+        """Close connections idle past POOL_IDLE_S. Only the next call used
+        to do that, so a process that went quiet kept its connections - and
+        its share of the holder's limit."""
+        while not self._stop.wait(self.POOL_IDLE_S / 4):
+            stale: list[_Channel] = []
+            floor = time.monotonic() - self.POOL_IDLE_S
+            with self._lock:
+                for key, chans in list(self._pool.items()):
+                    stale += [ch for t, ch in chans if t < floor]
+                    chans[:] = [e for e in chans if e[0] >= floor]
+                    if not chans:
+                        del self._pool[key]
+                done = not self._pool
+                if done:
+                    self._sweeper = None    # (_give starts the next one)
+            for ch in stale:
+                ch.close()
+            if done:
+                return
+
     def _take(self, key) -> _Channel | None:
-        stale: list[_Channel] = []
-        got = None
-        with self._lock:
-            chans = self._pool.get(key) or []
-            while chans:
+        while True:
+            with self._lock:
+                chans = self._pool.get(key)
+                if not chans:
+                    return None
                 t, ch = chans.pop()
-                if time.monotonic() - t <= self.POOL_IDLE_S:
-                    got = ch
-                    break
-                stale.append(ch)
-        for ch in stale:
+            # an idle connection has nothing to read: if it does, the holder
+            # closed it. Found out only after a write was sent on it, that
+            # write is "maybe applied"
+            if time.monotonic() - t <= self.POOL_IDLE_S and not _readable(ch.sock):
+                return ch
             ch.close()
-        return got
 
     def _connect(self, ep: Endpoint) -> _Channel:
         try:
