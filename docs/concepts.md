@@ -129,7 +129,7 @@ same sequence. It does not find a record that has only some of the parts.
 It also finds the parts written as one word: "Ph.D." finds "PhD".
 
 The same rule applies to `find_ids` and `forget()`. With the hash embedder,
-a vector alone is not sufficient for a delete: the record must also have the
+a vector alone is not enough for a delete. The record must also have the
 words of the query in the same sequence. With a real embedder, a record with
 a very similar meaning can match without these words. An entity key can also
 match. Thus examine the result of `find_ids` before you delete.
