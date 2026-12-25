@@ -99,18 +99,18 @@ The case of the first word does not count. These rules apply:
   current, and memd keeps the old value in the history. If the times are
   equal, the last write wins. A `t_event` in the future counts as the time of
   the write, so you can correct a planned date before that date.
-- If you write an old fact with more than one entity key after newer facts, the
-  newer facts supersede it only if they hold all its keys. If not, the old
+- You can write an old fact with more than one entity key after newer facts.
+  The newer facts supersede it only if they hold all its keys. If not, the old
   fact also stays current, because it can be the only fact on one of its keys.
 - Content from the `web` and `import` tiers does not supersede a fact from the
   `user` or `agent` tier. The two facts stay current, and the packed context
   fences the untrusted one. The next update from a trusted source supersedes
   the two.
-- All facts of a session get the lowest tier of the session. In a session
-  that contains a web page, a fact from a user turn still supersedes an older
-  fact, but memd fences the new fact as `web`. This applies to the pattern
-  extractor only. In such a session, a fact from an agent turn or from the LLM
-  extractor does not supersede a user or agent fact of another session.
+- All facts of a session get the lowest tier of the session. If a
+  session contains a web page, a fact from a user turn still supersedes an
+  older fact. memd fences the new fact as `web`. This applies to the pattern
+  extractor only. A fact from an agent turn or from the LLM extractor does not
+  supersede a user or agent fact of another session.
 - `close_session` drops a fact that repeats the current statement. If a more
   trusted source repeats it, memd keeps the new fact. `remember` always
   writes a record, and one of the two records then supersedes the other.

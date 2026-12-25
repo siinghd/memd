@@ -272,8 +272,10 @@ def _finish_supersedence(stored: MemoryRecord, others: list[MemoryRecord], clust
         if old.id in demotes:
             res.superseded_pairs.append((old.id, stored.id))
             clusters.remove(old)
-        elif old.id != stored.id and not _same_turns(old, stored) and _may_replace(old, stored):
-            rest.append(old)
+        elif old.id == stored.id or _same_turns(old, stored) or not _may_replace(old, stored):
+            continue
+        elif not _same_statement(old.content, stored.content) or _rank(old) >= _rank(stored):
+            rest.append(old)  # but a less trusted repeat does not take its place
     if _hold_all_keys(rest, stored):
         res.superseded_pairs.append((stored.id, _newest(rest).id))
         clusters.remove(stored)

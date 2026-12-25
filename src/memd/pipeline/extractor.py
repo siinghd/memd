@@ -213,17 +213,20 @@ class HeuristicExtractor(Extractor):
                     re.I), "user.employer"),
         (re.compile(rf"\bmy employer is\s+{_NOW}([A-Za-z0-9&.-]+)", re.I), "user.employer"),
         # location
-        (re.compile(rf"\bi\s+{_NOW}(?:live|moved|relocated)\s+(?:to|in)\s+([A-Za-z .'-]{{1,100}}?){_END}", re.I), "user.city"),
+        (re.compile(rf"\bi\s+{_NOW}(?:live|moved|relocated)\s+(?:to|in)\s+([A-Za-z .'-]{{1,100}}?){_END}",
+                    re.I), "user.city"),
         # deployment / tooling
         (re.compile(rf"\bwe\s+(?:deploy|ship|release)\s+(?:with|using|via)\s+({_TEXT}){_END}", re.I), "team.deploy_cmd"),
-        (re.compile(rf"\bthe\s+(?:deploy|deployment)\s+command\s+is\s+{_NOW}({_TEXT}){_END}", re.I), "team.deploy_cmd"),
+        (re.compile(rf"\bthe\s+(?:deploy|deployment)\s+command\s+is\s+{_NOW}({_TEXT}){_END}", re.I),
+         "team.deploy_cmd"),
         (re.compile(rf"\bthe\s+(build|test|run)\s+command\s+is\s+{_NOW}({_TEXT}){_END}", re.I), "repo."),
         # editors
         (re.compile(rf"\bmy editor is\s+{_NOW}([\w.-]+)", re.I), "user.editor"),
         (re.compile(r"\b(?:i|we)\s+(?:switched|moved)\s+(?:my |our )?editor\s+to\s+([\w.-]+)", re.I), "user.editor"),
         (re.compile(rf"\bi\s+{_NOW}use\s+([\w.-]+)\s+as\s+my\s+editor", re.I), "user.editor"),
         # preferences
-        (re.compile(rf"\bwe\s+{_NOW}use\s+(?!(?:for|to)\b)(.{{1,100}}?)\s+(?:for|to)\s+(.{{1,200}}?){_END}", re.I), "tool."),
+        (re.compile(rf"\bwe\s+{_NOW}use\s+(?!(?:for|to)\b)(.{{1,100}}?)\s+(?:for|to)\s+(.{{1,200}}?){_END}",
+                    re.I), "tool."),
         (re.compile(rf"\b(?:i|we)\s+(?:prefer|like)\s+({_TEXT}){_END}", re.I), "user.pref."),
         (re.compile(rf"\b(?:i|we)\s+(?:hate|dislike|avoid|don['’]t like|do not like)\s+({_TEXT}){_END}", re.I),
          "user.avoid."),

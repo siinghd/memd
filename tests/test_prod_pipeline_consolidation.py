@@ -178,6 +178,14 @@ def test_closing_again_finishes_a_failed_backfill(mem, monkeypatch):
     assert current(mem, "user.city") == ["u lives in Berlin"]
 
 
+def test_closing_again_keeps_the_more_trusted_of_two_repeats(mem):
+    say(mem, "agent", "I live in Berlin.", source="agent")
+    say(mem, "user", "I live in Berlin.", t=T0 - DAY)
+    assert mem.close_session("user", user_id="u")["superseded"] == 0
+    items = mem.search("lives in Berlin", user_id="u", kinds=["fact"]).items
+    assert sorted(i.source for i in items) == ["agent", "user"]
+
+
 @pytest.mark.parametrize("step", [0, 1])  # 0: write order decides
 def test_closing_again_finishes_a_session_with_several_values(mem, monkeypatch, step):
     def fail(*_a):
