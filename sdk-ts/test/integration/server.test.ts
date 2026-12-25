@@ -348,6 +348,21 @@ describe.skipIf(!AVAILABLE)("against a real memd server", () => {
     expect((await admin.status()).namespaces).not.toContain(ghost);
   });
 
+  it("an id never reaches another route", async () => {
+    const victim = `sdk-victim-${randomBytes(3).toString("hex")}`;
+    await admin.add("kept", { namespace: victim });
+    for (const id of ["..", "../", `../../${victim}`, ""]) {
+      await expect(admin.delete(id, { namespace: victim })).rejects.toThrow(TypeError);
+    }
+    expect((await admin.stats({ namespace: victim })).records).toBe(1);
+  });
+
+  it.each(["slack/C1/99", "s#2", "a%2Fb", "x/close"])("closes the session %j", async (sid) => {
+    const ns = `sdk-sid-${randomBytes(3).toString("hex")}`;
+    await admin.add("My name is Priya", { namespace: ns, user_id: "u", session_id: sid });
+    expect((await admin.closeSession(sid, { namespace: ns })).raw_considered).toBe(1);
+  });
+
   it("a real 429 carries Retry-After, and a read retries after it", async () => {
     // a fresh key: the maintenance budget (10/min per key and route) is its own
     const c = new MemdClient({ apiKey: mintKey(nsA), baseUrl, namespace: nsA, retries: 0 });
