@@ -4454,6 +4454,7 @@ class StorageEngine:
         self._pinned: set[str] = set()
         self.max_open_namespaces = max(1, int(max_open_namespaces))
         self._lock = threading.RLock()
+        self._closed = False   # set by close(): nothing opens after it
         # ns -> [lock, users]: serializes opening (and destroying) ONE
         # namespace without holding the engine lock (see namespace())
         self._opening: dict[str, list] = {}
@@ -4713,8 +4714,15 @@ class StorageEngine:
                 if ent[1] == 0 and self._opening.get(ns) is ent:
                     del self._opening[ns]
 
+    def _refuse_if_closed(self) -> None:
+        """A namespace opened after close() held its lock until the process
+        ended, and every other process waited for a writer that was gone."""
+        if self._closed:
+            raise NamespaceClosedError("this Memory is closed")
+
     def namespace(self, ns: str) -> NamespaceStore:
         ns = _validate_ns(ns)
+        self._refuse_if_closed()
         if self.read_only:
             return self.replica(ns)
         evicted: list[tuple[str, NamespaceStore, list]] = []
@@ -4758,8 +4766,13 @@ class StorageEngine:
                     )
                     opened = True
                     with self._lock:
-                        self._namespaces[ns] = nstore
-                        evicted = self._evict_locked()
+                        closed = self._closed   # (closed while it opened)
+                        if not closed:
+                            self._namespaces[ns] = nstore
+                            evicted = self._evict_locked()
+                    if closed:
+                        nstore.close()
+                        self._refuse_if_closed()
         notes: list[tuple[str, dict]] = []
         for name, victim, ent in evicted:  # outside the engine lock (see _evict_locked)
             notes += self._close_claimed(name, victim, ent, held=True)
@@ -4976,6 +4989,7 @@ class StorageEngine:
         ns = _validate_ns(ns)
         if self.read_only:
             raise ReadOnlyError(f"namespace {ns!r}: a read-only engine never destroys a namespace")
+        self._refuse_if_closed()
         with self._ns_open_lock(ns):  # an open in flight completes first
             return self._destroy_namespace(ns)
 
@@ -5016,6 +5030,8 @@ class StorageEngine:
         return existed or n > 0
 
     def close(self) -> None:
+        with self._lock:
+            self._closed = True
         self._sweep_stop.set()
         if self._sweeper is not None and self._sweeper is not threading.current_thread():
             self._sweeper.join(timeout=10.0)
