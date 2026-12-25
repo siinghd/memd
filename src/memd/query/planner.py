@@ -64,13 +64,14 @@ def classify(query: str) -> str:
 def plan_query(query: str, candidate_k: int = 40) -> QueryPlan:
     qc = classify(query)
     base = {"vector": 1.0, "bm25": 1.0, "time": 0.4, "entity": 0.6}
-    kinds = None
+    # No class sets `kinds`: a guess from the words of a query must not hide a
+    # record. "deploy" or "how do I" used to leave out pins and links, in
+    # search and in forget().
     if qc == "temporal":
         base.update(time=1.4, bm25=1.2, vector=0.8)
     elif qc == "procedural":
         base.update(vector=0.9, bm25=1.3, time=0.5)
-        kinds = ("raw_event", "procedure", "fact", "summary")
     elif qc == "exploratory":
         base.update(vector=1.2, bm25=0.8, time=0.6, entity=0.8)
         candidate_k = int(candidate_k * 1.5)
-    return QueryPlan(query=query, qclass=qc, weights=base, candidate_k=candidate_k, kinds=kinds)
+    return QueryPlan(query=query, qclass=qc, weights=base, candidate_k=candidate_k)

@@ -2,9 +2,17 @@
 
 Consolidation rules (survey-backed: conservative beats aggressive merging,
 and resolution must not be deferred past the session boundary):
-  - exact / near-duplicate facts within an entity cluster are dropped
-  - a new fact on an existing entity_key supersedes the old one
+  - a fact that repeats the current statement on its entity key is dropped
+    (a fact without a key: also a near-duplicate)
+  - any other statement on that key supersedes the old one
     (cluster-local tombstone; O(cluster), never O(namespace))
+  - t_event decides which one is newer, not the order of the writes; with
+    equal times the last write wins, and a time in the future counts as the
+    time of the write
+  - web and imported content never supersedes what the user or the agent
+    said: both stay current
+  - an older record is superseded only if newer ones hold all its keys, so
+    that no key is left without a current fact
   - nothing is merged into new sentences; nothing crosses clusters
 
 Quarantine (cheapest to reverse; iterated behind the adversarial gate):
@@ -14,11 +22,12 @@ expiry.
 from __future__ import annotations
 
 import threading
+import unicodedata
 from dataclasses import dataclass, field
 
 from memd.core import textnorm
 from memd.core.schema import MemoryRecord, Source, now_ms
-from memd.pipeline.extractor import GENERIC_ENTITY_KEY, ExtractedFact
+from memd.pipeline.extractor import GENERIC_ENTITY_KEY, ExtractedFact, HeuristicExtractor
 
 
 def _tokens(s: str) -> set[str]:
@@ -48,60 +57,229 @@ def near_duplicate(a: str, b: str, threshold: float = 0.85) -> bool:
     return j >= threshold
 
 
+# punctuation around a word that is not part of the statement. A symbol
+# inside or after a word is ("C++", "C#", "5%"), and so is a leading dot (".env")
+_OPENING = "\"'`([{“”‘’«»「」『』"
+_CLOSING = _OPENING + ")]}.,;:!?…。、"
+
+
+def _same_statement(a: str, b: str) -> bool:
+    """The same words in the same order; width, spaces and the punctuation
+    around words do not count, nor does the case of the first word. The case
+    of the others does: "make -C app" is not "make -c app"."""
+    def words(s: str) -> list[str]:
+        ws = [w.lstrip(_OPENING).rstrip(_CLOSING) for w in unicodedata.normalize("NFKC", s).split()]
+        ws = [w for w in ws if w]
+        return [w.casefold() for w in ws[:1]] + ws[1:]
+
+    wa, wb = words(a), words(b)
+    return wa == wb if wa or wb else a.strip() == b.strip()
+
+
+def _said_at(rec: MemoryRecord) -> int:
+    """The time that orders two statements. A date in the future (a planned
+    event, a fast clock) counts as the time of the write: otherwise no
+    correction could replace the fact until that date."""
+    return min(rec.time.t_event, rec.time.t_ingested)
+
+
+def _turn_tier(rec: MemoryRecord) -> int:
+    """The tier of the fact's own turn. All facts of a session are stored at
+    the session's lowest tier; meta.turn_tier tells who said this one."""
+    return int(rec.meta.get("turn_tier", rec.provenance.source))
+
+
+def _rank(rec: MemoryRecord) -> tuple[int, int]:
+    return int(rec.provenance.source), _turn_tier(rec)
+
+
+def _may_replace(new: MemoryRecord, old: MemoryRecord) -> bool:
+    """Whether `new` can take the place of `old` as the current fact."""
+    if _said_at(new) < _said_at(old):
+        return False  # an old conversation, imported after the newer one
+    sid = new.provenance.session_id
+    if sid and sid == old.provenance.session_id:
+        # a web page read in a session does not replace what the user said in it
+        new_tier, old_tier = _turn_tier(new), _turn_tier(old)
+    else:
+        new_tier, old_tier = int(new.provenance.source), int(old.provenance.source)
+        if _turn_tier(old) == Source.USER:
+            old_tier = int(Source.USER)
+        # A web page elsewhere in the session does not make the user's own
+        # turn less trusted. Only the pattern extractor counts: it reads one
+        # turn at a time, while a page can make a model name the wrong turn.
+        # An agent's turn can repeat the page, so it keeps the session's tier.
+        ex = new.provenance.extractor
+        if _turn_tier(new) == Source.USER and ex is not None and ex.model == HeuristicExtractor.name:
+            new_tier = int(Source.USER)
+    # TOOL is not here: tool results are a usual source of updates
+    return not (new_tier <= Source.WEB and old_tier >= Source.AGENT)
+
+
 @dataclass
 class ConsolidationResult:
     kept: list[MemoryRecord] = field(default_factory=list)
-    superseded_pairs: list[tuple[str, str]] = field(default_factory=list)  # (old_id, new_id)
+    # (old_id, new_id). The old one can be a kept record: it lost to a newer
+    # fact, so apply the pairs after the kept records are stored
+    superseded_pairs: list[tuple[str, str]] = field(default_factory=list)
     dropped_dupes: int = 0
+
+
+class _Clusters:
+    """The current facts of one scope, by cluster key."""
+
+    def __init__(self, records: list[MemoryRecord]):
+        self._by_key: dict[str, dict[str, MemoryRecord]] = {}
+        for r in records:
+            self.add(r)
+
+    @staticmethod
+    def _keys(rec: MemoryRecord) -> set[str]:
+        keys = _cluster_keys(rec)
+        return keys | {GENERIC_ENTITY_KEY} if GENERIC_ENTITY_KEY in rec.entity_keys else keys
+
+    def add(self, rec: MemoryRecord) -> None:
+        if not rec.deleted:
+            for k in self._keys(rec):
+                self._by_key.setdefault(k, {})[rec.id] = rec
+
+    def remove(self, rec: MemoryRecord) -> None:
+        for k in self._keys(rec):
+            self._by_key.get(k, {}).pop(rec.id, None)
+
+    def sharing_key(self, rec: MemoryRecord) -> list[MemoryRecord]:
+        out: dict[str, MemoryRecord] = {}
+        for k in sorted(_cluster_keys(rec)):
+            out.update(self._by_key.get(k, {}))
+        out.pop(rec.id, None)
+        return list(out.values())
+
+    def keyless(self, rec: MemoryRecord) -> list[MemoryRecord]:
+        if GENERIC_ENTITY_KEY not in rec.entity_keys:
+            return []
+        return [r for r in self._by_key.get(GENERIC_ENTITY_KEY, {}).values() if r.id != rec.id]
 
 
 def consolidate_facts(
     existing_cluster: list[MemoryRecord],
     new_facts: list[ExtractedFact],
     make_record,  # callable(fact) -> MemoryRecord
+    *,
+    keep_repeats: bool = False,
+    already_stored=None,  # callable(MemoryRecord) -> bool
 ) -> ConsolidationResult:
     """Cluster-local consolidation at segment close.
 
     `existing_cluster` = current valid facts sharing the entity keys of the
-    incoming facts (fetched by the caller via the entity index - bounded)."""
+    incoming facts (fetched by the caller via the entity index - bounded).
+    `new_facts` are consolidated in order, each one also against those
+    before it, so pass all the facts of one scope in one call.
+
+    `keep_repeats`: the caller stores the record even when it repeats a
+    current fact (an explicit write must return an id); one of the two then
+    supersedes the other, so that one stays current. `already_stored` tells
+    whether an earlier extraction of the same turns stored this fact, asked
+    only for a fact that is about to supersede or be superseded."""
     res = ConsolidationResult()
-    pending: list[MemoryRecord] = [make_record(f) for f in new_facts]
-    # intra-batch dedup
-    unique: list[MemoryRecord] = []
-    for r in pending:
-        if any(near_duplicate(r.content, u.content) for u in unique):
+    clusters = _Clusters(existing_cluster)
+    batch: set[str] = set()  # the records kept in this call
+    for fact in new_facts:
+        rec = make_record(fact)
+        if not keep_repeats and any(
+                near_duplicate(old.content, rec.content) and old.provenance.source >= rec.provenance.source
+                for old in clusters.keyless(rec)):
+            # two keyless facts are unrelated, so one never supersedes the
+            # other: a repeat is dropped, unless it comes from a more trusted
+            # source (dropped, it left only the untrusted one)
             res.dropped_dupes += 1
             continue
-        unique.append(r)
-    for rec in unique:
-        supersede_target: MemoryRecord | None = None
-        for old in existing_cluster:
-            if old.id == rec.id or old.deleted:
-                continue
-            shared = _cluster_keys(old) & _cluster_keys(rec)
-            keyless = GENERIC_ENTITY_KEY in old.entity_keys and GENERIC_ENTITY_KEY in rec.entity_keys
-            if not shared and not keyless:
-                continue
-            if near_duplicate(old.content, rec.content):
-                res.dropped_dupes += 1
-                supersede_target = None
-                rec = None  # duplicate of existing; drop entirely
-                break
-            if not shared:
-                # two keyless facts (fact.general): a repeat is a duplicate,
-                # but they are unrelated - one never supersedes the other
-                continue
-            # different content, same entity key => newer wins (bitemporal supersedence)
-            if supersede_target is None or old.time.t_event >= supersede_target.time.t_event:
-                supersede_target = old
-        if rec is None:
+        others = clusters.sharing_key(rec)
+        stored = None if keep_repeats else next((old for old in others if _same_origin(old, rec)), None)
+        if stored is not None:
+            res.dropped_dupes += 1
+            _finish_supersedence(stored, others, clusters, res)
             continue
-        if supersede_target is not None:
-            res.superseded_pairs.append((supersede_target.id, rec.id))
+        replaced: list[MemoryRecord] = []  # `rec` takes their place
+        repeated: list[MemoryRecord] = []  # these say the same as `rec`
+        newer: list[MemoryRecord] = []  # these stay current whatever `rec` says
+        for old in others:
+            if _same_statement(old.content, rec.content):
+                if _rank(old) >= _rank(rec):
+                    repeated.append(old)
+                elif _may_replace(rec, old):
+                    replaced.append(old)  # now said by a more trusted source
+                elif keep_repeats and _may_replace(old, rec):
+                    repeated.append(old)
+            elif old.id in batch and _same_turns(old, rec):
+                continue  # two facts of one turn: one is not an update of the other
+            elif _may_replace(rec, old):
+                replaced.append(old)
+            elif _may_replace(old, rec):
+                newer.append(old)
+        if repeated and not keep_repeats and (newer or not replaced):
+            res.dropped_dupes += 1
+            continue
+        standing = []  # an older or more trusted record of the same statement
+        for old in repeated:
+            (replaced if _may_replace(rec, old) else standing).append(old)
+        if (replaced or newer or standing) and already_stored is not None and already_stored(rec):
+            res.dropped_dupes += 1
+            continue
+        winner = None
+        if _hold_all_keys(newer + standing, rec):
+            winner = _newest(newer) if newer else standing[0]
+        if winner is None or not newer:
+            # a record that lost to another statement supersedes nothing: the
+            # facts it replaced can hold keys that its winner does not
+            for old in replaced:
+                res.superseded_pairs.append((old.id, rec.id))
+                clusters.remove(old)
         res.kept.append(rec)
-        # the new record joins the cluster for subsequent comparisons
-        existing_cluster = existing_cluster + [rec]
+        batch.add(rec.id)
+        if winner is None:
+            clusters.add(rec)
+        else:
+            res.superseded_pairs.append((rec.id, winner.id))
     return res
+
+
+def _same_turns(a: MemoryRecord, b: MemoryRecord) -> bool:
+    return bool(a.provenance.lineage) and a.provenance.lineage == b.provenance.lineage
+
+
+def _same_origin(a: MemoryRecord, b: MemoryRecord) -> bool:
+    """Two extractions of one fact from the same turns."""
+    return a.content == b.content and _same_turns(a, b)
+
+
+def _hold_all_keys(records: list[MemoryRecord], rec: MemoryRecord) -> bool:
+    return bool(records) and _cluster_keys(rec) <= set().union(*(_cluster_keys(r) for r in records))
+
+
+def _newest(records: list[MemoryRecord]) -> MemoryRecord:
+    return max(records, key=lambda r: (_said_at(r), r.time.t_ingested))
+
+
+def _finish_supersedence(stored: MemoryRecord, others: list[MemoryRecord], clusters: _Clusters,
+                         res: ConsolidationResult) -> None:
+    """A session is closed again, and its fact `stored` is current. If the
+    first close failed between the write of the facts and of the supersede
+    operations, the facts that `stored` replaced are current too, or `stored`
+    is although it lost. The facts it replaced are in its meta.demotes: only
+    those are superseded, so closing a session again changes nothing else."""
+    demotes = set(stored.meta.get("demotes", ()))
+    rest = []
+    for old in others:
+        if old.id in demotes:
+            res.superseded_pairs.append((old.id, stored.id))
+            clusters.remove(old)
+        elif old.id == stored.id or _same_turns(old, stored) or not _may_replace(old, stored):
+            continue
+        elif not _same_statement(old.content, stored.content) or _rank(old) >= _rank(stored):
+            rest.append(old)  # but a less trusted repeat does not take its place
+    if _hold_all_keys(rest, stored):
+        res.superseded_pairs.append((stored.id, _newest(rest).id))
+        clusters.remove(stored)
 
 
 # ---------------------------------------------------------------------------

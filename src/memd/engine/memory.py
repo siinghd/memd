@@ -1546,8 +1546,10 @@ class Memory:
         def make(f: ExtractedFact) -> MemoryRecord:
             return rec
 
-        res = consolidate_facts(cluster, [fact], make)
+        res = consolidate_facts(cluster, [fact], make, keep_repeats=True)
         for old_id, new_id in res.superseded_pairs:
+            if new_id != rec.id:
+                continue  # `rec` itself lost to a newer or more trusted fact
             old = ns.index.get_by_id(old_id, include_deleted=True)
             demoted: set[str] = set(old.provenance.lineage) if old else set()
             demoted.add(old_id)
@@ -2391,8 +2393,11 @@ class Memory:
             return Scope(org=b.org, agent=b.agent, user=b.user)
 
         clusters: dict[Scope, dict[str, list[MemoryRecord]]] = {}
+        facts_of: dict[Scope, list[ExtractedFact]] = {}
         for f in facts:
-            by_key = clusters.setdefault(cluster_scope_of(f), {})
+            cscope = cluster_scope_of(f)
+            facts_of.setdefault(cscope, []).append(f)
+            by_key = clusters.setdefault(cscope, {})
             for ek in f.entity_keys or [GENERIC_ENTITY_KEY]:
                 by_key.setdefault(ek, [])
         for cscope, by_key in clusters.items():
@@ -2412,72 +2417,70 @@ class Memory:
                 if sid and sid in subject_names:
                     disp = subject_names[sid]
                     f.content = self._swap_subject(f.content, sid, disp)
-        results = []
-        for f in facts:
-            keys = f.entity_keys or [GENERIC_ENTITY_KEY]
-            by_key = clusters[cluster_scope_of(f)]
-            cluster = []
-            seen_ids: set[str] = set()
-            for k in keys:
-                for r in by_key.get(k, []):
-                    if r.id not in seen_ids:
-                        seen_ids.add(r.id)
-                        cluster.append(r)
+        def make(fact: ExtractedFact) -> MemoryRecord:
+            src = source_of(fact)
+            turn_tier = min((int(s.provenance.source) for s in sources if s.id in fact.lineage), default=tier_cap)
+            return MemoryRecord.create(
+                namespace=ns.namespace,
+                kind=Kind.FACT,
+                content=fact.content,
+                scope=src.scope if src is not None else Scope(),
+                entity_keys=fact.entity_keys or [GENERIC_ENTITY_KEY],
+                lineage=fact.lineage,
+                source=Source(tier_cap),
+                actor_id=src.provenance.actor_id if src is not None else None,
+                session_id=src.provenance.session_id if src is not None else None,
+                t_event=max((s.time.t_event for s in sources if s.id in fact.lineage), default=None)
+                or (src.time.t_event if src is not None else None),
+                extractor=fact.extractor or ExtractorInfo(
+                    model=self.extractor.name, prompt_version=getattr(self.extractor, "prompt_version", "v1")),
+                # who said it, when the session's cap hides that (consolidation._may_replace)
+                meta={"turn_tier": turn_tier} if turn_tier > tier_cap else None,
+            )
 
-            def make(fact: ExtractedFact, _keys=keys) -> MemoryRecord:
-                src = source_of(fact)
-                return MemoryRecord.create(
-                    namespace=ns.namespace,
-                    kind=Kind.FACT,
-                    content=fact.content,
-                    scope=src.scope if src is not None else Scope(),
-                    entity_keys=_keys,
-                    lineage=fact.lineage,
-                    source=Source(tier_cap),
-                    actor_id=src.provenance.actor_id if src is not None else None,
-                    session_id=src.provenance.session_id if src is not None else None,
-                    t_event=max((s.time.t_event for s in sources if s.id in fact.lineage), default=None)
-                    or (src.time.t_event if src is not None else None),
-                    extractor=fact.extractor or ExtractorInfo(
-                        model=self.extractor.name, prompt_version=getattr(self.extractor, "prompt_version", "v1")),
-                )
+        kept_recs: list[MemoryRecord] = []
+        pairs: list[tuple[str, str]] = []
+        dropped = 0
+        current: dict[str, MemoryRecord] = {}
+        for cscope, by_key in clusters.items():
+            cluster = {r.id: r for recs in by_key.values() for r in recs}
+            current.update(cluster)
 
-            res = consolidate_facts(cluster, [f], make)
-            results.append(res)
-        written = 0
-        kept_recs = [r for res in results for r in res.kept]
+            def already_stored(rec: MemoryRecord, _scope=cscope) -> bool:
+                # a session closed again extracts its replaced values again:
+                # without this, each close stored one more copy of them
+                return any(r.content == rec.content and r.provenance.lineage == rec.provenance.lineage
+                           and not r.deleted
+                           for ek in rec.entity_keys
+                           for r in ns.index.entity_cluster(ek, include_invalid=True, scope=_scope))
+
+            # one call per scope: a value that changes twice in a session is
+            # consolidated against the session's own facts too
+            res = consolidate_facts(list(cluster.values()), facts_of[cscope], make,
+                                    already_stored=already_stored)
+            kept_recs += res.kept
+            pairs += res.superseded_pairs
+            dropped += res.dropped_dupes
         # lineage demotion: a fact that supersedes another carries the old
         # fact's raw lineage in meta.demotes - packing then skips that stale
         # raw evidence (demotion, not deletion)
-        superseded_all = [p for res in results for p in res.superseded_pairs]
-        # lineage demotion: a fact that supersedes another carries the old
-        # fact's raw lineage in meta.demotes - packing then skips that stale
-        # raw evidence (demotion, not deletion)
-        old_fact_cache: dict[str, MemoryRecord | None] = {}
-        for r in kept_recs:
-            demoted: set[str] = set()
-            for old_id, new_id in superseded_all:
-                if new_id != r.id:
-                    continue
-                if old_id not in old_fact_cache:
-                    old_fact_cache[old_id] = ns.index.get_by_id(old_id, include_deleted=True)
-                old_fact = old_fact_cache[old_id]
-                if old_fact is not None:
-                    demoted.update(old_fact.provenance.lineage)
-                    demoted.add(old_id)
-            if demoted:
-                r.meta["demotes"] = sorted(demoted)
-        self._apply_supersedence(ns, superseded_all)
-        written = len(kept_recs)
-        # persist kept facts in one durable batch (after demote annotation)
+        kept_by_id = {r.id: r for r in kept_recs}
+        demotes: dict[str, set[str]] = {}
+        for old_id, new_id in pairs:
+            old_fact = kept_by_id.get(old_id) or current.get(old_id)
+            if new_id in kept_by_id and old_fact is not None:
+                demotes.setdefault(new_id, set()).update(old_fact.provenance.lineage, [old_id])
+        for rid, demoted in demotes.items():
+            kept_by_id[rid].meta["demotes"] = sorted(demoted)
         if kept_recs:
+            # one durable batch, and only then the pairs: a kept record can be
+            # the superseded one, and a crash between the two must not leave
+            # an old fact superseded by a record that was never written
             ns.append(kept_recs)
-            for r in kept_recs:
-                self._embed_worker.submit(ns.namespace, r.id, r.content)
-        return written, ConsolidationResult(
-            superseded_pairs=[p for res in results for p in res.superseded_pairs],
-            dropped_dupes=sum(res.dropped_dupes for res in results),
-        )
+        self._apply_supersedence(ns, pairs)  # also without a new fact: it finishes a close that failed here
+        for r in kept_recs:
+            self._embed_worker.submit(ns.namespace, r.id, r.content)
+        return len(kept_recs), ConsolidationResult(superseded_pairs=pairs, dropped_dupes=dropped)
 
     # ------------------------------------------------------------------ deletion / export
 
@@ -2673,7 +2676,7 @@ class Memory:
                         ns=ns.namespace, stage="plan")
         t0 = time.monotonic()
         filt = IndexFilter(
-            scope=scope, kinds=tuple(kinds) if kinds else plan.kinds, as_of=as_of,
+            scope=scope, kinds=tuple(kinds) if kinds else None, as_of=as_of,
             include_quarantined=False,
         )
         # no packing budget here: a delete-by-query sweep must see every match

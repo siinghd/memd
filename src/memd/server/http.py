@@ -26,7 +26,7 @@ from starlette.requests import ClientDisconnect
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
-from memd.core import jsonsafe, textnorm
+from memd.core import jsonsafe
 from memd.core.limits import REST_MAX_QUERY_CHARS
 from memd.core.schema import Kind
 from memd.engine.memory import (

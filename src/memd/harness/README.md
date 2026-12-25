@@ -23,7 +23,7 @@ the authority for the quality and cost targets of memd.
 |---|---|---|
 | longmemeval-synthetic | `suites/longmemeval_synthetic.py` | single-hop/multi-hop/temporal/knowledge-update recall compared with the full-context baseline |
 | halumem-ops | `suites/halumem_ops.py` | operation-level extraction/update correctness (update >=0.95 latest-fact target) |
-| adversarial | `suites/adversarial.py` | MINJA-style injection quarantine, stale-fact, contradiction pairs, cross-tenant leakage. A failure blocks the release |
+| adversarial | `suites/adversarial.py` | MINJA-style injection quarantine, stale-fact, contradiction pairs, cross-tenant leakage, web content against a user fact. A failure blocks the release |
 
 The harness generates `longmemeval-synthetic` deterministically from a seed.
 Thus, you can compare runs without network access. To run the real
