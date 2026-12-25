@@ -6,6 +6,7 @@ key different statements alike, so one hid the other.
 """
 from __future__ import annotations
 
+import re
 import time
 
 import pytest
@@ -90,6 +91,41 @@ def test_a_policy_keeps_its_polarity(text, fact):
     ("The cache is not reliable so never trust it.", "never trust it"),
     ("Agents must always confirm deletes.", "always confirm deletes"),
     ("All of our developers must never push to main.", "never push to main"),
+    # a negated clause ends at a dash, bracket, slash or "please"
+    ("Don't use npm - always use pnpm.", "always use pnpm"),
+    ("- Don't use var - always use const", "always use const"),
+    ("Do not push to main \u2014 always open a PR.", "always open a PR"),
+    ("Don't be shy \u2013 always ask.", "always ask"),
+    ("Don't use npm (always use pnpm).", "always use pnpm)"),
+    ("Do not commit secrets - never log tokens either.", "never log tokens either"),
+    ("Not negotiable - never force push.", "never force push"),
+    ("You must not deploy on Friday - always wait for Monday.", "always wait for Monday"),
+    ("Don't use npm - you should always use pnpm.", "always use pnpm"),
+    ("Don't mock the DB / always use the test container.", "always use the test container"),
+    ("1) Don't use var 2) always use const", "always use const"),
+    ("Don't guess and please always ask me first.", "always ask me first"),
+    ("Don't guess and make sure to always ask me first.", "always ask me first"),
+    ("Don't use npm and you must always use pnpm.", "always use pnpm"),
+    ("Don't use npm\nalways use pnpm", "always use pnpm"),
+    # "also", "then" and "just" after the words that start a rule
+    ("Let's also always run the linter.", "always run the linter"),
+    ("Let's also never deploy on Fridays.", "never deploy on Fridays"),
+    ("I want you to also always run the tests.", "always run the tests"),
+    ("I need you to also always run the tests.", "always run the tests"),
+    ("I'd like you to just always run the tests.", "always run the tests"),
+    ("Make sure to also never log tokens.", "never log tokens"),
+    ("It is important to also never log tokens.", "never log tokens"),
+    ("Could you please also always run the tests.", "always run the tests"),
+    ("Remember to also always update the changelog.", "always update the changelog"),
+    ("Everyone should also always rebase.", "always rebase"),
+    # a condition, then a rule
+    ("Once the tests pass then always tag the release.", "always tag the release"),
+    ("After a merge then always delete the branch.", "always delete the branch"),
+    ("Before a release then always run the tests.", "always run the tests"),
+    ("Whenever a test fails then always open an issue.", "always open an issue"),
+    ("If red then always ask me.", "always ask me"),
+    ("If the integration tests in the staging environment take more than ten minutes then always ask me.",
+     "always ask me"),
 ])
 def test_an_instruction_after_common_words_is_a_policy(text, fact):
     assert contents(text) == [f"policy: {fact}"]
@@ -128,6 +164,25 @@ def test_an_instruction_after_common_words_is_a_policy(text, fact):
     "But never mind.",
     "And never again.",
     "And never did.",
+    "Tried it twice. But never works.",
+    "It builds fine locally. But always fails on CI.",
+    "Nice place. And always a friendly welcome.",
+    "Good idea. But never in my life have I seen this.",
+    "It compiles. Just never works.",
+    "But also never works.",
+    "But always happy to help.",
+    "When I push the build then always fails.",
+    "After a merge the build then always fails.",
+    "After lunch I then always take a nap.",
+    "The build broke once and then always fails.",
+    "We do not (yet) always deploy on Fridays.",
+    "Do not **always deploy on Fridays**.",
+    "I don't \"always deploy on Fridays\".",
+    "The build is not-always green.",
+    "I don't think we can wait and we should always deploy.",
+    "I don't think dev/ops engineers should always deploy.",
+    "I don't think (to be honest) we should always deploy on Fridays.",
+    "I don't want you to also always ask me first.",
 ])
 def test_a_remark_with_always_or_never_is_not_a_policy(text):
     assert not [c for c in contents(text) if c.startswith("policy")]
@@ -277,6 +332,17 @@ def test_a_time_word_at_the_end_is_not_part_of_the_rule(mem, update):
     assert (second["facts_written"], second["superseded"]) == (1, 1)
 
 
+@pytest.mark.parametrize("old, update, fact", [
+    ("Always commit to main.", "Do not commit to main any longer - never commit to main.",
+     "policy: never commit to main"),
+    ("Always deploy on Fridays.", "Let's also never deploy on Fridays.", "policy: never deploy on Fridays"),
+])
+def test_a_correction_in_a_longer_sentence_replaces_the_rule(mem, old, update, fact):
+    _, second = sessions(mem, old, update)
+    assert second["superseded"] == 1
+    assert [i.content for i in mem.search("policy", user_id="u1", kinds=["fact"]).items] == [fact]
+
+
 def test_other_words_at_the_end_of_a_rule_are_part_of_it():
     # without them, one of the two rules would replace the other
     for a, b in [("Always use const instead of var.", "Always use const instead of let."),
@@ -308,9 +374,27 @@ def test_the_purpose_of_a_tool_ends_before_a_date_or_another_tool(mem, old, upda
 @pytest.mark.parametrize("text, fact", [
     ("We use Make to build and run tests for the app.", "u1 uses Make for build and run tests for the app"),
     ("We use Kafka for logs and metrics for the platform.", "u1 uses Kafka for logs and metrics for the platform"),
+    ("We use Terraform for AWS and GCP to manage infra.", "u1 uses Terraform for AWS and GCP to manage infra"),
+    ("We use React Native for iOS and Android to share code.",
+     "u1 uses React Native for iOS and Android to share code"),
+    ("We use Zoom for calls with Alice and Bob for sales.", "u1 uses Zoom for calls with Alice and Bob for sales"),
 ])
 def test_a_purpose_with_and_is_not_cut(text, fact):
-    assert contents(text) == [fact]
+    (got,) = extract(text)
+    assert got.content == fact
+    purpose = re.split(" for ", fact, maxsplit=1)[1]
+    assert got.entity_keys[0].startswith("tool." + re.sub(r"\W+", "_", purpose.lower())[:40])
+
+
+def test_a_second_tool_is_left_out_of_the_key_only():
+    (got,) = extract("We use Slack for alerts and PagerDuty for on-call.")
+    assert got.entity_keys == ["tool.alerts"]
+    assert got.content == "u1 uses Slack for alerts and PagerDuty for on-call"
+
+
+def test_a_tool_for_one_of_two_nouns_does_not_replace_the_tool_for_both(mem):
+    _, second = sessions(mem, "We use Terraform for AWS and GCP to manage infra.", "We use CloudFormation for AWS.")
+    assert second["superseded"] == 0
 
 
 def test_long_statements_with_one_start_have_their_own_keys():
@@ -363,7 +447,7 @@ def test_a_value_that_comes_back_in_one_batch_is_kept():
 
 @pytest.mark.parametrize("unit", ["we use ", "we use for ", "for to ", "always a ", "call me Not ", "I live in a ",
                                   "I prefer ", "i now ", "I work at x? ", "and just always ", "always x since ",
-                                  "we use a for b and C "])
+                                  "we use a for b and C ", "if a then always ", "don't (a) - always "])
 def test_a_long_turn_is_read_in_linear_time(unit):
     text = "we use " + unit * (200_000 // len(unit)) + "\nend"
     t0 = time.process_time()

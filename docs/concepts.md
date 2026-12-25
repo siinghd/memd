@@ -81,6 +81,8 @@ or had in the past. "always" and "never" make a rule only at the start of a
 sentence or clause (also after "and", "but", "just" or "ok"), or after words
 such as "please", "we", "I need you to", "try to" and "the team should".
 Thus, "tests never pass on CI" and "I always forget my keys" give no fact.
+A negated clause before a dash or a bracket does not hide the rule: "Don't use
+npm - always use pnpm" gives "always use pnpm".
 "never X" replaces "always X", also with "anymore" or "since March" at the
 end. It reads a name only if the name starts with a capital
 letter: "my name is anna" gives no fact. The raw turn is always searchable.

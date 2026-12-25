@@ -197,11 +197,14 @@ _SINCE_DATE = (r"since (?:(?:early|late|mid|last|this|the (?:start|beginning|end
                r"spring|summer|autumn|fall|winter|week|month|quarter|year|yesterday|today|q[1-4]|v?\d[\w./-]*)"
                r"(?:,? \d[\w./-]*){0,2}")
 _RULE_QUALIFIER = re.compile(rf"[ ,]+(?:{_TIME_WORDS}|{_SINCE_DATE})$", re.I)
-# "Slack for alerts and PagerDuty for on-call": the purpose of Slack ends at
-# the "and". A capital letter tells the second tool from a longer purpose
-# ("Kafka for logs and metrics for the platform")
+# "Slack for alerts and PagerDuty for on-call": the key of Slack ends at the
+# "and". A capital letter tells the second tool from a longer purpose ("Kafka
+# for logs and metrics for the platform"), and it has the same preposition as
+# the first tool ("Terraform for AWS and GCP to manage infra" names one tool).
 _NEXT_TOOL = re.compile(r"[ \n]+(?:and|but|while|plus|&)[ \n]+(?:(?i:(?:also[ \n]+)?we[ \n]+(?:also[ \n]+)?use)\b|"
-                        r"[A-Z][\w.+#-]*(?:[ \n]+[\w.+#-]+){0,3}?[ \n]+(?:for|to)\b)")
+                        r"[A-Z][\w.+#-]*(?:[ \n]+[\w.+#-]+){0,3}?[ \n]+(?P<prep>for|to)\b)")
+# "calls with Alice and Bob for sales": the "and" joins two names
+_JOINS_NAMES = re.compile(r"\b(?:with|between|from|by)[ \n]+[A-Z][\w.+#-]*$")
 _ENDED = re.compile(r"\b(?:no (?:more|longer)|any ?more)$", re.I)
 _NOT = r"\b(?:not|never|cannot|dont|doesnt|didnt)|n['’]t"
 _NEGATED_BEFORE = re.compile(rf"(?:{_NOT})\s+(?:\w+\s+)?$", re.I)
@@ -214,6 +217,7 @@ _DOUBT_BEFORE = re.compile(
 # always forget my keys", "you can always call me". "and", "but" and similar
 # words start a rule only where a sentence starts: "I like Vim, but never use
 # it at work" is a remark.
+_ALSO = r"(?:(?:also|then|just)\s+)*"
 _MODAL = r"(?:should|must|shall|will|(?:need|have)\s+to)"
 _PEOPLE = (r"(?:team|(?:ai\s+|coding\s+)?agents?|assistants?|bots?|developers?|devs?|engineers?|contributors?|"
            r"reviewers?|maintainers?|members?|everyone|everybody)")
@@ -223,18 +227,39 @@ _RULE_BEFORE = re.compile(
     r"(?:^|\n|[^\w\s'’,]\s*)(?:(?:and|but|just|ok|okay|yes|yeah|so|then|also|please),?\s+)*"
     r"|,\s*(?:(?:so|then|also|please)\s+)*"
     r"|['’]"
-    r"|\b(?:please|let['’]?s|so)\s+"
-    r"|\b(?:if|when)\b[^.,;:!?\n]*\sthen\s+"
-    rf"|\b(?:we(?:\s+{_MODAL})?|you\s+(?:should|must|(?:need|have)\s+to))\s+(?:(?:also|then|just)\s+)*"
-    r"|\b(?:remember|sure|want\s+you)\s+to\s+"
-    r"|\b(?:i|we)\s+(?:(?:also|just|really)\s+)?need\s+you\s+to\s+"
-    r"|(?:\bwould|['’]d)\s+(?:(?:also|just|really)\s+)?like\s+you\s+to\s+"
-    r"|\bit(?:\s+is|['’]s)\s+(?:(?:also|very|really|extremely)\s+)?important\s+to\s+"
-    rf"|(?:^|\n|[^\w\s'’]\s*)(?:(?:and|but|so|also|all|of|the|our|every|each)\s+)*{_PEOPLE}\s+(?:should|must)\s+"
+    r"|\b(?:(?:please|let['’]?s|so"
+    rf"|we(?:\s+{_MODAL})?|you\s+(?:should|must|(?:need|have)\s+to)"
+    r"|(?:remember|sure|want\s+you)\s+to"
+    r"|(?:i|we)\s+(?:(?:also|just|really)\s+)?need\s+you\s+to"
+    r"|(?:would|(?<=['’])d)\s+(?:(?:also|just|really)\s+)?like\s+you\s+to"
+    rf"|it(?:\s+is|['’]s)\s+(?:(?:also|very|really|extremely)\s+)?important\s+to)\s+{_ALSO})"
+    rf"|(?:^|\n|[^\w\s'’]\s*)(?:(?:and|but|so|also|all|of|the|our|every|each)\s+)*{_PEOPLE}\s+(?:should|must)\s+{_ALSO}"
     r")(?:(?:do|try\s+to)\s+)?$", re.I)
-# "I don't want you to always ask", "it is not important to always rebase"; but
-# not "if they don't pass then always ask"
-_NOT_A_RULE_BEFORE = re.compile(rf"(?:{_NOT})\b(?:(?!\b(?:so|then)\b)[^.,;:!?\n])*$", re.I)
+# "once the tests pass then always tag": "if" and "when" can be anywhere in the
+# clause, the others only at its start ("it broke once and then always failed")
+_CONDITION_BEFORE = re.compile(
+    r"(?:\b(?:if|when|whenever|unless)"
+    r"|(?:^|\n|[^\w\s'’]\s*)(?:(?:and|but|just|ok|okay|yes|yeah|so|also|please)\s+)*(?:once|after|before))\b"
+    rf"[^.,;:!?\n]*(?<!\bi)(?<!\bhe)(?<!\bshe)(?<!\bthey)\sthen\s+{_ALSO}$", re.I)
+_THEN_BEFORE = re.compile(rf"\bthen\s+{_ALSO}$", re.I)
+# "I don't want you to always ask", "it is not important to always rebase". The
+# negated clause ends at punctuation, a dash, a bracket or a slash ("don't use
+# npm - always use pnpm"), and before a new instruction ("don't guess and
+# please always ask"). Quotes, "**", "(yet)" and "dev/ops" do not end it.
+_CLAUSE_PART = r"(?:[^\S\n]|[\w'’\"“”*`]|\([^()\n]*\)|(?<=\w)[-/](?=\w))"
+_NOT_A_RULE_BEFORE = re.compile(
+    rf"(?:{_NOT})\b(?:-\Z"
+    # "I don't think we can wait and we should always deploy": all of it
+    rf"|\s+(?:\w+\s+)?(?:think|believe|say|mean|claim)\b(?:(?!\b(?:so|then|please|but)\b){_CLAUSE_PART})*\Z"
+    r"|(?:(?!\b(?:so|then|please|but)\b|\band\s+(?:remember|(?:make|be)\s+sure|let|"
+    rf"(?:you|we)\s+(?:must|should|need|have))\b){_CLAUSE_PART})*\Z)", re.I)
+# "It builds. But always fails on CI": after these words, "always" and "never"
+# also start a remark without a subject. A rule has an imperative there: not
+# an article, not a verb with "-s".
+_LOOSE_START = re.compile(rf"\b(?:and|but|just|ok|okay|yes|yeah|then),?\s+{_ALSO}$", re.I)
+_NOT_AN_IMPERATIVE = re.compile(
+    r"(?:a|an|the|my|your|his|her|its|our|their|this|that|these|those|in|once|is|was|has|will|would|can|could|"
+    r"quite|too|very|so|enough|happy|glad|good|nice|great|fun|late|slow|easy|\w+[^\Waius]s)(?![\w-])", re.I)
 # "we never used Jenkins", "we never had one": the past, not a rule
 _PAST = re.compile(r"(?:have|had|been|was|were|got|did|went|saw|said|made|found|knew|thought|heard|"
                    r"(?!embed\b|shed\b)\w*[^\We]ed)\b", re.I)
@@ -375,30 +400,48 @@ class HeuristicExtractor(Extractor):
             value = value[:m.start()]
         return value
 
+    @staticmethod
+    def _first_purpose(purpose: str, preposition: str) -> str:
+        """The part of a tool's purpose before a second tool. Only the key
+        uses it: the fact keeps the full text."""
+        cut = _NEXT_TOOL.search(purpose)
+        if cut is None:
+            return purpose
+        prep = cut.group("prep")
+        if prep and (prep != preposition or _JOINS_NAMES.search(purpose, 0, cut.start())):
+            return purpose
+        return purpose[:cut.start()]
+
     @classmethod
     def _first_statement(cls, pat: re.Pattern, key: str, text: str) -> list[str] | None:
-        """The groups of the first match in `text` that states a fact. A
+        """The groups of the first match in `text` that states a fact (for a
+        tool also the purpose for its key: _first_purpose). A
         match that a word around it turns into another meaning is skipped:
         no fact is better than a wrong one, which would supersede the right
         one (the raw turn is kept in any case)."""
         for m in pat.finditer(text):
             groups = [g.strip() for g in m.groups() if g and g.strip()]
             ended = bool(groups) and key != "policy." and _ENDED.search(groups[-1]) is not None
-            if key == "tool." and len(groups) == 2 and (cut := _NEXT_TOOL.search(groups[1])) is not None:
-                groups[1] = groups[1][:cut.start()]
+            if key == "tool." and len(groups) == 2:
+                groups.append(cls._first_purpose(groups[1], text[m.end(1):m.start(2)].strip().lower()))
             if key in ("tool.", "user.city"):
                 groups = [cls._without_qualifier(g) for g in groups]
-            if len([g for g in groups if g]) < pat.groups or _QUESTION.match(text, m.start()):
+            if len(groups) < pat.groups or not all(groups) or _QUESTION.match(text, m.start()):
                 continue
             before = text[max(0, m.start() - 60):m.start()]
-            if ended or _DOUBT_BEFORE.search(before) or (key != "policy." and _ENDED.search(groups[-1])):
+            # (searched in `text`, so that "^" is the start of the turn)
+            conditional = key == "policy." and _THEN_BEFORE.search(before) is not None \
+                and _CONDITION_BEFORE.search(text, max(0, m.start() - 400), m.start()) is not None
+            if ended or (_DOUBT_BEFORE.search(before) and not conditional) \
+                    or (key != "policy." and _ENDED.search(groups[-1])):
                 continue
             first, *rest = groups[-1].split()
             word = first.strip(".,;:!?\"'`").lower()
             if key == "policy.":
-                # (searched in `text`, so that "^" is the start of the turn)
-                if not _RULE_BEFORE.search(text, max(0, m.start() - 60), m.start()) \
+                if not (conditional or _RULE_BEFORE.search(text, max(0, m.start() - 60), m.start())) \
                         or _NOT_A_RULE_BEFORE.search(before) or _PAST.match(groups[1]):
+                    continue
+                if _NOT_AN_IMPERATIVE.match(groups[1]) and _LOOSE_START.search(before):
                     continue
             elif key == "user.name":
                 if word in _NOT_A_NAME or _NEGATED_BEFORE.search(before):
@@ -473,7 +516,7 @@ class HeuristicExtractor(Extractor):
         if key in ("user.pref.", "user.avoid."):
             return key + _value_slug(groups[0], 24)
         if key == "tool.":
-            return key + _value_slug(groups[1], 40)
+            return key + _value_slug(groups[2], 40)
         if key == "policy.":
             return _rule_key(groups[1])
         return key
