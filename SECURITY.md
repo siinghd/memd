@@ -647,23 +647,32 @@ memd acknowledges a write only after an fsync of the log succeeds:
 A power cut keeps only what an fsync covered. The file can end before the
 other bytes. It can also have its full length, with zeros in the disk sectors
 that did not get to the disk. An open of a local namespace removes such
-an unacknowledged write from the end of the WAL and the ops log. memd does the same for the audit ledger before the next entry. It
-rebuilds a damaged local index.
+an unacknowledged write from the end of the WAL and the ops log. memd does the
+same for the audit ledger before the next entry. It rebuilds a local index
+(SQLite or tantivy) that is damaged or older than the data.
 
 If a later frame shows that an fsync covered the zeros, they are damage and
 not an unacknowledged write. Then memd refuses the open (refer to "Recovering
-from an unreadable log frame"). In the last frame of a log, memd cannot know
-the difference: it removes the frame, logs it and counts it
-(`memd_wal_torn_writes_total`).
+from an unreadable log frame"). In the audit ledger, such damage stays and
+`verify()` reports it.
+
+At the end of a log, memd cannot know the difference. This applies to all
+the frames of the last group commit, because one fsync covers them. With many
+concurrent writers, they can be many acknowledged writes. If the disk loses
+one sector there after the fsync, memd removes the frame with the zeros and
+all the frames behind it. It writes a warning with the number of bytes and of
+complete frames that it removes, and counts it (`memd_wal_torn_writes_total`).
+If that number is not 0, look for damage of the disk.
 
 *What the tests prove.* `tests/test_power_loss.py` records each file system
-call of a workload, SQLite included, with and without encryption. It builds
-the disk states that a power cut permits at many moments of the workload. memd
-must open on each state and serve each acknowledged write. No acknowledged
-delete or supersede can come back, and no unacknowledged delete of many
-records can be there in part. The audit chain must verify, and new writes
-must survive a second open. The test also removes single fsyncs from memd and
-makes sure that it finds the loss.
+call of a workload, with and without encryption. This includes the calls of
+SQLite and, if you installed it, of tantivy. The test builds the disk states
+that a power cut permits at many moments of the workload. memd must open on
+each state and serve each acknowledged write, and search must find it. No
+acknowledged delete or supersede can come back, and no unacknowledged delete
+of many records can be there in part. The audit chain must verify, and new
+writes must survive a second open. The test also removes single fsyncs from
+memd and makes sure that it finds the loss.
 
 *What the tests do not prove.*
 
@@ -675,7 +684,8 @@ makes sure that it finds the loss.
   Bytes that an fsync covered do not change later.
 - An unacknowledged `remember` or hard delete can be two log writes. A power
   cut, or a kill of the process, can keep only the first.
-- The test does not include the S3 backend and read replicas.
+- The test does not include the S3 backend, read replicas and the usearch
+  sidecar.
 
 ## Hardening checklist for a real deployment
 
