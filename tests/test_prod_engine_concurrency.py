@@ -307,6 +307,42 @@ def test_an_interrupted_close_can_be_completed(tmp_path, monkeypatch, where):
     m.close()
 
 
+@pytest.mark.parametrize("where", ["the lock file is emptied", "the wait for the lock table"])
+def test_a_release_that_ctrl_c_interrupts_can_be_completed(tmp_path, monkeypatch, where):
+    """The fd was forgotten first, and the finalizer that releases it runs
+    once: the second close() reported success and the lock stayed held."""
+    from memd.storage import engine as st
+
+    root = tmp_path / "d"
+    m = _mem(root)
+    m.add("before")
+    # (close() has dropped the cache lock when it gets here, so the next use is the owner's)
+    real_release = m.ns._release_ownership
+
+    def release(**kw):
+        if where == "the lock file is emptied":
+            _raise_once(monkeypatch, st.os, "ftruncate", KeyboardInterrupt())
+        else:
+            lock = st._OWNER_LOCK
+
+            class Interrupted:
+                def __enter__(self):
+                    monkeypatch.setattr(st, "_OWNER_LOCK", lock)
+                    raise KeyboardInterrupt
+
+                def __exit__(self, *exc):
+                    pass
+            monkeypatch.setattr(st, "_OWNER_LOCK", Interrupted())
+        monkeypatch.setattr(m.ns, "_release_ownership", real_release)
+        real_release(**kw)
+    monkeypatch.setattr(m.ns, "_release_ownership", release)
+    with pytest.raises(KeyboardInterrupt):
+        m.close()
+    m.close()
+    assert not _locks(root)
+    assert _other_process(root) == "1"
+
+
 @pytest.mark.parametrize("where", [k for k in INTERRUPTED_AT if k != "the engine"])
 def test_a_step_of_close_that_fails_does_not_keep_the_lock(tmp_path, monkeypatch, where):
     """An error (a full disk) is raised after the other steps have run."""

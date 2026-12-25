@@ -878,7 +878,7 @@ def _acquire_owner(lock_path: str, holder: str | None = None) -> int | None:
             # the file was deleted between the open and the lock: take the new one
 
 
-def _release_owner(fd: int | None) -> None:
+def _release_owner(fd: int | None, guard: "weakref.finalize | None" = None) -> None:
     """Release the lock `fd` holds. By fd, not by path: the path may name
     the lock file of another store by now (a data directory created again)."""
     try:
@@ -886,18 +886,25 @@ def _release_owner(fd: int | None) -> None:
     except ImportError:  # pragma: no cover
         return
     with _OWNER_LOCK:
-        if fd is None or _OWNER_FDS.pop(fd, None) is None:
+        if fd is None or fd not in _OWNER_FDS or (guard is not None and not guard.alive):
             return
         try:
-            # emptied while still held: a released namespace names no holder
-            # (whose address another process would otherwise try to reach)
-            os.ftruncate(fd, 0)
-        except OSError:
-            pass
-        try:
+            try:
+                # emptied while still held: a released namespace names no holder
+                # (whose address another process would otherwise try to reach)
+                os.ftruncate(fd, 0)
+            except OSError:
+                pass
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
-            os.close(fd)
+            try:
+                os.close(fd)   # (drops the lock too)
+            finally:
+                try:
+                    _OWNER_FDS.pop(fd, None)
+                finally:
+                    if guard is not None:
+                        guard.detach()
 
 
 # how often (s) a node with leases re-checks the local caches of namespaces
@@ -958,8 +965,10 @@ def _lock_cache(path: str, *, exclusive: bool) -> int | None:
 
 def _close_cache_lock(fd: int) -> None:
     with _OWNER_LOCK:
-        _CACHE_LOCK_FDS.discard(fd)
-        os.close(fd)
+        try:
+            os.close(fd)   # first: a Ctrl-C between the two must not keep the lock
+        finally:
+            _CACHE_LOCK_FDS.discard(fd)
 
 
 def _unlock_cache(fd: int | None, path: str | None = None) -> None:
@@ -4781,7 +4790,9 @@ class NamespaceStore:
 
     def _release_ownership(self, *, clean: bool = True, discard: bool = False) -> None:
         if self._owner_guard is not None:
-            self._owner_guard()   # _release_owner, at most once
+            # not self._owner_guard(): it is spent before it runs, and after an
+            # interrupt the next close() would have nothing left to call
+            _release_owner(self._owner_fd, self._owner_guard)
             self._owner_guard = self._owner_path = self._owner_fd = None
         if self._owner_lease is not None:
             try:
