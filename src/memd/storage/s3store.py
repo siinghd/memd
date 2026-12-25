@@ -112,8 +112,12 @@ class DeleteRefused(RuntimeError):
 _DELETE_GONE = frozenset({"NoSuchKey", "NoSuchVersion"})
 _DELETE_TRANSIENT = frozenset({"InternalError", "SlowDown", "ServiceUnavailable"})
 _DELETE_ATTEMPTS = 4
-# every store of this process, to see a lease another one holds (_held_beside)
-_STORES: "weakref.WeakSet[S3ObjectStore]" = weakref.WeakSet()
+# every store of this process, complete ones only, to see a lease another one
+# holds (_held_beside). By id(): in Python 3.11 and 3.12, reading a WeakSet
+# raises while another thread adds to it; valuerefs() is one copy
+_STORES: "weakref.WeakValueDictionary[int, S3ObjectStore]" = weakref.WeakValueDictionary()
+# (place, namespace, holder, pid) -> the store that is taking that lease now
+_ACQUIRING: "dict[tuple, S3ObjectStore]" = {}
 
 
 class S3ObjectStore(ObjectStore):
@@ -146,7 +150,6 @@ class S3ObjectStore(ObjectStore):
                 "S3ObjectStore needs boto3: pip install 'memd-engine[s3]'") from ex
 
         self._pid = os.getpid()   # see _forked
-        _STORES.add(self)
         self.bucket = bucket
         self.prefix = prefix.strip("/")
         self.lease_ttl_s = float(lease_ttl_s)
@@ -241,6 +244,7 @@ class S3ObjectStore(ObjectStore):
         # host:pid. A cluster node names itself here so the router can map a
         # lease to the node serving it (see memd.server.cluster)
         self.lease_holder = lease_holder
+        _STORES[id(self)] = self   # last: other threads read it from here on
 
     def read_view(self, *, connect_timeout_s: float = 2.0, read_timeout_s: float = 5.0,
                   max_attempts: int = 2) -> "S3ObjectStore":
@@ -1289,9 +1293,17 @@ class S3ObjectStore(ObjectStore):
         is locked by a frozen peer's in-flight write, the endpoint is slow)
         answers "not acquired" - the caller's busy/retry path - instead of an
         opaque transport error."""
-        if self._forked() or self._held_beside(namespace, holder):
+        if self._forked():
+            return False
+        # Two stores of one process may get here at once: until the first has
+        # noted its lease, the second reads that lease as its own. The claim
+        # comes before the look at what the others hold
+        claim = (*self._place(), namespace, holder, os.getpid())
+        if _ACQUIRING.setdefault(claim, self) is not self:
             return False
         try:
+            if self._held_beside(namespace, holder):
+                return False
             return self._try_acquire_owner(namespace, holder)
         except Exception as ex:
             from botocore.exceptions import BotoCoreError
@@ -1301,23 +1313,26 @@ class S3ObjectStore(ObjectStore):
                             help="lease acquisitions that timed out on the control plane")
                 return False
             raise
+        finally:
+            _ACQUIRING.pop(claim, None)
+
+    def _place(self) -> tuple:
+        """Where this store keeps its objects."""
+        try:
+            endpoint = self._client.meta.endpoint_url
+        except AttributeError:   # an injected client without `meta`
+            endpoint = id(self._client)
+        return self.bucket, self.prefix, endpoint
 
     def _held_beside(self, namespace: str, holder: str) -> bool:
         """Another store of this process holds the lease under the same
         holder name (host:pid, without a forwarding endpoint). The lease
         object alone reads as our own, to be refreshed - and two writers of
         one process then shared it."""
-        def place(s: "S3ObjectStore"):
-            return s.bucket, s.prefix, s._client.meta.endpoint_url
-
-        for other in list(_STORES):
-            if other is not self and other._leases.get(namespace) == holder:
-                try:
-                    if place(other) == place(self):
-                        return True
-                except AttributeError:   # an injected client without `meta`
-                    continue
-        return False
+        others = (ref() for ref in _STORES.valuerefs())
+        return any(other is not None and other is not self
+                   and other._leases.get(namespace) == holder and other._place() == self._place()
+                   for other in others)
 
     def _try_acquire_owner(self, namespace: str, holder: str) -> bool:
         """Claim single-writer ownership of a namespace.

@@ -22,6 +22,68 @@ SECRET = os.environ.get("MEMD_TEST_S3_SECRET", "minioadmin")
 needs_s3 = pytest.mark.skipif(not ENDPOINT, reason="no S3 endpoint (set MEMD_TEST_S3_ENDPOINT)")
 
 
+# ----------------------------------------------- several stores of one process
+
+
+def test_a_store_under_construction_does_not_fail_an_open(monkeypatch):
+    """A store was visible to the others before it had its lease table."""
+    ready = S3ObjectStore("b", client=object())
+    seen = []
+
+    def client(*args, **kwargs):
+        seen.append(ready._held_beside("n1", "h"))   # another thread, in the middle of it
+        return object()
+    monkeypatch.setattr(boto3, "client", client)
+    second = S3ObjectStore("b", region="us-east-1")
+    second.read_view()
+    assert seen == [False] * 3
+
+
+class LeaseClient:
+    """One lease object, with conditional PUTs. `on_put` runs after a PUT."""
+
+    class meta:
+        endpoint_url = "http://stub"
+
+    def __init__(self):
+        self.objects, self.version, self.on_put = {}, 0, None
+
+    def put_object(self, Bucket, Key, Body, IfNoneMatch=None, IfMatch=None, **kw):
+        have = self.objects.get(Key)
+        if (IfNoneMatch and have) or (IfMatch and (not have or have[1] != IfMatch)):
+            from botocore.exceptions import ClientError
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+        self.version += 1
+        self.objects[Key] = (Body, f'"{self.version}"')
+        hook, self.on_put = self.on_put, None
+        if hook:
+            hook()
+        return {"ETag": f'"{self.version}"'}
+
+    def get_object(self, Bucket, Key, **kw):
+        import io
+        body, etag = self.objects[Key]
+        return {"Body": io.BytesIO(body), "ETag": etag}
+
+
+def test_two_stores_that_open_a_namespace_at_once_do_not_share_its_lease():
+    """The lease object names the process: the second one read it as its own
+    until the first had noted that it holds it."""
+    client = LeaseClient()
+    a, b = S3ObjectStore("b", client=client), S3ObjectStore("b", client=client)
+    got = []
+    client.on_put = lambda: got.append(b.try_acquire_owner("n1", "host:1"))
+    try:
+        assert a.try_acquire_owner("n1", "host:1")
+        assert got == [False]
+        assert not b.try_acquire_owner("n1", "host:1")
+        a.release_owner("n1")
+        assert b.try_acquire_owner("n1", "host:1")
+    finally:
+        a._lease_stop.set()
+        b._lease_stop.set()
+
+
 # --------------------------------------------------- durability-7: a stub S3
 
 
