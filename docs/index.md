@@ -58,8 +58,9 @@ print(mem.search("how do we deploy?", user_id="u1").packed_context)
   pack). A run on 160 of those questions measured session packing, with
   bge-small, a reranker and relative dates on. The current defaults are
   not yet measured end to end. Details are in [Benchmarks](benchmarks.md).
-- **Alpha software** (`Development Status :: 3 - Alpha`); what changed in
-  each release is in the [Changelog](changelog.md).
+- **Beta software** (`Development Status :: 4 - Beta`): the API can still
+  change before 1.0. What changed in each release is in the
+  [Changelog](changelog.md).
 - **Out of scope by design:** an agent framework or runtime, a
   RAG-over-documents platform, a graph database.
 

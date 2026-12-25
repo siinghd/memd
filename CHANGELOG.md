@@ -231,9 +231,51 @@ upgrade.
   the others. *Behaviour change:* with a role that does not have the
   `s3:DeleteObject` permission, compactions and purges now fail with an
   error.
-- **A new log file could disappear after a power loss.** memd did not fsync
-  the directory of a new log or namespace. Now it does this before it
-  acknowledges the first write.
+- **A power cut could make a namespace unreadable or lose acknowledged
+  writes.** After a power cut, a log file can have its full length with zeros
+  in some disk sectors. memd then dropped the whole log or refused to open
+  the namespace. Now memd removes only the writes that no fsync covered, and
+  logs a warning with their size. If an fsync covered the zeros, they are
+  damage, and memd still refuses the open. New metric:
+  `memd_wal_torn_writes_total`. `SECURITY.md` tells what a power cut can do.
+- **A power cut could remove a new log or the keys of a new data root.** memd
+  did not fsync the directory of a new log, namespace or data root, or of
+  `keys/`. Now it does this before it acknowledges the first write.
+- **A power cut could undo an acknowledged delete.** This was possible during
+  a compaction, and after `destroy_namespace`. Now both are durable. A power
+  cut also no longer leaves an unacknowledged `delete_many` half applied.
+- **A damaged local index stopped the open.** Now memd deletes the index and
+  builds it again from the log and the segments. It also removes index
+  records that the log does not hold. New metric:
+  `memd_index_cache_corrupt_total`.
+- **After a power cut, search could miss records permanently.** The state
+  file of the tantivy index could be newer than the index. Now memd finds
+  this and builds the tantivy index again.
+- **A power cut could break the audit chain permanently.** Now memd removes a
+  torn last entry before it writes the next one. A rotation no longer
+  overwrites a sealed segment, and memd ignores a pruned segment that comes
+  back. In a local store, each new audit entry has a new field, `synced`: the
+  size of the ledger that was already safe on the disk. Older versions can
+  read these entries.
+- **An audit flush that failed broke the hash chain permanently.** A full disk
+  can cause this. Now memd keeps the entries while the ledger is open, and
+  writes them with a later flush. While the store stays broken, at most 4096
+  entries wait for each ledger (or `audit_flush_every`, if that is more).
+  Then memd drops the newest entries. `memd_audit_entries_dropped_total`
+  counts each entry that memd drops, also when a namespace closes first.
+- **`verify()` was true for an audit ledger that somebody emptied** before its
+  first rotation. Now it is false.
+- **Lost audit state hid audit entries.** Without its state file, 0.5.2
+  numbered its audit segments from 0 again and did not read older entries.
+  Now memd reads all the segments and writes a warning, and `verify()`
+  returns false.
+- **An index rebuild that stopped left an empty index.** Search then found
+  nothing until the next rebuild. Now the next open completes the rebuild.
+- **An empty `forward.secret` prevented each later open.** A crash or a power
+  cut could leave such a file. memd also used a file of zero bytes as the
+  secret. Now memd creates the file whole, and replaces a file that has no
+  secret in it. A new empty file `forward.secret.lock` stays in the data
+  directory.
 - **Two `Memory` objects on one path in one process lost acknowledged
   writes.** *Behaviour change:* the second object now forwards its calls to
   the first one, as a second process does. With `forwarding="off"`, it
@@ -484,7 +526,11 @@ upgrade.
 
 #### Search, text and facts
 
-New entries for [Unreleased]:
+- **A hard delete could hide other records from search.** It removed the index
+  entries of its entity keys, although other records had the same keys, also
+  records of other users. The upgrade repairs the index of an existing store.
+  If you go back to 0.5.2 and then upgrade again, run `memd rebuild-index`
+  one time.
 - **An update replaces a fact that 0.5.2 stored under an old key.** The keys
   of rules, tools, long preferences and the test and run commands changed in
   this release. Thus the new fact did not find the old one, and both stayed
@@ -706,9 +752,20 @@ New entries for [Unreleased]:
   files in the directory that you give.
 
 ### Changed
-- **`add_events` uses about 10% more CPU than 0.5.2** (100 events: 13.1 ->
-  14.3 ms, hash embedder, 10,000 records). A single `add` uses about 21%
-  more (0.92 -> 1.11 ms).
+- **`remember` with an entity key and `close_session` use much less CPU.**
+  SQLite read all current records of the namespace for each entity key. Now
+  memd reads only the records of that key. With 10,000 records, `remember`
+  with a key takes 1.7 ms (0.5.2: 14.8 ms). `close_session` with 5 turns
+  takes 20 ms (0.5.2: 32 ms).
+- **`add_events` uses about 15% less CPU than 0.5.2** (100 events: 13.5 ->
+  11.4 ms, hash embedder, 10,000 records). A single `add` uses about 5% more
+  (0.76 -> 0.80 ms), and `remember` without an entity key about 6% more
+  (0.76 -> 0.81 ms). Most of this is the check that the data directory still
+  exists. memd does this check two times for each write.
+- **A write or a hard delete no longer reads the full entity tables.** Thus
+  they do not become slower when a namespace has more entity keys. With 20,000
+  records of 3 keys, a hard delete takes 0.33 ms of CPU (before: 11.5 ms).
+- **memd is now beta software.** The label was "alpha".
 - The index schema is now version 4, and the tantivy state is version 4. The
   first open of an older store, also one of the unreleased version 3,
   rebuilds the fts table and the folded terms. memd rebuilds the tantivy
@@ -747,9 +804,13 @@ New entries for [Unreleased]:
 - **A PyPI release waits for the real-data gate and the crash oracle.** The
   two jobs ran only on a schedule, and GitHub disables a schedule after 60
   days without activity. A release could go out without them. Now the
-  release workflow runs both, and publishes only if they pass.
+  release workflow runs both, and publishes only if they pass. The crash
+  oracle job now also runs the long part of the new power-loss test.
   `bench/lme_gate.py --require-data` fails when the dataset is not
   available; without the flag, the gate skips as before.
+- **New power-loss test.** `tests/test_power_loss.py` builds disk states that
+  a power cut permits, and opens memd on each one. A short part runs by
+  default.
 - **Tests: the MCP test passes with `mcp` 2.4.** `mcp` 2.4 writes compact
   JSON. One test compared the text and failed, although the server was
   correct.

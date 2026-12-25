@@ -14,7 +14,7 @@ database, no server and no account. Apache-2.0.
 mem = Memory("./my-data")    # a directory, not a service
 ```
 
-Status: alpha. The badges show the current release. The [limits](#limits)
+Status: beta. The badges show the current release. The [limits](#limits)
 section tells what memd does not do.
 
 ## Features
@@ -242,7 +242,7 @@ and how to report a vulnerability.
   Nobody measured the current defaults end to end.
   [BENCHMARKS.md](https://github.com/siinghd/memd/blob/master/BENCHMARKS.md) tells what each run shows and what it
   does not show.
-- **Alpha software.** What changed in each release is in the
+- **Beta software.** The API can still change before 1.0. What changed in each release is in the
   [changelog](https://github.com/siinghd/memd/blob/master/CHANGELOG.md).
 - **Out of scope:** an agent framework or runtime, a platform for RAG over
   documents, and a graph database.
