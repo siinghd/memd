@@ -408,6 +408,12 @@ Point clients (or a plain load balancer) at ANY node:
   POSIX locks work). memd has no networked admin store for hosted mode
   on several hosts.
 
+Run `memd key create`, `memd key revoke` and `memd org` on a machine that has
+the `MEMD_STATE_DIR` of the nodes, with that variable set. For
+example, with `docker-compose.yml`: `docker compose exec memd1 memd key
+create --ns acme`. A key that you write to a different directory does not
+work, and a key that you revoke there stays valid.
+
 To try it on one machine, use `docker-compose.yml`. It runs an S3 server (RustFS),
 three nodes and (with `--profile vault`) a Vault dev server that holds the data
 keys. See the comment at its top. `fly.toml` is a Fly.io template (one
@@ -1271,10 +1277,20 @@ MEMD_TEST_S3_ENDPOINT=... python bench/replica_bench.py   # read replicas: lag a
 memd export --out backup.jsonl                   # anti-lock-in, symmetric
 memd import memd --export backup.jsonl           # restore a memd export
 memd import mem0 --export mem0.json              # migration path
+memd status                                      # engine and namespaces overview
+memd reindex                                     # embed the records that have no current vector
+memd rebuild-index                               # rebuild the search index from the log (stop the server first)
 memd keys status --data ./memd-data              # data-key custody: provider, each namespace's key
 memd migrate --report ./memd-data                # store-format upgrade: preview / what it did (JSON)
 memd key create --ns acme [--pin-user u1]        # scoped API keys
 ```
+
+The `memd` commands use the data root in `--data`. Without it, they use
+`MEMD_DATA`, and then `./memd-data`. `memd key` and `memd org` use
+`MEMD_STATE_DIR` before `MEMD_DATA`, as the server does. `export`,
+`reindex`, `rebuild-index` and `status` stop with exit code 1 if the data
+root or the namespace does not exist. They do not create it. `memd export
+--out` replaces the file only when the export is complete.
 
 The SLO targets of `bench/slo_bench.py`, with the values measured on one
 machine:
