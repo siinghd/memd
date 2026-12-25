@@ -206,6 +206,22 @@ function clampChars(s: string, max: number): string {
   return Array.from(s).slice(0, max).join("");
 }
 
+/**
+ * `value` as ONE segment of a URL path. Encoding is not enough for a dot
+ * segment: `encodeURIComponent("..")` is still `".."`, the URL parser resolves
+ * `%2e%2e` too, and a proxy may decode `..%2F..`. `delete("..")` then became
+ * the crypto-shred of the namespace, so an id that holds one is refused.
+ */
+function seg(value: string): string {
+  const s = String(value);
+  if (s === "" || s.split(/[/\\]/).some((part) => part === "." || part === "..")) {
+    throw new TypeError(
+      `${JSON.stringify(s)} cannot be a namespace, record id or session id: it is empty or has a "." or ".." path segment`,
+    );
+  }
+  return encodeURIComponent(s);
+}
+
 export class MemdClient {
   readonly baseUrl: string;
   readonly namespace: string;
@@ -332,7 +348,7 @@ export class MemdClient {
       return await this.json<MemoryRecord>(
         {
           method: "GET",
-          path: this.nsPath(options, `/memories/${encodeURIComponent(recordId)}`),
+          path: this.nsPath(options, `/memories/${seg(recordId)}`),
           query: { history: options.history, include_deleted: options.include_deleted },
           idempotent: true,
           ...this.readSpec(options),
@@ -455,7 +471,7 @@ export class MemdClient {
       await this.json<unknown>(
         {
           method: "DELETE",
-          path: this.nsPath(options, `/memories/${encodeURIComponent(recordId)}`),
+          path: this.nsPath(options, `/memories/${seg(recordId)}`),
           query: { hard: options.hard },
           idempotent: true,
         },
@@ -507,7 +523,7 @@ export class MemdClient {
     return this.json<CloseSessionResult>(
       {
         method: "POST",
-        path: this.nsPath(options, `/sessions/${encodeURIComponent(sessionId)}/close`),
+        path: this.nsPath(options, `/sessions/${seg(sessionId)}/close`),
         idempotent: false,
       },
       options,
@@ -538,7 +554,7 @@ export class MemdClient {
     const ns = namespace ?? options.namespace ?? this.namespace;
     try {
       await this.json<unknown>(
-        { method: "DELETE", path: `/v1/ns/${encodeURIComponent(ns)}`, idempotent: false },
+        { method: "DELETE", path: `/v1/ns/${seg(ns)}`, idempotent: false },
         options,
       );
       return true;
@@ -581,7 +597,7 @@ export class MemdClient {
 
   private nsPath(options: RequestOptions, suffix: string): string {
     const ns = options.namespace ?? this.namespace;
-    return `/v1/ns/${encodeURIComponent(ns)}${suffix}`;
+    return `/v1/ns/${seg(ns)}${suffix}`;
   }
 
   private exportSpec(options: RequestOptions): CallSpec {

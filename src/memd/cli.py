@@ -1,12 +1,68 @@
 """CLI: `memd serve --http|--mcp [--hosted] [--node-id N]`, `memd key create`,
 `memd keys status|migrate|rotate`, `memd org`, `memd export`, `memd import
-mem0`, `memd status`, `memd migrate --report`."""
+mem0`, `memd reindex`, `memd rebuild-index`, `memd status`, `memd migrate
+--report`."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import shutil
 import sys
+import tempfile
+
+
+class _CliError(Exception):
+    """A mistake the operator can correct: main() prints it as one line."""
+
+
+def _data_root() -> str:
+    """The data root when --data is not given: the one `memd serve` uses. A
+    command with its own default wrote an empty backup of ./memd-data and
+    reported success."""
+    return os.environ.get("MEMD_DATA") or "./memd-data"
+
+
+def _state_dir(args) -> str:
+    """The directory of the server's API keys and hosted admin database, in
+    create_app's order. A key written anywhere else is a key the server
+    refuses - and one revoked anywhere else stays valid."""
+    path = args.data or os.environ.get("MEMD_STATE_DIR") or _data_root()
+    if path.startswith("s3://"):
+        # not an error: a single server without MEMD_STATE_DIR reads the same
+        # local directory, relative to where it was started
+        print(f"warning: the API keys are not in the bucket but in the local directory "
+              f"{os.path.abspath(path)}; set MEMD_STATE_DIR (for the server too) to choose it",
+              file=sys.stderr)
+    return path
+
+
+def _namespaces_in(data: str) -> list[str]:
+    """The namespaces of an existing data root. Read-only on a local root:
+    opening a Memory creates the root, its keys and the namespace, so a
+    mistyped name must be refused before one is opened."""
+    if not data.startswith("s3://") and not os.path.isdir(os.path.join(data, "store")):
+        raise _CliError(f"no memd data root at {data!r} (see --data and MEMD_DATA)")
+    store, _ = _keys_store(data)
+    names = sorted(k.split("/")[1] for k in store.list("ns/")
+                   if k.count("/") == 2 and k.endswith("/manifest.json"))
+    if not names and data.startswith("s3://"):
+        raise _CliError(f"no memd data root at {data!r} (see --data and MEMD_DATA)")
+    return names
+
+
+def _require_namespace(data: str, namespace: str) -> None:
+    from memd.storage.engine import _validate_ns
+
+    key = f"ns/{_validate_ns(namespace)}/manifest.json"
+    if data.startswith("s3://"):
+        found = _keys_store(data)[0].exists(key)
+    else:
+        found = os.path.isfile(os.path.join(data, "store", *key.split("/")))
+    if not found:
+        raise _CliError(f"no namespace {namespace!r} in the data root {data!r} "
+                        "(see --namespace, --data and MEMD_DATA)")
 
 
 def _cmd_serve(args) -> int:
@@ -41,7 +97,7 @@ def create_app_from_env(hosted: bool | None = None, cluster=None):
     from memd.server.http import create_app
 
     return create_app(
-        data_dir=os.environ.get("MEMD_DATA", "./memd-data"),
+        data_dir=_data_root(),
         admin_key=os.environ.get("MEMD_ADMIN_KEY"),
         hosted=hosted,
         cluster=cluster,
@@ -51,7 +107,7 @@ def create_app_from_env(hosted: bool | None = None, cluster=None):
 def _admin_store(args):
     from memd.hosted.store import AdminStore
 
-    data_dir = args.data or os.environ.get("MEMD_DATA", "./memd-data")
+    data_dir = _state_dir(args)
     os.makedirs(data_dir, exist_ok=True)
     return AdminStore.for_data_root(data_dir), data_dir
 
@@ -85,14 +141,19 @@ def _cmd_key_hosted(args) -> int:
                 print(json.dumps(k))
             return 0
         if args.sub == "revoke":
-            ok = store.revoke_key(args.key_id)
-            print("revoked" if ok else "not found")
-            return 0 if ok else 1
+            return _revoked(store.revoke_key(args.key_id), data_dir)
         if args.sub == "migrate":
             return _migrate_legacy_keys(store, data_dir, args)
         return 2
     finally:
         store.close()
+
+
+def _revoked(ok: bool, where: str) -> int:
+    print("revoked" if ok else "not found")
+    if not ok:  # the key may still be live, in another state directory
+        print(f"looked in {where} (see --data and MEMD_STATE_DIR)", file=sys.stderr)
+    return 0 if ok else 1
 
 
 def _migrate_legacy_keys(store, data_dir: str, args) -> int:
@@ -176,7 +237,7 @@ def _cmd_key(args) -> int:
         return 2
     from memd.server.auth import KeyStore
 
-    data_dir = args.data or os.environ.get("MEMD_DATA", "./memd-data")
+    data_dir = _state_dir(args)
     os.makedirs(data_dir, exist_ok=True)
     ks = KeyStore(os.path.join(data_dir, "keys.toml.json"))
     if args.sub == "create":
@@ -194,26 +255,80 @@ def _cmd_key(args) -> int:
             print(json.dumps(k))
         return 0
     if args.sub == "revoke":
-        ok = ks.revoke(args.key_id)
-        print("revoked" if ok else "not found")
-        return 0 if ok else 1
+        return _revoked(ks.revoke(args.key_id), ks.path)
     return 2
 
 
+@contextlib.contextmanager
+def _replacing(path: str):
+    """A file to write `path` through: it takes the place of `path` when all
+    of it is on disk, so a failed export never costs the previous backup. An
+    unwritable directory fails here, before any work."""
+    # /dev/stdout, or /dev/fd/63 of a shell's >(...), is an open file of this
+    # process: write to it. (Tested before realpath, which turns a pipe into
+    # a name that does not exist.)
+    is_open_file = os.path.abspath(path).startswith(("/dev/std", "/dev/fd/", "/proc/"))
+    if is_open_file or (os.path.exists(path) and not os.path.isfile(path)):
+        with open(path, "wb") as f:  # a pipe or a device: nothing to replace
+            yield f
+        return
+    path = os.path.realpath(path)  # through a symlink, not over it
+    # a unique name: a killed export leaves its file, and in a container the
+    # next one has the same pid
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=f".{os.path.basename(path)}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            if os.path.exists(path):
+                shutil.copymode(path, tmp)
+            else:  # mkstemp makes 0600; a new file gets the mode open() gives
+                umask = os.umask(0)
+                os.umask(umask)
+                os.chmod(tmp, 0o666 & ~umask)
+            yield f
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
 def _cmd_export(args) -> int:
+    _require_namespace(args.data, args.namespace)
+    if not args.out:
+        sys.stdout.buffer.write(_export(args))
+        return 0
+    with _replacing(args.out) as f:
+        blob = _export(args)
+        f.write(blob)
+    print(f"wrote {len(blob)} bytes to {args.out}", file=sys.stderr)
+    return 0
+
+
+def _export(args) -> bytes:
     from memd.engine.memory import Memory
 
     mem = Memory(args.data, namespace=args.namespace)
     try:
         blob = mem.export_jsonl(namespace=args.namespace)
+        skipped = mem.last_export_skipped_frames
     finally:
         mem.close()
-    out = open(args.out, "wb") if args.out else sys.stdout.buffer
-    out.write(blob)
-    if args.out:
-        out.close()
-        print(f"wrote {len(blob)} bytes to {args.out}", file=sys.stderr)
-    return 0
+    if skipped:
+        print(f"warning: the export is incomplete: {skipped} unreadable log frame(s) were left out",
+              file=sys.stderr)
+    return blob
+
+
+def _check_storable(rec, i: int, args) -> None:
+    """Refuse a file with a record the store cannot hold, before a Memory is
+    opened: an import is all or nothing."""
+    from memd.storage.engine import require_storable
+
+    try:
+        require_storable(rec)
+    except ValueError as ex:
+        raise _CliError(f"{args.file}: record {i}: {ex}; nothing was imported") from ex
 
 
 def _import_native(records_in: list[dict], args, ns_name: str) -> int:
@@ -222,7 +337,14 @@ def _import_native(records_in: list[dict], args, ns_name: str) -> int:
     from memd.core.schema import MemoryRecord
     from memd.engine.memory import Memory
 
-    recs = [MemoryRecord.from_dict(r) for r in records_in]
+    recs = []
+    for i, r in enumerate(records_in, 1):
+        try:
+            recs.append(MemoryRecord.from_dict(r))
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as ex:
+            raise _CliError(f"{args.file}: record {i} is not a memd record "
+                            f"({type(ex).__name__}: {ex}); nothing was imported") from ex
+        _check_storable(recs[-1], i, args)
     for r in recs:
         r.namespace = ns_name  # retarget to the import namespace
     mem = Memory(args.data, namespace=ns_name)
@@ -233,7 +355,7 @@ def _import_native(records_in: list[dict], args, ns_name: str) -> int:
         count = len(recs)
     finally:
         mem.close()
-    print(f"restored {count} records into namespace {ns_name!r} (native full-fidelity restore)")
+    print(f"restored {count} records into namespace {ns_name!r} of {args.data} (native full-fidelity restore)")
     return 0
 
 
@@ -244,29 +366,41 @@ def _cmd_import(args) -> int:
 
     from memd.core.schema import Kind, MemoryRecord, Scope, Source
     from memd.engine.memory import Memory
+    from memd.storage.engine import _validate_ns
 
+    _validate_ns(args.namespace)  # before an open creates the data root
     max_bytes = 100 * 1024 * 1024
     fsize = _os.path.getsize(args.file)
     if fsize > max_bytes:
         print(f"refusing: export file {fsize} bytes exceeds {max_bytes} cap; split it first", file=sys.stderr)
         return 1
-    data = None
+    with open(args.file, encoding="utf-8") as f:
+        raw = f.read()
     try:
-        data = json.loads(raw := open(args.file).read())
+        data = json.loads(raw)
     except json.JSONDecodeError:
         # memd native exports are JSONL: one record per line
-        data = [json.loads(l) for l in raw.splitlines() if l.strip()]
+        try:
+            data = [json.loads(l) for l in raw.splitlines() if l.strip()]
+        except json.JSONDecodeError as ex:
+            raise _CliError(f"{args.file} is not JSON or JSON lines: {ex}") from ex
     records: list[MemoryRecord] = []
     ns_name = args.namespace
 
     def norm_scope(item: dict) -> Scope:
-        md = item.get("metadata") or item.get("meta") or {}
-        return Scope(
-            user=item.get("user_id") or md.get("user_id"),
-            agent=md.get("agent_id"),
-            session=item.get("session_id") or md.get("session_id") or md.get("run_id"),
-            org=md.get("org_id"),
-        )
+        # mem0 returns its scope ids at the top level of a row; other exports
+        # keep them in the metadata. An id missed here makes the record
+        # visible to every agent.
+        md = item.get("metadata") or item.get("meta")
+        places = (item, md if isinstance(md, dict) else {})
+
+        def first(*names: str):
+            v = next((src[n] for src in places for n in names if src.get(n) not in (None, "")), None)
+            # a number is an id too; anything else is left for _check_storable to refuse
+            return str(v) if type(v) is int else v
+
+        return Scope(user=first("user_id"), agent=first("agent_id"),
+                     session=first("session_id", "run_id"), org=first("org_id"))
 
     def t_event_of(item: dict) -> int | None:
         for k in ("created_at", "timestamp", "t", "time"):
@@ -274,7 +408,10 @@ def _cmd_import(args) -> int:
             if v is None:
                 continue
             if isinstance(v, (int, float)):
-                return int(v * 1000 if v < 10**12 else v)
+                try:
+                    return int(v * 1000 if v < 10**12 else v)
+                except (OverflowError, ValueError):  # Infinity or NaN: not a time
+                    continue
             try:
                 import datetime as dt
 
@@ -302,15 +439,14 @@ def _cmd_import(args) -> int:
         first = next((x for x in data if isinstance(x, dict)), None)
         if first and "id" in first and "namespace" in first and "kind" in first:
             return _import_native(data, args, ns_name)
-        items = data
+        items = [x for x in data if isinstance(x, dict)]
     else:
         items = []
 
     if not items:
-        print("no importable records found; expected mem0-style export", file=sys.stderr)
-        return 1
+        raise _CliError(f"no importable records found in {args.file}; expected a mem0-style export")
 
-    for it in items:
+    for i, it in enumerate(items, 1):
         text = it.get("memory") or it.get("text") or it.get("content") or it.get("data")
         if not text:
             continue
@@ -326,6 +462,7 @@ def _cmd_import(args) -> int:
             t_event=te,
             meta={"imported_from": args.source, "raw_import": {k: str(v)[:200] for k, v in it.items() if k not in ("memory", "text", "content", "data")}},
         )
+        _check_storable(rec, i, args)
         records.append(rec)
 
     mem = Memory(args.data, namespace=ns_name)
@@ -335,7 +472,8 @@ def _cmd_import(args) -> int:
         count = len(records)
     finally:
         mem.close()
-    print(f"imported {count} facts into namespace {ns_name!r} (source=import, supersedable, not re-runnable)")
+    print(f"imported {count} facts into namespace {ns_name!r} of {args.data} "
+          "(source=import, supersedable, not re-runnable)")
     return 0
 
 
@@ -343,10 +481,30 @@ def _cmd_reindex(args) -> int:
     """Re-embedding batch job: rebuild the vector lane from raw."""
     from memd.engine.memory import Memory
 
+    _require_namespace(args.data, args.namespace)
     mem = Memory(args.data, namespace=args.namespace)
     try:
         rep = mem.reembed(namespace=args.namespace)
         print(json.dumps(rep))
+        return 0
+    finally:
+        mem.close()
+
+
+def _cmd_rebuild_index(args) -> int:
+    """Rebuild a namespace's derived index from its log and segments, then
+    embed its records again (the rebuild drops the vectors)."""
+    from memd.engine.memory import Memory
+
+    _require_namespace(args.data, args.namespace)
+    mem = Memory(args.data, namespace=args.namespace)
+    try:
+        # the store itself, not a forwarded call: only the namespace's writer
+        # can rebuild its index (NamespaceBusyError otherwise)
+        records = mem._ns_for(args.namespace).rebuild_index()
+        rep = mem.reembed(namespace=args.namespace)
+        print(json.dumps({"namespace": args.namespace, "records": records,
+                          "embedded": rep["embedded"], "model": rep["model"]}))
         return 0
     finally:
         mem.close()
@@ -366,9 +524,16 @@ def _cmd_metrics(args) -> int:
 
 
 def _cmd_status(args) -> int:
+    from memd import __version__
     from memd.engine.memory import Memory
 
-    mem = Memory(args.data, namespace=args.namespace)
+    names = _namespaces_in(args.data)
+    if args.namespace:
+        _require_namespace(args.data, args.namespace)
+    if not names:  # a root with no namespace: opening one would create it
+        print(json.dumps({"mode": "embedded", "namespaces": [], "version": __version__}, indent=1))
+        return 0
+    mem = Memory(args.data, namespace=args.namespace or ("default" if "default" in names else names[0]))
     try:
         print(json.dumps(mem.status(), indent=1))
         for nsmeta in mem.engine.list_namespaces():
@@ -592,9 +757,38 @@ def _migrate_keys(args, store, keys_dir, local, provider, remote, target, report
     return 0
 
 
+def _run(args) -> int:
+    """Run a command. The errors an operator can act on become one line on
+    stderr and exit code 1; anything else is a defect and keeps its traceback."""
+    from memd.storage.crypto import KeyCustodyError
+    from memd.storage.engine import NamespaceBusyError
+
+    if args.fn is _cmd_serve:
+        return args.fn(args)  # a server that does not start shows why, in full
+    try:
+        return args.fn(args)
+    except NamespaceBusyError as ex:
+        msg = str(ex)
+        if args.fn in (_cmd_import, _cmd_rebuild_index):
+            # these two write the namespace directly and are never forwarded
+            msg = (f"the namespace {args.namespace!r} of {args.data!r} is open in another process "
+                   f"(a server, an MCP server or a script); stop it, then run "
+                   f"`memd {args.cmd}` again. Nothing was changed.")
+    except (_CliError, OSError, ValueError, KeyCustodyError) as ex:  # (JSON errors are ValueErrors)
+        msg = str(ex) or type(ex).__name__
+    print("memd: " + " ".join(msg.split()), file=sys.stderr)
+    return 1
+
+
 def main(argv=None) -> int:
+    from memd import __version__
+
     p = argparse.ArgumentParser(prog="memd", description="memd - agent memory engine")
+    p.add_argument("--version", action="version", version=f"memd {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
+    data_help = "data root: a local path or s3://bucket/prefix (default: MEMD_DATA, else ./memd-data)"
+    state_help = ("the directory that holds the server's API keys (default: MEMD_STATE_DIR, else "
+                  "MEMD_DATA, else ./memd-data)")
 
     serve = sub.add_parser("serve", help="start a server")
     serve.add_argument("--http", action="store_true", help="REST API on :8700")
@@ -629,7 +823,7 @@ def main(argv=None) -> int:
     km.add_argument("--org", required=True)
     km.add_argument("--ns", "--namespace", dest="namespace", default=None, help="only this namespace's keys")
     for x in (kc, kl, kr, km):
-        x.add_argument("--data", default=None)
+        x.add_argument("--data", default=None, help=state_help)
         x.add_argument("--hosted", action="store_true", help="use the hosted admin store (also MEMD_HOSTED=1)")
     key.set_defaults(fn=_cmd_key)
 
@@ -643,12 +837,12 @@ def main(argv=None) -> int:
     op_.add_argument("org_id")
     op_.add_argument("plan")
     for x in (oc, ol, op_):
-        x.add_argument("--data", default=None)
+        x.add_argument("--data", default=None, help=state_help)
     org.set_defaults(fn=_cmd_org)
 
     exp = sub.add_parser("export", help="full JSONL export (anti-lock-in)")
     exp.add_argument("--namespace", default="default")
-    exp.add_argument("--data", default="./memd-data")
+    exp.add_argument("--data", default=_data_root(), help=data_help)
     exp.add_argument("--out", default=None)
     exp.set_defaults(fn=_cmd_export)
 
@@ -656,17 +850,24 @@ def main(argv=None) -> int:
     imp.add_argument("source", choices=["mem0", "memd"], help="source format")
     imp.add_argument("--export", dest="file", required=True, help="path to their export JSON")
     imp.add_argument("--namespace", default="default")
-    imp.add_argument("--data", default="./memd-data")
+    imp.add_argument("--data", default=_data_root(), help=data_help)
     imp.set_defaults(fn=_cmd_import)
 
     rex = sub.add_parser("reindex", help="re-embed records missing/outdated vectors (batch job)")
     rex.add_argument("--namespace", default="default")
-    rex.add_argument("--data", default="./memd-data")
+    rex.add_argument("--data", default=_data_root(), help=data_help)
     rex.set_defaults(fn=_cmd_reindex)
 
+    rbx = sub.add_parser("rebuild-index",
+                         help="rebuild the derived search index from the log and segments, vectors "
+                              "included (stop the server first)")
+    rbx.add_argument("--namespace", default="default")
+    rbx.add_argument("--data", default=_data_root(), help=data_help)
+    rbx.set_defaults(fn=_cmd_rebuild_index)
+
     st = sub.add_parser("status", help="engine + namespaces overview")
-    st.add_argument("--namespace", default="default")
-    st.add_argument("--data", default="./memd-data")
+    st.add_argument("--namespace", default=None, help="the namespace to open first (it must exist)")
+    st.add_argument("--data", default=_data_root(), help=data_help)
     st.set_defaults(fn=_cmd_status)
 
     mt = sub.add_parser("metrics", help="dump in-process metrics snapshot (JSON)")
@@ -681,8 +882,7 @@ def main(argv=None) -> int:
                      help="keep the local wrapped key files (crypto-shred will NOT cover them)")
     ksr = kssub.add_parser("rotate", help="re-wrap every data key under the provider's current key version")
     for x in (kst, ksm, ksr):
-        x.add_argument("--data", default=os.environ.get("MEMD_DATA", "./memd-data"),
-                       help="data root: a local path or s3://bucket/prefix (then MEMD_LOCAL_DIR)")
+        x.add_argument("--data", default=_data_root(), help=data_help + "; for s3://, MEMD_LOCAL_DIR holds the local keys")
     ks.set_defaults(fn=_cmd_keys)
 
     mg = sub.add_parser("migrate", help="store-format upgrade: report what it did or would do")
@@ -691,7 +891,7 @@ def main(argv=None) -> int:
     mg.set_defaults(fn=_cmd_migrate)
 
     args = p.parse_args(argv)
-    return args.fn(args)
+    return _run(args)
 
 
 if __name__ == "__main__":

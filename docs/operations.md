@@ -51,7 +51,16 @@ this page and with [Security](security.md):
   the usage ledger). Include it in the backup with the data root.
 - **A portable copy:** `memd export --out backup.jsonl` writes the records
   of a namespace as JSON lines. `memd import memd --export backup.jsonl`
-  restores such a copy.
+  restores such a copy. Both use the data root in `MEMD_DATA` (or `--data`).
+  Stop the process that holds the namespace before an import. If the data
+  root or the namespace does not exist, the export stops with exit code 1.
+  The export replaces `backup.jsonl` only when it is complete, thus the
+  directory of that file must be writable.
+  If something kills an export, a hidden file `.backup.jsonl.*.tmp` can stay
+  in that directory. It contains memory data: delete it.
+- **A damaged or stale search index:** `memd rebuild-index` builds the index
+  of a namespace again from the log and the segments, and then the vectors.
+  Stop the server first.
 - Do not attach long-lived readers to the index cache files. Examples are a
   backup tool that holds a read transaction, or an `sqlite3` shell. A
   hard-delete purge waits for them.

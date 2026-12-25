@@ -126,6 +126,8 @@ python ../local_server.py -- npx tsx 01_quickstart.ts
 
 Every method accepts per-call options: `namespace` (overrides the client's), `signal`, `timeoutMs` and `retries`.
 
+An id or a namespace that is empty, or that has a `.` or `..` path segment, causes a `TypeError`, and the client sends no request. All other characters are permitted, for example `slack/C1/99` as a session id (this one needs a server later than 0.5.2).
+
 | Method | Route | Returns |
 |---|---|---|
 | `add(content, opts?)` | `POST /v1/ns/{ns}/events` | `string[]` (ids) |
