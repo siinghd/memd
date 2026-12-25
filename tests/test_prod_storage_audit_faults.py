@@ -119,6 +119,174 @@ def test_a_failed_append_of_the_plain_log_does_not_move_its_chain(tmp_path):
     assert log.verify() and _targets(log) == ["t0", "t1"]
 
 
+@pytest.mark.parametrize("encrypted", [False, True])
+@pytest.mark.parametrize("lands", ["none", "all"])
+def test_a_failed_append_of_the_plain_log_to_an_object_store_keeps_the_chain(tmp_path, lands, encrypted):
+    """Nobody knows whether it landed: the next append writes it first."""
+    store = FailingObjects(str(tmp_path / "s"))
+    env = LocalKeyEnvelope(str(tmp_path / "k")) if encrypted else None
+    log = AuditLog(store, KEY, env)
+    log.append("a", "add", "t0")
+    store.left, store.lands = 2, lands
+    with pytest.raises(OSError):
+        log.append("a", "add", "t1")
+    assert AuditLog(store, KEY, env).verify()         # (the process ended here)
+    with pytest.raises(OSError):
+        log.append("a", "add", "never tried")         # the write of t1 fails again
+    log.append("a", "add", "t2")
+    assert log.verify() and _targets(log) == ["t0", "t1", "t2"]
+    again = AuditLog(store, KEY, env)
+    again.append("a", "add", "t3")
+    assert again.verify() and _targets(again) == ["t0", "t1", "t2", "t3"]
+
+
+def test_the_synchronous_mode_is_synchronous_again_once_the_store_works(tmp_path, monkeypatch):
+    monkeypatch.setattr(BufferedAuditLog, "MAX_KEPT", 10)
+    store = Failing(str(tmp_path / "s"))
+    log = BufferedAuditLog(store, KEY, flush_every=1)
+    store.left = 10 ** 9
+    for i in range(12):
+        log.append("a", "add", f"t{i}")
+    store.left = 0
+    log.append("a", "add", "after")
+    # what the store has, not log.read(): that flushes first
+    assert [e["target"] for e in read_verified(store, KEY).entries] == [f"t{i}" for i in range(10)] + ["after"]
+
+
+@pytest.mark.parametrize("cls,lands", [(Failing, "none"), (Failing, "half"), (FailingObjects, "all")])
+def test_a_long_backlog_is_written_in_bounded_parts(tmp_path, caplog, cls, lands):
+    store = cls(str(tmp_path / "s"))
+    offered = []
+    real = store.append
+
+    def append(key, data):
+        offered.append(data.count(b"\n"))
+        return real(key, data)
+
+    store.append = append
+    log = BufferedAuditLog(store, KEY, flush_every=1)
+    store.left, store.lands = 600, lands
+    want = [f"t{i}" for i in range(600)]
+    for t in want:
+        log.append("a", "add", t)
+    assert max(offered) <= 128, "a broken store is offered the whole backlog for every operation"
+    assert not caplog.records, "nor does the log get a line for every operation"
+
+    # it works for two parts, then fails again, and the process ends there
+    calls = {"n": 0}
+
+    def flaky(key, data):
+        calls["n"] += 1
+        if calls["n"] > 2:
+            store.left = 1
+        return append(key, data)
+
+    store.append = flaky
+    log.flush()
+    store.append, store.left = append, 0
+    again = BufferedAuditLog(store, KEY, flush_every=1)
+    assert again.verify()
+    got = _targets(again)
+    assert got == want[:len(got)] and len(got) >= 256
+    del again
+
+    log.append("a", "add", "after")
+    assert not log._buffer and max(offered) <= 128
+    again = BufferedAuditLog(store, KEY, flush_every=1)
+    again.append("a", "add", "last")
+    assert again.verify() and _targets(again) == want + ["after", "last"]
+
+
+def test_a_backlog_goes_into_one_segment_when_the_ledger_rotates(tmp_path):
+    """Its entries say how much of the ledger they were sealed behind was
+    durable, which is not true of the file that a rotation starts."""
+    store = Failing(str(tmp_path / "s"))
+    log = BufferedAuditLog(store, KEY, flush_every=1)
+    log.rotate_bytes = 2000
+    store.left = 300
+    for i in range(301):
+        log.append("a", "add", f"t{i}")
+    assert log._segments == 1 and store.size(KEY) == 0
+    log.append("a", "add", "after")
+    assert log.verify() and _targets(log) == [f"t{i}" for i in range(301)] + ["after"]
+
+
+def _break_ledgers(monkeypatch) -> dict:
+    real, broken = LocalObjectStore.append, {"on": False}
+
+    def append(self, key, data):
+        if broken["on"] and key.endswith("/audit"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, key, data)
+
+    monkeypatch.setattr(LocalObjectStore, "append", append)
+    return broken
+
+
+def _adds(m, ns) -> list[str]:
+    return [e["target"] for e in m._audit_for(ns).read() if e["action"] == "add"]
+
+
+def test_a_ledger_that_cannot_be_written_is_not_put_away(tmp_path, monkeypatch):
+    m = Memory(str(tmp_path / "d"), config={"embedder": "hash", "audit_flush_every": 1, "audit_max_open": 2})
+    try:
+        broken = _break_ledgers(monkeypatch)
+        broken["on"] = True
+        before = _dropped()
+        ids = {f"t{i}": m.add("a note", namespace=f"t{i}") for i in range(1, 5)}
+        broken["on"] = False
+        for ns, want in ids.items():
+            assert _adds(m, ns) == want
+            assert m._audit_for(ns).verify()
+        assert _dropped() == before
+        m.add("a note", namespace="t5")
+        assert len(m._audits) <= 2, "they go once they are written"
+    finally:
+        m.close()
+
+
+def test_ledgers_that_cannot_be_written_have_a_limit_and_their_loss_is_counted(tmp_path, monkeypatch):
+    m = Memory(str(tmp_path / "d"), config={"embedder": "hash", "audit_flush_every": 1, "audit_max_open": 2})
+    try:
+        monkeypatch.setattr(Memory, "AUDIT_KEPT_OPEN", 3, raising=False)
+        broken = _break_ledgers(monkeypatch)
+        broken["on"] = True
+        before = _dropped()
+        for i in range(10):
+            m._audit_for(f"x{i}").append("a", "add", f"e{i}")
+        assert len(m._audits) == 5
+        kept = sum(len(log._buffer) for log in m._audits.values())
+        assert kept + _dropped() - before == 10
+    finally:
+        m.close()
+
+
+@pytest.mark.parametrize("how", ["evicted", "lost", "closed"])
+def test_what_a_closing_namespace_cannot_write_is_counted(tmp_path, monkeypatch, how):
+    m = Memory(str(tmp_path / "d"), config={"embedder": "hash", "audit_flush_every": 1})
+    try:
+        broken = _break_ledgers(monkeypatch)
+        broken["on"] = True
+        before = _dropped()
+        log = m._audit_for("t1")
+        for i in range(3):
+            log.append("a", "add", f"e{i}")
+        if how == "closed":
+            m.close()
+        else:
+            m._namespace_closing("t1", lost=how == "lost")
+        assert _dropped() - before == 3
+        broken["on"] = False
+        if how == "evicted":
+            log.append("a", "add", "late")      # by a call that still had the ledger
+            assert _dropped() - before == 4
+            m._audit_for("t1").append("a", "add", "new")
+            assert _adds(m, "t1") == ["new"] and m._audit_for("t1").verify()
+    finally:
+        broken["on"] = False
+        m.close()
+
+
 def test_a_disk_that_was_full_for_a_moment_does_not_break_the_ledger(tmp_path, monkeypatch):
     m = Memory(str(tmp_path / "d"), config={"embedder": "hash", "audit_flush_every": 1})
     try:

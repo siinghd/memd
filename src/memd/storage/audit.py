@@ -105,10 +105,13 @@ class AuditLog:
     # where a torn tail (or what a failed append left) starts, until _repair
     # cuts it off
     _cut: int | None = None
+    _cut_own = False    # it is what an append of this object left
     # the size up to which the live ledger is fsynced, stamped in each entry
     # ("synced"): proof that what is before it was durable (see _torn_at).
     # None on an object store, where an append is whole or absent
     _synced: int | None = None
+    # the entry of an append to an object store that failed, and maybe landed
+    _unsure: bytes | None = None
 
     def __init__(self, store, key: str, envelope=None, rotate_bytes: int | None = None):
         self.store = store
@@ -485,29 +488,33 @@ class AuditLog:
         if self._cut is not None:
             if self.store.size(self.key) > self._cut:
                 self.store.truncate(self.key, self._cut)
-                _log.warning("memd: cut the entries of an interrupted write off the end of the audit "
-                             "ledger %s", self.key)
-            self._cut = None
+                if not self._cut_own:   # (that failure is reported already, maybe for every operation)
+                    _log.warning("memd: cut the entries of an interrupted write off the end of the audit "
+                                 "ledger %s", self.key)
+            self._cut, self._cut_own = None, False
 
-    def _write(self, blob: bytes) -> None:
+    def _write(self, blob: bytes, last: bool = True) -> None:
         """Append sealed entries. If this raises, none of them counts as
         written, and the same bytes can be written again: what a local file
         kept of them is cut off first. An object store has them whole or not
         at all, and does not always know which; read() leaves out an entry
-        that is there twice."""
+        that is there twice. Not the `last`: more sealed entries wait. Then
+        the sidecar would name a tail that is not there yet, and a rotation
+        would part them from the file that they say is durable ("synced")."""
         self._repair()
         start = self.store.size(self.key) if self._is_file() else None
         try:
             size = self.store.append(self.key, blob)
         except BaseException:
-            self._cut = start
+            self._cut, self._cut_own = start, start is not None
             raise
         # append() returns the new size, so neither the checkpoint nor the
         # rotate check needs to re-measure it: two extra round trips per
         # flush on a remote store, for a number we were already handed.
         self._note_synced(size)
-        self._checkpoint(size)
-        self._maybe_rotate(size)
+        if last:
+            self._checkpoint(size)
+            self._maybe_rotate(size)
 
     @staticmethod
     def _last_hash(data: bytes) -> str:
@@ -520,12 +527,23 @@ class AuditLog:
             return "0" * 64
 
     def append(self, actor: str, action: str, target: str, detail: dict | None = None) -> None:
+        """If this raises, a local ledger does not have the entry. On an
+        object store it may be there all the same (a timeout after the PUT),
+        and a PUT can even land later. So the next append writes it again
+        first, and the chain is whole in every case."""
         with self._lock:
+            if self._unsure is not None:
+                self._write(self._unsure)
+                self._unsure = None
             tail = self._tail_hash
+            blob = self._seal(actor, action, target, detail)
             try:
-                self._write(self._seal(actor, action, target, detail))
+                self._write(blob)
             except BaseException:
-                self._tail_hash = tail   # the next entry chains to what is there
+                if self._is_file():
+                    self._tail_hash = tail   # the next entry chains to what is there
+                else:
+                    self._unsure = blob
                 raise
 
     def read(self) -> list[dict]:
@@ -600,24 +618,32 @@ class BufferedAuditLog(AuditLog):
     the chain. While the store stays broken, at most MAX_KEPT entries wait.
     Then the NEWEST are dropped (memd_audit_entries_dropped_total), before
     they are sealed: dropping one that is in the chain already would break it.
+    Entries that still wait when the ledger is put away (its namespace closes,
+    memd closes) are lost, and counted there too: see discard().
     """
 
     MAX_KEPT = 4096
+    # Waiting entries go to the store in parts of this many (or flush_every):
+    # a store that stays broken is not offered all of them at every attempt.
+    # An attempt starts at the oldest that waits and never offers fewer than
+    # the last one did, so a part that landed all the same is covered.
+    WRITE_AT_ONCE = 128
 
     def __init__(self, store, key: str, envelope=None, flush_every: int = 32):
         super().__init__(store, key, envelope)
         self.flush_every = flush_every
         self._lock = threading.RLock()  # append() nests flush()
         self._buffer: list[bytes] = []
-        self._since = 0
+        self._since = 0      # entries since the last attempt to flush
+        self._discarded = False
 
     def append(self, actor: str, action: str, target: str, detail: dict | None = None) -> None:
         with self._lock:
-            self._since += 1
-            if self._full() and self._since >= self.flush_every:
+            if self._full() and self._since + 1 >= self.flush_every:
                 self.flush()
-            if self._full():
-                METRICS.inc("memd_audit_entries_dropped_total")
+            self._since += 1     # (after that flush: this entry is not in it)
+            if self._full() or self._discarded:
+                METRICS.inc("memd_audit_entries_dropped_total", ns=self._ns())
                 return
             self._buffer.append(self._seal(actor, action, target, detail))
             if self._since >= self.flush_every:
@@ -631,14 +657,32 @@ class BufferedAuditLog(AuditLog):
             if not self._buffer:
                 return
             self._since = 0
+            part = max(self.WRITE_AT_ONCE, self.flush_every)
             try:
-                self._write(b"".join(self._buffer))
+                while self._buffer:
+                    self._write(b"".join(self._buffer[:part]), last=len(self._buffer) <= part)
+                    del self._buffer[:part]
             except OSError:
                 # availability over tail-durability in embedded mode
                 # (documented trade-off): the caller's operation goes on
                 METRICS.inc("memd_audit_flush_failures_total")
-            else:
-                self._buffer.clear()
+
+    def waiting(self) -> int:
+        """How many entries are not in the store yet."""
+        return len(self._buffer)
+
+    def discard(self) -> None:
+        """This object is put away, after its last flush(). What that could
+        not write is lost, and counted. A caller that still has this object
+        appends nothing more: its entry would chain to a lost one."""
+        with self._lock:
+            if not self._buffer:
+                return
+            METRICS.inc("memd_audit_entries_dropped_total", len(self._buffer), ns=self._ns())
+            _log.warning("memd: %d audit entries of %s are lost: the store did not take them",
+                         len(self._buffer), self.key)
+            self._buffer.clear()
+            self._discarded = True
 
     def _read_tagged(self) -> tuple[list[dict], int | None]:
         # flush first so buffered entries are included in the parsed result

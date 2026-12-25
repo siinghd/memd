@@ -1640,6 +1640,8 @@ class Memory:
 
     # ------------------------------------------------------------------ reads
 
+    AUDIT_KEPT_OPEN = 64
+
     def _audit_for(self, ns_name: str) -> BufferedAuditLog:
         """The audit ledger belonging to `ns_name`.
 
@@ -1654,7 +1656,9 @@ class Memory:
         misfiling: facade default silently standing in for the real target.
 
         O(1) amortized; bounded by `audit_max_open` open ledgers (LRU, the
-        facade default is pinned).
+        facade default is pinned). A ledger whose entries the store does not
+        take stays open - they would be lost with it - up to AUDIT_KEPT_OPEN
+        ledgers more.
         """
         if self.read_only:
             return _NullAuditLog()   # a replica writes no object - the ledger is the writer's
@@ -1672,14 +1676,20 @@ class Memory:
             self._audits[ns_name] = log
             while len(self._audits) > self._audit_max_open:
                 victim_name = next(
-                    (k for k in self._audits if k != self.namespace_name), None)
+                    (k for k in self._audits if k not in (self.namespace_name, ns_name)), None)
                 if victim_name is None:
                     break
-                victim = self._audits.pop(victim_name)
+                victim = self._audits[victim_name]
                 try:
                     victim.flush()  # never drop a tenant's entries on eviction
                 except Exception:
                     METRICS.inc("memd_audit_flush_failures_total", ns=victim_name)
+                if victim.waiting() and len(self._audits) <= self._audit_max_open + self.AUDIT_KEPT_OPEN:
+                    # one try for each ledger that opens; the next one tries another
+                    self._audits.move_to_end(victim_name)
+                    break
+                victim.discard()
+                del self._audits[victim_name]
             return log
 
     def _namespace_closing(self, ns_name: str, lost: bool) -> None:
@@ -1698,10 +1708,9 @@ class Memory:
                 log.flush()
             except Exception:
                 METRICS.inc("memd_audit_flush_failures_total", ns=ns_name)
-        elif log is not None:
-            METRICS.inc("memd_audit_entries_dropped_total",
-                        help="buffered audit entries of a namespace lost to another writer",
-                        ns=ns_name)
+            log.discard()
+        elif log is not None and log.waiting():
+            METRICS.inc("memd_audit_entries_dropped_total", log.waiting(), ns=ns_name)
         self._bump_epoch(ns_name)
 
     def _audit_engine_event(self, ns_name: str, action: str, target: str, detail: dict) -> None:
@@ -1720,6 +1729,12 @@ class Memory:
                 lg.flush()
             except Exception:
                 METRICS.inc("memd_audit_flush_failures_total")
+
+    def _discard_waiting_audits(self) -> None:
+        with self._audit_lock:
+            logs = list(self._audits.values())
+        for lg in logs:
+            lg.discard()
 
     def _audit_target_for_query(self, query: str) -> str:
         if self._audit_query_text:
@@ -3363,6 +3378,7 @@ class Memory:
             # a clean close collects what a crash orphaned (segment_gc /
             # snapshot_gc entries): make those entries durable too
             ("collected audit", self._flush_all_audits),
+            ("lost audit", self._discard_waiting_audits),   # what no flush could write
         ]
         error: Exception | None = None
         for name, step in steps:
