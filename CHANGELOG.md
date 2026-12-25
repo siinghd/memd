@@ -6,6 +6,10 @@ wrong and how it showed. It also gives the numbers before and after, when they e
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-25
+
+The TypeScript SDK is 0.3.0.
+
 This release corrects data loss, security and correctness defects. The data
 loss and the open failures also occur in 0.5.2, so we recommend that you
 upgrade.
@@ -747,8 +751,8 @@ New entries for [Unreleased]:
   wheel and the sdist and the container health check on another port and
   host.
 - **The documentation is closer to ASD-STE100.** We split long sentences
-  and made most passive sentences active. The STE checker reports 101
-  findings, against 403 before.
+  and made most passive sentences active. The STE checker reported 403
+  findings before this work.
 
 ## [0.5.2] - 2026-10-09
 
