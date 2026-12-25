@@ -67,6 +67,12 @@ class Extraction(list):
 REPLY_FAILURES = frozenset({"malformed", "empty", "truncated", "oversize"})
 
 
+# what a key part is not made of; a vowel sign is part of its letter: "दिन"
+# (day) and "दान" (donation) were both "द_न", so one superseded the other
+_NOT_KEY = re.compile(rf"[^\w.{textnorm.MARKS}-]+")
+_NOT_SLUG = re.compile(rf"(?:_|[^\w{textnorm.MARKS}])+")
+
+
 class ExtractionError(Exception):
     """A provider reply with no usable facts; `reason` is a metric label."""
 
@@ -76,28 +82,28 @@ class ExtractionError(Exception):
 
 
 def normalize_entity_key(key: str) -> str:
-    """A cluster key: folded (NFKC, casefold), letters (of any script),
-    digits, ".", "_" and "-" kept, every other run of characters one "_".
-    All-ASCII keys come out exactly as before ("User.Employer" ->
+    """A cluster key: folded (NFKC, casefold), letters (of any script, with
+    their combining marks), digits, ".", "_" and "-" kept, every other run
+    of characters one "_". All-ASCII keys come out exactly as before ("User.Employer" ->
     "user.employer"). Non-ASCII letters used to become "_" and be stripped,
     so two different CJK keys ("用户.城市", "用户.名字") were both "." and a
     new fact on one superseded the other. A key with no letter or digit is
     "": the callers drop it, so it is in no cluster."""
     k = textnorm.fold(key.strip())
-    k = re.sub(r"[^\w.-]+", "_", k)
+    k = _NOT_KEY.sub("_", k)
     k = re.sub(r"_+", "_", k).strip("_")
-    k = k[:120]
+    k = textnorm.cut(k, 120)
     return k if any(ch.isalnum() for ch in k) else ""
 
 
 def slug(s: str, max_len: int = 40) -> str:
-    """`s` folded (NFKC, casefold) as a key part: letters and digits of any
-    script, every other run of characters one "_". All-ASCII text gives what
-    it always gave ("Vim/Neovim!!" -> "vim_neovim"). It kept only [a-z0-9],
+    """`s` folded (NFKC, casefold) as a key part: letters (with their
+    combining marks) and digits of any script, every other run of characters
+    one "_". All-ASCII text gives what it always gave ("Vim/Neovim!!" -> "vim_neovim"). It kept only [a-z0-9],
     so "I prefer чай" and "I prefer 寿司" both had the key user.pref. and
     superseded each other."""
-    s = re.sub(r"[\W_]+", "_", textnorm.fold(s.strip())).strip("_")
-    return s[:max_len]
+    s = _NOT_SLUG.sub("_", textnorm.fold(s.strip())).strip("_")
+    return textnorm.cut(s, max_len)
 
 
 class Extractor(ABC):

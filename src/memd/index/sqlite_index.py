@@ -37,8 +37,9 @@ from memd.core.schema import MemoryRecord, Scope, Source, now_ms
 from memd.metrics import METRICS
 
 # entity segments are dot-parts of normalize_entity_key output: folded
-# letters and digits, _ and - (all-ASCII text: [a-z0-9_-]+)
-_SEG_CHARS = re.compile(r"[^\w-]")
+# letters (with their combining marks) and digits, _ and - (all-ASCII text:
+# [a-z0-9_-]+)
+_SEG_CHARS = re.compile(rf"[^\w{textnorm.MARKS}-]")
 
 _log = logging.getLogger(__name__)
 
@@ -64,7 +65,10 @@ def _hard_deleted_keep_max(default: int) -> int:
 
 # 3: records.folded and the fts column over it (folded terms and CJK
 # bigrams, see _FTS_SCHEMA)
-SCHEMA_VERSION = 3
+# 4: the folded terms changed: a word keeps its combining marks (v3 cut
+# दिल्ली into द and ल), and the column holds each word that ASCII punctuation
+# joins to a folded one
+SCHEMA_VERSION = 4
 
 # Vectors are stored as float16. A 384-dim float32 vector costs 1536 bytes on
 # disk (2053 B/record measured, including row + index overhead) and was the
@@ -416,8 +420,8 @@ class NamespaceIndex:
 
     def _rebuild_fts(self) -> None:
         """v1 -> v2: the fts table changed shape (content-duplicating ->
-        external-content); v2 -> v3: it gained the folded column. It is
-        derived data, so rebuild rather than migrate: drop it, fill
+        external-content); v2 -> v3: it gained the folded column; v3 -> v4:
+        the terms in that column changed. It is derived data, so rebuild rather than migrate: drop it, fill
         records.folded, and repopulate fts from `records` in one statement.
         All in ONE write transaction, and the version is read again under
         the lock: three processes that opened one v2 file at once each ran
@@ -2476,6 +2480,19 @@ _FTS_STOPWORDS = frozenset(
 MAX_FOLDED_TERMS = 64
 
 
+_CONTRACTION = re.compile(r"[^\W\d_]+['’](?:t|m|re|ve|ll|d)", re.I)
+
+
+def _is_filler(tok: str, part: str) -> bool:
+    """Whether `part`, the term of the punctuated token `tok`, says no more
+    than a stopword: a contraction (don't, we'll) or stopwords joined by
+    punctuation (and/or). A hyphen joins a real compound (in-between)."""
+    if tok.isalnum() or "-" not in part or part in tok.lower():
+        return False
+    return (_CONTRACTION.fullmatch(tok.strip(".,;:!?()[]{}'’")) is not None
+            or all(w in _FTS_STOPWORDS for w in part.split("-")))
+
+
 def _fts_escape(query: str) -> str:
     """Quoted-term FTS5 expression. Recall strategy lives in search_bm25:
     this only produces clean terms (stopwords dropped, hostile chars stripped).
@@ -2488,26 +2505,33 @@ def _fts_escape(query: str) -> str:
     東京、大阪 never makes the bigram 京大. Folding comes before the cleaning
     below, so a full-width ＂ that NFKC makes a quote is stripped too, and
     a bigram holds only CJK letters: nothing can reach FTS5 as syntax.
-    Every other token (all ASCII text) is cleaned as before."""
+    Every other token (all ASCII text) is lowercased.
+
+    A token with punctuation inside it is one phrase (textnorm.phrase_term):
+    token.py is "token-py". Its parts are not terms of their own: search_bm25
+    ORs the terms and find_ids takes each hit as evidence for a delete, so
+    `example` and `com` would make forget("jane@example.com") delete every
+    address of that domain. A contraction (don't) or a list of stopwords
+    (and/or) is as common as a stopword: it is a term only when it is the
+    whole query."""
     words = []
     folded = []  # the distinct terms that came from a folded token
     seen: set[str] = set()
-    for tok in query.replace('"', " ").split():
+    toks = query.replace('"', " ").split()
+    for tok in toks:
         fold = textnorm.needs_fold(tok)
-        parts = textnorm.split(textnorm.fold(tok)) if fold else (tok,)
+        # a folded term is not lowercased again: lower() would undo casefold
+        # where they differ (Cherokee casefolds to its capitals)
+        parts = textnorm.query_terms(tok) if fold else [textnorm.phrase_term(tok.lower())]
         for part in parts:
+            if not part or part in _FTS_STOPWORDS or part in seen:
+                continue
+            if len(toks) > 1 and _is_filler(tok, part):
+                continue
+            seen.add(part)
+            words.append(part)
             if fold:
-                # already folded: lower() again would undo casefold where they
-                # differ (Cherokee casefolds to its capitals)
-                if not textnorm.is_cjk_term(part):
-                    part = "".join(ch for ch in part if ch.isalnum() or ch in "_-")
-            else:
-                part = "".join(ch for ch in part.lower() if ch.isalnum() or ch in "_-")
-            if part and part not in _FTS_STOPWORDS and part not in seen:
-                seen.add(part)
-                words.append(part)
-                if fold:
-                    folded.append(part)
+                folded.append(part)
     if len(folded) > MAX_FOLDED_TERMS:
         # a CJK query of N characters is N-1 bigrams: 50,000 characters were
         # 50,000 OR terms (26 s on FTS5). Keep MAX_FOLDED_TERMS of them, spread

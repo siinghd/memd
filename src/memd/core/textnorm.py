@@ -28,15 +28,24 @@ ASCII text, and a token whose only non-ASCII characters are punctuation
 such as ’ “ ” — - passes through unchanged: its terms (and so its
 ranking) are exactly what they were.
 
+Combining marks. A vowel sign, a virama or a tone mark that NFKC cannot
+compose (दिल्ली, เสื้อ, مُحَمَّد) is part of its word, on both backends and in
+dedup and entity keys. `\\w` excludes these marks, and a word cut at each
+mark is a set of single letters: a one-word forget() then deleted every
+record that shared one of them. MARKS is the one list of them.
+
 Known limits: a one-character query matches only a one-character run (猫
-in "猫、犬"), not a character inside a longer run (猫 in "猫が好き"). A
-combining mark that NFKC cannot compose (the dot of İ after casefold, an
-Indic vowel sign) separates a word, on both backends alike.
+in "猫、犬"), not a character inside a longer run (猫 in "猫が好き"). Thai,
+Lao, Khmer and Burmese put no spaces between words and get no bigrams: an
+unspaced run is one term, which only that exact run finds.
 """
 from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterator
+from dataclasses import dataclass
+from itertools import islice
 
 # CJK letters: the characters that form runs (and so bigrams). Each one is a
 # letter or a number in Unicode (str.isalnum), so tantivy's tokenizer keeps it
@@ -77,23 +86,77 @@ _ANY = re.compile(f"[{_LETTERS}{_PUNCT}]")
 _RUN = re.compile(f"[{_LETTERS}]+")
 # a CJK run (group 1) or one CJK separator
 _SEG = re.compile(f"([{_LETTERS}]+)|[{_PUNCT}]")
-# combining marks: in decomposed (NFD) text "café" is "cafe" and U+0301,
-# which NFKC composes again
-_MARKS = "\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f\u3099\u309a"
+# the kana voiced sound marks: NFKC composes them with their kana, and one
+# that it cannot compose is no letter (a separator, as in a CJK run)
+_VOICED = "\u3099\u309a"
+# characters inside a word that only choose a glyph: the grapheme joiner,
+# variation selectors, and the zero width joiner (Sinhala ශ්‍රී). fold() drops
+# them: a word is the same word with and without them
+_GLYPH = "\u034f\u180b-\u180d\u180f\u200d\ufe00-\ufe0f\U000e0100-\U000e01ef"
+
+
+def _mark_ranges() -> list[tuple[int, int]]:
+    """The combining marks (categories Mn and Mc) that are part of a word,
+    as code point ranges: not the CJK separators above, not _GLYPH.
+    Read from unicodedata, so the list is that of this Python's Unicode, as
+    \\w is. The blocks of Han and Hangul syllables hold no mark: skipping
+    them keeps the import cost at a few ms."""
+    other = re.compile(f"[{_PUNCT}{_VOICED}{_GLYPH}]")
+    out: list[tuple[int, int]] = []
+    for lo, hi in ((0x300, 0x3400), (0xa000, 0xac00), (0xfb00, 0x1f000)):
+        for cp in range(lo, hi):
+            if unicodedata.category(chr(cp)) in ("Mn", "Mc") and not other.match(chr(cp)):
+                if out and out[-1][1] == cp - 1:
+                    out[-1] = (out[-1][0], cp)
+                else:
+                    out.append((cp, cp))
+    return out
+
+
+MARK_RANGES = _mark_ranges()
+# the marks of words, for a character class: [\w{MARKS}] is a letter, a
+# digit, _ or a mark
+MARKS = "".join(chr(a) if a == b else f"{chr(a)}-{chr(b)}" for a, b in MARK_RANGES)
+_MARK = re.compile(f"[{MARKS}]")
+_ALNUM = re.compile(r"[^\W_]")
 # a token that is folded and segmented: one with CJK punctuation, a combining
-# mark, or a non-ASCII letter or digit (\w that is not ASCII)
-_NEEDS_FOLD = re.compile(rf"[{_PUNCT}{_MARKS}]|(?![\x00-\x7f])\w")
+# mark (an enclosing one too: it separates), or a non-ASCII letter or digit
+# (\w that is not ASCII)
+_NEEDS_FOLD = re.compile(rf"[{_PUNCT}{_VOICED}{MARKS}\u20d0-\u20ff]|(?![\x00-\x7f])\w")
+# Runs of combining marks. NFKC sorts each run by combining class in
+# quadratic time, with the GIL held (60,000 marks: 4 s), so fold() keeps the
+# first MAX_MARKS of a run, the limit of Unicode's Stream-Safe Text Format;
+# no language comes near it. _MARK_RUN only finds where to look: a mark is
+# never \w, but the halfwidth voiced marks are. A character decomposes to at
+# most 3 marks, so a run of fewer than 10 characters is below the limit.
+MAX_MARKS = 30
+_MARK_RUN = re.compile("(?:[^\\w\x00-\x7f]|[\uff9e\uff9f]){10,}")
+_DROP_GLYPH = re.compile(f"[{_GLYPH}]")
+# A zero width non-joiner after a mark (a virama: क्‌ष) is inside a word. After
+# a letter it is a separator: Persian writes affixes with it (کتاب‌ها), and
+# "کتاب" must find that word (Lucene's Persian filter reads it as a space).
+_DROP_ZWNJ = re.compile(f"(?<=[{MARKS}])\u200c+")
 # a word of any script, for the hash embedder and dedup: letters and digits,
-# not _ and not a CJK letter (a CJK run gives its bigrams instead)
-_WORDS = re.compile(rf"(?:(?![{_LETTERS}])[^\W_])+")
+# not _ and not a CJK letter (a CJK run gives its bigrams instead), each
+# with its combining marks
+_WORDS = re.compile(rf"(?:(?![{_LETTERS}])[^\W_][{MARKS}]*)+")
 _ASCII_WORDS = re.compile(r"[a-z0-9]+")
-# what splits the text between CJK runs: anything but a letter, digit, _ or -
-_NONWORD = re.compile(r"[^\w-]+")
+# what splits the text between CJK runs: anything but a letter (with its
+# marks), digit, _ or -
+_NONWORD = re.compile(rf"[^\w{MARKS}-]+")
 # a compound of FTS5 `ascii` tokens: the tokenizer splits on every ASCII
 # character but [0-9A-Za-z] (every non-ASCII character is a token character
-# to it), and a query term such as "covid-19" is a phrase of the tokens that
-# - or _ joins, so a compound keeps those joins: "COVID-19疫情" is one
-_COMPOUND = re.compile(r"[0-9A-Za-z\x80-\U0010ffff]+(?:[-_]+[0-9A-Za-z\x80-\U0010ffff]+)*")
+# to it), and a query token such as "covid-19" or "иван@пример.рф" is a
+# phrase of the tokens that ASCII punctuation joins (phrase_term), so a
+# compound keeps those joins: "COVID-19疫情" is one. A quote is no join: the
+# query side splits at it.
+_COMPOUND = re.compile(r"[0-9A-Za-z\x80-\U0010ffff]+"
+                       r"(?:[!#-/:-@\[-`{-~]+[0-9A-Za-z\x80-\U0010ffff]+)*")
+# Stands in records.folded for the words that only the content column holds,
+# between two compounds: without it "Иван" and "Петров" from two ends of a
+# record were neighbours there, and the phrase "иван-петров" matched. It is
+# one FTS5 token, and never a query term (it is no letter).
+_GAP = "\u00a6"
 # the folded terms of a record are at most this many times its UTF-8 size:
 # NFKC can expand a character up to 18 times ("ﷺ"), CJK bigrams take ~2.3
 FOLD_BUDGET = 4
@@ -102,6 +165,16 @@ _ATOKEN = re.compile(r"[0-9A-Za-z\x80-\U0010ffff]+")
 # a code point that UTF-8 cannot hold: half of a UTF-16 surrogate pair
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+# full-width sentence punctuation ！（），：；？［］｛｝: it separates, although NFKC
+# makes it ASCII punctuation, which joins (phrase_term). ＠ ． ／ and the rest
+# join: a full-width email is one phrase
+_WIDE_STOPS = str.maketrans({c: " " for c in "！（），：；？［］｛｝"})
+# FTS5 reads the posting list of each word of a phrase: "a.a.a..." of 10,000
+# characters took 2.3 s on 300 records. A record with the first 64 words of a
+# token in order has that token.
+MAX_PHRASE_WORDS = 64
+_PHRASE_WORD = re.compile(r"[^-_]+")
+_POSSESSIVE = re.compile(r"['’]s$")
 
 
 def lone_surrogate(s: str) -> int:
@@ -136,10 +209,65 @@ def require_unicode(value, field: str) -> None:
 def fold(text: str) -> str:
     """NFKC and casefold: Ｇｏｏｇｌｅ -> google, ｶﾀｶﾅ -> カタカナ, Москва ->
     москва, Straße -> strasse. NFKC again after casefold, so the result is
-    stable (fold(fold(x)) == fold(x)). ASCII text is only lowercased."""
+    stable (fold(fold(x)) == fold(x)). ASCII text is only lowercased.
+    Characters that only choose a glyph are dropped (_GLYPH), and a run of
+    combining marks is cut at MAX_MARKS, so the cost is linear."""
     if text.isascii():
         return text.lower()
-    return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
+    text = _cap_marks(_DROP_GLYPH.sub("", text))
+    text = unicodedata.normalize("NFKC", text).casefold()
+    if "\u200c" in text:
+        text = _cap_marks(_DROP_ZWNJ.sub("", text))  # two runs can be one now
+    return unicodedata.normalize("NFKC", text)
+
+
+def _cap_marks(text: str) -> str:
+    """`text` with at most MAX_MARKS combining marks in a run, in one pass.
+    A mark is a character with a non-zero combining class, counted in the
+    decomposed form: a precomposed letter brings its own marks, and some
+    characters of class 0 (U+0F73, the halfwidth ﾞ) decompose to marks."""
+    if _MARK_RUN.search(text) is None:
+        return text
+    out: list[str] = []
+    pos = 0
+    counts: dict[str, tuple[bool, int]] = {}  # char -> (has a base, marks at its end)
+
+    def count(ch: str) -> tuple[bool, int]:
+        got = counts.get(ch)
+        if got is None:
+            d = unicodedata.normalize("NFKD", ch)
+            n = len(d)
+            while n and unicodedata.combining(d[n - 1]):
+                n -= 1
+            got = counts[ch] = (n > 0, len(d) - n)
+        return got
+
+    for m in _MARK_RUN.finditer(text):
+        out.append(text[pos:m.start()])
+        run = count(text[m.start() - 1])[1] if m.start() else 0
+        for ch in m.group():
+            base, marks = count(ch)
+            if base:
+                run = marks
+            elif run + marks > MAX_MARKS:
+                continue
+            else:
+                run += marks
+            out.append(ch)
+        pos = m.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def cut(text: str, n: int) -> str:
+    """The first `n` characters of `text`, but never a letter without its
+    marks (दि cut to द is another word): that letter goes too."""
+    if len(text) <= n or _MARK.match(text[n]) is None:
+        return text[:n]
+    i = n
+    while i > 0 and _MARK.match(text[i]):
+        i -= 1
+    return text[:i] or text[:n]
 
 
 def needs_fold(token: str) -> bool:
@@ -151,7 +279,7 @@ def needs_fold(token: str) -> bool:
 
 def words(text: str) -> list[str]:
     """The words of `text` (fold it first), in every script: Москва, αθήνα,
-    القاهرة, דוד, दिल्ली (a combining mark NFKC cannot compose splits a word).
+    القاهرة, דוד, दिल्ली (a combining mark belongs to the letter before it).
     All-ASCII text gives exactly the [a-z0-9]+ words it always gave."""
     return _ASCII_WORDS.findall(text) if text.isascii() else _WORDS.findall(text)
 
@@ -184,20 +312,64 @@ def cjk_terms(text: str) -> list[str]:
     return out
 
 
-def split(text: str) -> list[str]:
-    """`text` as terms: each CJK run as its bigrams, the text between runs
-    split on whatever is not a letter, digit, _ or - (kept as is). CJK
-    punctuation separates and is dropped. Callers fold first."""
-    out: list[str] = []
+def segments(text: str) -> Iterator[tuple[bool, str]]:
+    """`text` cut into its CJK runs (True, run) and the text between them
+    (False, text). CJK punctuation separates and is dropped."""
     pos = 0
     for m in _SEG.finditer(text):
         if m.start() > pos:
-            out += [w for w in _NONWORD.split(text[pos:m.start()]) if w.strip("-_")]
+            yield False, text[pos:m.start()]
         if m.group(1):
-            out += bigrams(m.group(1))
+            yield True, m.group(1)
         pos = m.end()
     if pos < len(text):
-        out += [w for w in _NONWORD.split(text[pos:]) if w.strip("-_")]
+        yield False, text[pos:]
+
+
+def split(text: str) -> list[str]:
+    """`text` as terms: each CJK run as its bigrams, the text between runs
+    split on whatever is not a letter (with its marks), digit, _ or - (kept
+    as is). A piece with no letter or digit is dropped. Callers fold first."""
+    out: list[str] = []
+    for cjk, part in segments(text):
+        out += bigrams(part) if cjk else [w for w in _NONWORD.split(part) if _ALNUM.search(w)]
+    return out
+
+
+def phrase_term(token: str) -> str:
+    """One query token as one term: the punctuation around it stripped, each
+    run of punctuation inside it one "-". Both lexical backends split a
+    record at punctuation and read a quoted term with a "-" as a phrase, so
+    jane.doe@example.com is the phrase `jane doe example com`: the address,
+    not each record that has one of its words. (The punctuation was deleted:
+    "janedoeexamplecom" matched nothing.) A possessive 's is dropped:
+    "Alice's" finds "Alice" as well as "Alice's". The phrase is the first
+    MAX_PHRASE_WORDS words. Lowercase or fold first."""
+    term = "-".join(p for p in _NONWORD.split(_POSSESSIVE.sub("", _strip(token))) if p)
+    if len(term) > 2 * MAX_PHRASE_WORDS:
+        m = next(islice(_PHRASE_WORD.finditer(term), MAX_PHRASE_WORDS, None), None)
+        if m is not None:
+            term = term[:m.start()].rstrip("-_")
+    return term
+
+
+def _strip(token: str) -> str:
+    """`token` without the punctuation around it (- and _ stay)."""
+    n = len(token)
+    a = _NONWORD.match(token)
+    i = a.end() if a else 0
+    while n > i and _NONWORD.match(token[n - 1]):
+        n -= 1
+    return token[i:n]
+
+
+def query_terms(token: str) -> list[str]:
+    """The terms of one query token that needs_fold(): folded, each CJK run
+    as its bigrams, and the text between runs as a phrase_term()."""
+    out: list[str] = []
+    for chunk in fold(token.translate(_WIDE_STOPS)).replace('"', " ").split():
+        for cjk, part in segments(chunk):
+            out += bigrams(part) if cjk else [w for w in (phrase_term(part),) if _ALNUM.search(w)]
     return out
 
 
@@ -214,13 +386,55 @@ def _utf8_len(s: str) -> int:
     return len(s.encode("utf-8", "surrogatepass"))
 
 
-def _pieces(compound: str) -> list[str] | None:
-    """split(fold(compound)) for a compound that needs_fold(), or None: it
-    needs no fold, or its terms are the content column's own term."""
-    if not needs_fold(compound):
-        return None
-    pieces = split(fold(compound))
-    return None if pieces == [compound.translate(_ASCII_LOWER)] else pieces
+def _own_terms(compound: str, pieces: list[str]) -> bool:
+    """Whether `pieces`, the folded terms of `compound`, are just the terms
+    that FTS5's content column holds for it (москва, café.com, 東京, 猫)."""
+    return ([t for p in pieces for t in _ATOKEN.findall(p)]
+            == _ATOKEN.findall(compound.translate(_ASCII_LOWER)))
+
+
+@dataclass(frozen=True)
+class _Folded:
+    """A compound that needs_fold(): its place in the content and its terms."""
+
+    start: int
+    end: int
+    pieces: list[str]   # split(fold(compound))
+    own: bool           # the content column holds the same terms (_own_terms)
+    kept: list[str]     # the pieces within the budget
+    gap: bool           # _GAP stands before it
+
+
+def _folded(content: str) -> Iterator[_Folded]:
+    """The compounds of `content` that need a fold. Both backends read this
+    one list, so the budget cuts the same terms from both."""
+    budget = FOLD_BUDGET * _utf8_len(content)
+    used = 0
+    last = None      # the last kept term
+    skipped = False  # words since then that only the content column holds
+    for m in _COMPOUND.finditer(content):
+        comp = m.group()
+        pieces = split(fold(comp)) if needs_fold(comp) else None
+        if pieces is None:
+            skipped = True
+            continue
+        if _own_terms(comp, pieces):
+            skipped = True
+            yield _Folded(m.start(), m.end(), pieces, True, pieces, False)
+            continue
+        # a CJK term is never part of a phrase: only words need the gap
+        gap = bool(skipped and last and pieces and not is_cjk_term(last) and not is_cjk_term(pieces[0]))
+        if gap and used <= budget:
+            used += _utf8_len(_GAP) + 1
+        kept = []
+        for p in pieces:
+            if used <= budget:
+                used += _utf8_len(p) + 1
+                if used <= budget:
+                    kept.append(p)
+        if kept:
+            last, skipped = kept[-1], False
+        yield _Folded(m.start(), m.end(), pieces, False, kept, gap)
 
 
 def fts_folded(content: str) -> str | None:
@@ -232,25 +446,26 @@ def fts_folded(content: str) -> str | None:
     "東京タワーに行きました。" is one term that no query term matches. For
     each compound (_COMPOUND) that needs_fold(), this column holds
     split(fold(compound)): the folded words and CJK bigrams that the content
-    column misses ("москва", "google で働 働い ..."), and the ASCII parts
-    that - or _ joins to them ("covid-19 疫情 ...": the phrase covid 19 is
-    then in one column). Those ASCII parts are in both columns, so they
-    count twice in bm25 ("covid" in "COVID-19疫情": once in content, once
-    here). A compound whose terms are just the content column's own term
-    (москва, café, 東京, 猫) is not repeated here: it would count twice too.
-    The column is at most FOLD_BUDGET times the size of the content, cut
-    between two terms."""
+    column misses ("москва", "google で働 働い ..."), and the other parts
+    that ASCII punctuation joins to them ("covid-19 疫情 ...": the phrase
+    covid 19 is then in one column, as a phrase cannot cross two). Those
+    parts are in both columns, so they count twice in bm25 ("covid" in
+    "COVID-19疫情": once in content, once here). A compound whose terms are
+    just the content column's own terms (_own_terms) is not repeated here:
+    it would count twice too. _GAP stands between two compounds that words
+    of the content column separate. The column is at most FOLD_BUDGET times
+    the size of the content, cut between two terms."""
     if content.isascii():
         return None
-    budget = FOLD_BUDGET * _utf8_len(content)
-    used = 0
     out: list[str] = []
-    for comp in _COMPOUND.findall(content):
-        for p in _pieces(comp) or ():
-            used += _utf8_len(p) + 1
-            if used > budget:
-                return " ".join(out) or None
-            out.append(p)
+    for f in _folded(content):
+        if f.own:
+            continue
+        if f.gap and f.kept:
+            out.append(_GAP)
+        out += f.kept
+        if len(f.kept) < len(f.pieces):
+            break
     return " ".join(out) or None
 
 
@@ -264,29 +479,15 @@ def tantivy_text(content: str) -> str:
     folded term. Unchanged when no compound needs a fold."""
     if content.isascii():
         return content
-    budget = FOLD_BUDGET * _utf8_len(content)
-    used = 0
     out: list[str] = []
     pos = 0
-    for m in _COMPOUND.finditer(content):
-        comp = m.group()
-        if not needs_fold(comp):
-            continue
-        out.append(content[pos:m.start()])
-        pos = m.end()
-        pieces = split(fold(comp))
-        if pieces == [comp.translate(_ASCII_LOWER)]:
-            out.append(f" {pieces[0]} ")  # the content column's own term: no budget
-            continue
-        kept = []
-        for p in pieces:
-            if used <= budget:
-                used += _utf8_len(p) + 1
-                if used <= budget:
-                    kept.append(p)
-        if len(kept) < len(pieces):  # cut by the budget: as FTS5 holds it
-            kept += [t for t in _ATOKEN.findall(comp)
-                     if t.isascii() or split(fold(t)) == [t.translate(_ASCII_LOWER)]]
+    for f in _folded(content):
+        out.append(content[pos:f.start])
+        pos = f.end
+        kept = f.kept
+        if len(kept) < len(f.pieces):  # cut by the budget: as FTS5 holds it
+            kept = kept + [t for t in _ATOKEN.findall(content[f.start:f.end])
+                           if t.isascii() or _own_terms(t, split(fold(t)))]
         out.append(f" {' '.join(kept)} ")
     out.append(content[pos:])
     return "".join(out)

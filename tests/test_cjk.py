@@ -162,7 +162,8 @@ def test_search_finds_cjk_end_to_end(store):
 
 def test_english_query_terms_are_unchanged():
     """The query side of English is exactly what it was (the old function,
-    copied here, is the reference)."""
+    copied here, is the reference), except for a token with punctuation
+    inside it: joined into one word, it matched nothing."""
     from memd.index.sqlite_index import _FTS_STOPWORDS
 
     def old(query: str) -> str:
@@ -174,10 +175,11 @@ def test_english_query_terms_are_unchanged():
                 words.append(tok)
         return " ".join(words)
 
-    for q in ["What did I say about the staging cluster?", 'e-mail "quoted" foo.bar don\'t',
-              "café naïve Москва über-cool snake_case", "NEAR(a b) OR NOT c*", "  ", "x" * 300,
-              "deploy—rollback “smart quotes” 3.14 #tag @user"]:
+    for q in ["What did I say about the staging cluster?", 'e-mail "quoted" foobar (dont)',
+              "café naïve Москва über-cool snake_case", "NEAR a b) OR NOT c*", "  ", "x" * 300,
+              "deploy “smart quotes” 314 #tag @user"]:
         assert _fts_escape(q) == old(q), q
+    assert _fts_escape("foo.bar don't deploy—rollback 3.14 NEAR(a") == "foo-bar deploy-rollback 3-14 near-a"
 
 
 # ------------------------------------------------------------ backends agree
