@@ -377,13 +377,20 @@ def _guard_input(content: str, meta: dict[str, Any] | None, **fields: Any) -> No
     """Engine-boundary checks of a write, before anything is logged. Every
     stored string - the content, the meta keys and values, and `fields`
     (ids, scope, entity keys) - must be valid Unicode: a lone surrogate
-    made the WAL unreplayable (see storage.engine._require_unicode_records,
-    the backstop for the paths that do not come through here). `meta` must
-    be a dict: the log took a list, and no open could read it back."""
+    made the WAL unreplayable (see NamespaceStore.append, the backstop for
+    the paths that do not come through here)."""
+    textnorm.require_unicode({"content": content, "meta": meta, **fields}, "")
+    _guard_size(content, meta)
+
+
+def _guard_size(content: str, meta: dict[str, Any] | None) -> None:
+    """The checks of _guard_input that need no look at every string. `meta`
+    must be a dict: the log took a list, and no open could read it back."""
     if meta and not isinstance(meta, dict):
         raise ValueError(f"field 'meta' must be an object, not {type(meta).__name__}")
-    textnorm.require_unicode({"content": content, "meta": meta, **fields}, "")
-    if len(content.encode("utf-8", errors="replace")) > MAX_CONTENT_BYTES:
+    # (a character is at most 4 bytes: a short text is not encoded to count them)
+    if not (isinstance(content, str) and len(content) * 4 <= MAX_CONTENT_BYTES) and \
+            len(content.encode("utf-8", errors="replace")) > MAX_CONTENT_BYTES:
         raise ValueError(f"content exceeds {MAX_CONTENT_BYTES} byte cap")
     if meta:
         try:
@@ -401,8 +408,9 @@ def _guard_input(content: str, meta: dict[str, Any] | None, **fields: Any) -> No
 
 
 def _guard_ids(prefix: str = "", **ids: Any) -> None:
-    """The ids of a write: what the index cannot bind (a list, a dict) is
-    refused here, before the log takes it."""
+    """The ids of a call: what is no id (a list, a boolean) is refused here -
+    in a write before the log takes it, in a read before it matches the
+    records of another id (user_id=True found those of user "1")."""
     for name, value in ids.items():
         require_bindable(value, prefix + name)
 
@@ -1312,6 +1320,7 @@ class Memory:
         src = self._resolve_source(source, role)
         org_id, agent_id = id_text(org_id) or None, id_text(agent_id) or None
         user_id, session_id = id_text(user_id) or None, id_text(session_id) or None
+        actor_id = id_text(actor_id)   # (before the default: 0 is an actor)
         scope = Scope(org=org_id, agent=agent_id, user=user_id, session=session_id)
         rec = MemoryRecord.create(
             namespace=ns.namespace,
@@ -1378,7 +1387,7 @@ class Memory:
         records: list[MemoryRecord] = []
         seen: dict[str, int] = {}   # the lowest tier each session reads here
         for i, e in enumerate(events):
-            _guard_input(e["content"], e.get("meta"))
+            _guard_size(e["content"], e.get("meta"))   # (its strings: above)
             _guard_kind(e.get("kind", Kind.RAW_EVENT))
             src = self._resolve_source(e.get("source"), e.get("role", "user"))
             session_id = id_text(e.get("session_id")) or None
@@ -1392,7 +1401,7 @@ class Memory:
                 content=e["content"],
                 scope=scope,
                 source=src,
-                actor_id=e.get("actor_id") or f"{e.get('role', 'user')}:{user_id or session_id or 'anon'}",
+                actor_id=id_text(e.get("actor_id")) or f"{e.get('role', 'user')}:{user_id or session_id or 'anon'}",
                 session_id=session_id,
                 t_event=e.get("t_event"),
                 meta=e.get("meta") or {},
@@ -1474,6 +1483,7 @@ class Memory:
             return run.ids[0]
         src = source if isinstance(source, Source) else Source.parse(source)
         user_id, session_id = id_text(user_id) or None, id_text(session_id) or None
+        actor_id = id_text(actor_id) or "explicit"
         if session_id:
             cap = self._taint_cap(ns, session_id)
             if int(src) > cap:
@@ -1488,7 +1498,7 @@ class Memory:
             content=content,
             scope=Scope(org=org_id, agent=agent_id, user=user_id, session=session_id),
             source=src,
-            actor_id=actor_id or "explicit",
+            actor_id=actor_id,
             session_id=session_id,
             entity_keys=ekeys,
             t_event=t_event,
@@ -1512,7 +1522,7 @@ class Memory:
         METRICS.inc("memd_writes_total", help="raw/explicit lane writes", ns=ns.namespace, kind=kind, source=src.name.lower())
         METRICS.inc("memd_remembers_total", ns=ns.namespace)
         self._embed_worker.submit(ns.namespace, rec.id, rec.content)
-        self._audit_for(ns.namespace).append(actor=actor_id or "explicit", action="remember", target=rec.id, detail={"entity_keys": ekeys})
+        self._audit_for(ns.namespace).append(actor=actor_id, action="remember", target=rec.id, detail={"entity_keys": ekeys})
         return rec.id
 
     @contextlib.contextmanager
@@ -1744,6 +1754,7 @@ class Memory:
                                kinds=kinds, include_quarantined=include_quarantined,
                                namespace=namespace, consistency=consistency,
                                max_staleness_ms=max_staleness_ms, packing=packing)
+        _guard_ids(user_id=user_id, session_id=session_id, agent_id=agent_id, org_id=org_id)
         t0 = time.monotonic()
         if (consistency or ("eventual" if self.read_only else "strong")) == "strong":
             # every search parameter travels; the layout is the caller's
@@ -2225,6 +2236,8 @@ class Memory:
     def session_raw_count(self, session_id: str, *, user_id: str | None = None,
                           namespace: str | None = None) -> int:
         """How many raw records close_session() would hand the extractor."""
+        _guard_ids(session_id=session_id, user_id=user_id)
+        session_id, user_id = id_text(session_id), id_text(user_id)
         run = self._forward(namespace, "session_raw_count",
                             lambda: dict(session_id=session_id, user_id=user_id), write=False)
         if not run.here:
@@ -2245,8 +2258,9 @@ class Memory:
     ) -> dict:
         """Segment-close boundary: extract facts, consolidate, rotate segment.
         Consolidation resolves at session end, never deferred past it.
-        When user_id is supplied, extraction sweeps only that user's rows
-        (blocks cross-user session-id injection into the fact lane).
+        When user_id is supplied (not None), extraction sweeps only that
+        user's rows and those without a user (blocks cross-user session-id
+        injection into the fact lane).
 
         Quota limits (hosted mode): at most `extract_limit` raw records go to
         the extractor (the rest stay raw-only: searchable, never extracted -
@@ -2266,6 +2280,8 @@ class Memory:
         if impl is not None:
             return impl.close_session(session_id, user_id=user_id, namespace=namespace)
         self._writable("close_session")
+        _guard_ids(session_id=session_id, user_id=user_id)
+        session_id, user_id = id_text(session_id), id_text(user_id)
 
         def args() -> dict:
             if callable(max_facts):
@@ -2654,6 +2670,7 @@ class Memory:
             return impl.find_ids(query, user_id=user_id, session_id=session_id,
                                  agent_id=agent_id, org_id=org_id, as_of=as_of,
                                  kinds=kinds, namespace=namespace)
+        _guard_ids(user_id=user_id, session_id=session_id, agent_id=agent_id, org_id=org_id)
         if len(query) > MAX_QUERY_CHARS:
             raise ValueError(f"query exceeds {MAX_QUERY_CHARS} char cap")
         run = self._forward(namespace, "find_ids", lambda: dict(

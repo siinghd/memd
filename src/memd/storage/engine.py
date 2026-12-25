@@ -30,6 +30,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -215,28 +216,6 @@ def _frame_encode(payload: bytes) -> bytes:
     return len(payload).to_bytes(4, "big") + payload
 
 
-def _require_unicode_records(records: list[MemoryRecord]) -> None:
-    """Refuse a record with a lone surrogate in any stored string, BEFORE
-    its frame is written. The frame's JSON escapes it, so it reached the
-    WAL; the index cannot hold it (UTF-8), and every replay raised: the
-    namespace could not open again. Every write path ends here (the three
-    doors, extraction, imports, a forwarded write served for another
-    process), so this is the backstop of Memory's own check.
-
-    The same goes for every other value the index cannot hold (_index_fault):
-    a time past signed 64 bits, a list as an id."""
-    for rec in records:
-        if not isinstance(rec.meta, dict):
-            raise ValueError(f"field 'meta' must be an object, not {type(rec.meta).__name__}")
-        textnorm.require_unicode(rec.to_dict(), "")
-        fault = _index_fault(rec)
-        if fault is not None:
-            raise ValueError(fault[1])
-        if not _is_expiry(rec.meta.get("quarantine_expires")):
-            raise ValueError("field 'meta.quarantine_expires' must be a time in integer milliseconds "
-                             "(signed 64 bits)")
-
-
 def _is_expiry(value: object) -> bool:
     """A quarantine expiry a fold can compare with the clock, or None."""
     return value is None or is_time(value)
@@ -244,10 +223,37 @@ def _is_expiry(value: object) -> bool:
 
 def require_storable(rec: MemoryRecord) -> None:
     """Refuse (ValueError) a record with a value the index cannot hold: a
-    scope id that is a number, a time beyond 64 bits. It reached the WAL
-    first, then the index raised, and so did every replay: the namespace
-    could not open again."""
+    scope id that is a number, a time beyond 64 bits, a lone surrogate in any
+    stored string. It reached the WAL first, then the index raised, and so
+    did every replay: the namespace could not open again."""
+    if not _plain(rec):
+        _require_values(rec)
+    textnorm.require_unicode(rec.to_dict(), "")
+
+
+# the types of an optional text field of a record that is as it should be
+_TEXT_OR_NONE = {str, type(None)}
+
+
+def _plain(rec: MemoryRecord) -> bool:
+    """Every value of `rec` clearly has the type and the range the index
+    needs. Only a shortcut: False means that _require_values() decides."""
+    s, p, t, meta = rec.scope, rec.provenance, rec.time, rec.meta
+    return (type(meta) is dict and _is_expiry(meta.get("quarantine_expires")) and rec.kind != Kind.LINK
+            and type(rec.id) is type(rec.kind) is type(rec.content) is str
+            and {type(k) for k in rec.entity_keys} <= {str}
+            and {type(s.org), type(s.agent), type(s.user), type(s.session), type(p.actor_id),
+                 type(p.session_id), type(t.superseded_by), type(rec.embedding_version)} <= _TEXT_OR_NONE
+            and is_time(t.t_event) and is_time(t.t_ingested)
+            and (t.valid_from is None or is_time(t.valid_from))
+            and (t.invalidated_at is None or is_time(t.invalidated_at)))
+
+
+def _require_values(rec: MemoryRecord) -> None:
+    """The types and ranges of require_storable(); the error names the field."""
     s, p, t = rec.scope, rec.provenance, rec.time
+    if not isinstance(rec.meta, dict):
+        raise ValueError(f"field 'meta' must be an object, not {type(rec.meta).__name__}")
     text = {"id": rec.id, "kind": rec.kind, "content": rec.content}
     optional = {"scope.org": s.org, "scope.agent": s.agent, "scope.user": s.user,
                 "scope.session": s.session, "provenance.actor_id": p.actor_id,
@@ -260,11 +266,40 @@ def require_storable(rec: MemoryRecord) -> None:
     for name, v in text.items():
         if not isinstance(v, str):
             raise ValueError(f"field {name!r} must be a string, not {type(v).__name__}")
+        textnorm.require_unicode(v, name)
     for name in ("t_event", "t_ingested", "valid_from", "invalidated_at"):
         v = getattr(t, name)
         if v is not None and not (isinstance(v, (int, float)) and -2**63 <= v < 2**63):
             raise ValueError(f"field 'time.{name}' must be a time in milliseconds")
-    _require_unicode_records([rec])
+    fault = _index_fault(rec)
+    if fault is not None:
+        raise ValueError(fault[1])
+    if not _is_expiry(rec.meta.get("quarantine_expires")):
+        raise ValueError("field 'meta.quarantine_expires' must be a time in integer milliseconds "
+                         "(signed 64 bits)")
+
+
+def _encode_storable(records: list[MemoryRecord]) -> bytes:
+    """The records as a log frame's JSON lines, each one checked once as
+    require_storable() does. Every write path ends here (the three doors,
+    extraction, imports, a forwarded write served for another process), so
+    this is the backstop of Memory's own checks.
+
+    The JSON is ASCII: a surrogate, one of a pair or a lone one, is an escape
+    in it. Only a record whose line has such an escape is read string by
+    string, not every record a second time."""
+    for rec in records:
+        if not _plain(rec):
+            _require_values(rec)
+    payload = records_to_jsonl(records)
+    if _SURROGATE_ESCAPE.search(payload):
+        for rec, line in zip(records, payload.split(b"\n")):   # (JSON escapes a newline)
+            if _SURROGATE_ESCAPE.search(line):
+                textnorm.require_unicode(rec.to_dict(), "")
+    return payload
+
+
+_SURROGATE_ESCAPE = re.compile(rb"\\ud[89a-f]")
 
 
 def _require_unicode_ops(ops: list[dict]) -> None:
@@ -878,26 +913,38 @@ def _acquire_owner(lock_path: str, holder: str | None = None) -> int | None:
             # the file was deleted between the open and the lock: take the new one
 
 
-def _release_owner(fd: int | None) -> None:
+def _release_owner(fd: int | None, guard: "weakref.finalize | None" = None) -> None:
     """Release the lock `fd` holds. By fd, not by path: the path may name
-    the lock file of another store by now (a data directory created again)."""
+    the lock file of another store by now (a data directory created again).
+
+    A Ctrl-C in here leaves the lock either held, for the next call to
+    release, or released. `guard`: the finalizer that owns `fd`, spent
+    together with it. Once it is, the number may be another lock's fd, and
+    this does nothing."""
     try:
         import fcntl
     except ImportError:  # pragma: no cover
         return
     with _OWNER_LOCK:
-        if fd is None or _OWNER_FDS.pop(fd, None) is None:
+        if fd is None or fd not in _OWNER_FDS or (guard is not None and not guard.alive):
             return
         try:
-            # emptied while still held: a released namespace names no holder
-            # (whose address another process would otherwise try to reach)
-            os.ftruncate(fd, 0)
-        except OSError:
-            pass
-        try:
+            try:
+                # emptied while still held: a released namespace names no holder
+                # (whose address another process would otherwise try to reach)
+                os.ftruncate(fd, 0)
+            except OSError:
+                pass
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
-            os.close(fd)
+            try:
+                os.close(fd)   # (drops the lock too)
+            finally:
+                try:
+                    _OWNER_FDS.pop(fd, None)
+                finally:
+                    if guard is not None:
+                        guard.detach()
 
 
 # how often (s) a node with leases re-checks the local caches of namespaces
@@ -958,8 +1005,10 @@ def _lock_cache(path: str, *, exclusive: bool) -> int | None:
 
 def _close_cache_lock(fd: int) -> None:
     with _OWNER_LOCK:
-        _CACHE_LOCK_FDS.discard(fd)
-        os.close(fd)
+        try:
+            os.close(fd)   # first: a Ctrl-C between the two must not keep the lock
+        finally:
+            _CACHE_LOCK_FDS.discard(fd)
 
 
 def _unlock_cache(fd: int | None, path: str | None = None) -> None:
@@ -1190,13 +1239,12 @@ class NamespaceStore:
         try:
             os.makedirs(cache_dir, exist_ok=True)
             self._cache_lock = _lock_cache(_cache_lock_path(cache_dir, namespace), exclusive=False)
-            self.index = NamespaceIndex(os.path.join(cache_dir, f"{safe}.sqlite"))
+            self.index = self._new_index(os.path.join(cache_dir, f"{safe}.sqlite"))
         except BaseException:
             # (a full disk) keep neither lock: this namespace was not opened
             self._release_cache_lock()
             self._release_ownership(clean=not self._took_over)
             raise
-        self.index._ns_hint = namespace
         self._lock = threading.RLock()
         self._wlock = threading.Lock()      # serializes WAL writes
         self._sync_lock = threading.Lock()  # one fsync in flight at a time
@@ -1704,8 +1752,7 @@ class NamespaceStore:
                 except OSError:
                     pass
             os.replace(tmp, path)
-            self.index = NamespaceIndex(path)
-            self.index._ns_hint = self.namespace
+            self.index = self._new_index(path)
             # the image carries its publisher's lineage stamps: this open
             # stamps its own once it has caught the image up
             self.index.set_meta("lineage", "")
@@ -1726,8 +1773,7 @@ class NamespaceStore:
                         detail=type(ex).__name__)
             try:
                 if getattr(self.index, "_closed", False):
-                    self.index = NamespaceIndex(self.index.path)
-                    self.index._ns_hint = self.namespace
+                    self.index = self._new_index(self.index.path)
             except Exception:
                 pass
             return 0
@@ -2213,8 +2259,7 @@ class NamespaceStore:
         shutil.rmtree(base + ".tantivy", ignore_errors=True)
         ann_usearch.settle(base + ".usearch", cancel=True)
         shutil.rmtree(base + ".usearch", ignore_errors=True)
-        self.index = NamespaceIndex(path)
-        self.index._ns_hint = self.namespace
+        self.index = self._new_index(path)
         self._replayed_at_open = True
         METRICS.inc("memd_index_cache_discards_total",
                     help="local index caches rebuilt at open: not of the namespace's lineage",
@@ -2406,7 +2451,7 @@ class NamespaceStore:
                           self.namespace, name)
                 continue
             if name.startswith(("index-", "vector-")) and name.endswith(".snap"):
-                g = _re.search(r"\.g(\d+)\.snap$", name)
+                g = re.search(r"\.g(\d+)\.snap$", name)
                 gen = int(g.group(1)) if g else 0
                 if gen >= m.checkpoint_gen:
                     continue  # published after the checkpoint: maybe in flight
@@ -3509,8 +3554,9 @@ class NamespaceStore:
         return plain
 
     def _apply_to_index(self, records: list[MemoryRecord], ops: list[dict], from_replay: bool = False) -> None:
-        if any(_index_fault(r) for r in records) or any(
-                textnorm.lone_surrogate(json.dumps(op, ensure_ascii=False)) >= 0 for op in ops if op):
+        # (a new record or op was checked before it was logged)
+        if from_replay and (any(_index_fault(r) for r in records) or any(
+                textnorm.lone_surrogate(json.dumps(op, ensure_ascii=False)) >= 0 for op in ops if op)):
             records, ops = self._skip_unindexable(records, ops)
         items = [(r, None, "") for r in records]
         qflags = {r.id: bool(r.meta.get("quarantined")) for r in records}
@@ -3565,13 +3611,28 @@ class NamespaceStore:
             else:
                 bad.setdefault("lone_surrogate", []).append(
                     f"{ascii(op.get('id') or op.get('old'))} (an op with a lone surrogate)")
+        self._report_left_out(bad)
+        return good, good_ops
+
+    def _new_index(self, path: str) -> NamespaceIndex:
+        """Open the index file at `path`, and report the rows of an older
+        build that this removed from it."""
+        index = NamespaceIndex(path)
+        index._ns_hint = self.namespace
+        if index.left_out:
+            self._report_left_out({"time_out_of_range": [
+                f"{ascii(rid)} (field 'time.{column}' is no time in integer milliseconds)"
+                for rid, column in index.left_out]})
+        return index
+
+    def _report_left_out(self, bad: dict[str, list[str]]) -> None:
+        """Count and log records the index does not hold: {reason: which}."""
         for reason, what in bad.items():
             METRICS.inc("memd_replay_records_skipped_total", len(what),
                         help="logged records and ops left out of the index: it cannot hold a value of theirs",
                         ns=self.namespace, reason=reason)
             _log.error("namespace %s: %d logged record(s) or op(s) hold a value the index cannot "
                        "store and are left out of it: %s", self.namespace, len(what), ", ".join(what[:10]))
-        return good, good_ops
 
     def _persist_manifest(self, fence: bool = True) -> None:
         """The commit point, as a compare-and-swap on the version this
@@ -3670,9 +3731,7 @@ class NamespaceStore:
         self._refuse_if_read_only("an append")
         if not records:
             return self.manifest.wal_size
-        for rec in records:
-            require_storable(rec)
-        payload = records_to_jsonl(records)
+        payload = _encode_storable(records)
         with self._lock:
             self._ensure_open()
             self._heal_wal()
@@ -4781,7 +4840,9 @@ class NamespaceStore:
 
     def _release_ownership(self, *, clean: bool = True, discard: bool = False) -> None:
         if self._owner_guard is not None:
-            self._owner_guard()   # _release_owner, at most once
+            # not self._owner_guard(): it is spent before it runs, and after an
+            # interrupt the next close() would have nothing left to call
+            _release_owner(self._owner_fd, self._owner_guard)
             self._owner_guard = self._owner_path = self._owner_fd = None
         if self._owner_lease is not None:
             try:
@@ -5924,9 +5985,7 @@ class StorageEngine:
         return entry
 
 
-import re as _re
-
-_NS_RE = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_NS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 def _validate_ns(ns: str) -> str:

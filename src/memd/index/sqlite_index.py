@@ -291,6 +291,9 @@ class NamespaceIndex:
         self._con.execute("PRAGMA journal_mode=WAL")
         self._con.execute("PRAGMA synchronous=NORMAL")
         self._con.execute("PRAGMA temp_store=MEMORY")
+        # what this open removed: [(record id, column)] (_drop_bad_times).
+        # The store that opened the index reports it
+        self.left_out: list[tuple[str, str]] = []
         self._migrate()
         # rowids are never reused (see _note_rowid_hwm): the highest rowid
         # ever handed out, and whether MAX(rowid) may have fallen below it
@@ -441,7 +444,8 @@ class NamespaceIndex:
                 c.execute(stmt)
             if "folded" not in {r[1] for r in c.execute("PRAGMA table_info(records)")}:
                 c.execute("ALTER TABLE records ADD COLUMN folded TEXT")
-            # the column is written with the triggers dropped
+            # (the triggers are dropped: fts is filled below)
+            self._drop_bad_times(c)
             fill = [(textnorm.fts_folded(content), rowid) for rowid, content in c.execute(
                 f"SELECT rowid, content FROM records WHERE {_MAY_FOLD}")]  # nosec B608
             c.executemany("UPDATE records SET folded=? WHERE rowid=?", fill)
@@ -460,6 +464,38 @@ class NamespaceIndex:
             top = c.execute("SELECT MAX(rowid) FROM records").fetchone()[0] or 0
             c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('folded_hwm',?)", (str(top),))
             c.execute("UPDATE meta SET v=? WHERE k='schema_version'", (str(SCHEMA_VERSION),))
+
+    def _drop_bad_times(self, c: sqlite3.Connection, after: int = 0) -> None:
+        """(in a write transaction of an open) Remove the rows above rowid
+        `after` that hold something else than a time in a time column. v0.5.2
+        checked no time: t_event="2024-01-01" went into the row as text, and
+        every search that met it raised. The log keeps the record, as for one
+        that a replay leaves out (NamespaceStore._skip_unindexable). A finite
+        fraction becomes the integer that a replay makes of it."""
+        times = ("t_event", "t_ingested", "valid_from", "invalidated_at")
+        odd = " OR ".join(f"typeof({t}) NOT IN ('integer', 'null')" for t in times)
+        rows = c.execute(f"SELECT rowid, id, {', '.join(times)} FROM records "  # nosec B608
+                         f"WHERE rowid > ? AND ({odd})", (after,)).fetchall()
+        if not rows:
+            return
+        top = c.execute("SELECT MAX(rowid) FROM records").fetchone()[0]
+        for rowid, rid, *values in rows:
+            bad = [t for t, v in zip(times, values)
+                   if v is not None and not (isinstance(v, (int, float)) and -2.0 ** 63 <= v < 2.0 ** 63)]
+            if bad:
+                c.execute("DELETE FROM records WHERE rowid=?", (rowid,))
+                self._hard_delete_rows(c, rid)
+                self.left_out.append((rid, bad[0]))
+            else:
+                sets = ", ".join(f"{t}=CAST({t} AS INTEGER)" for t in times)
+                c.execute(f"UPDATE records SET {sets} WHERE rowid=?", (rowid,))  # nosec B608
+        # as for any physical delete: a rowid is never used again, and an ANN
+        # sidecar saved before this is not this index's any more
+        for key, least in (("rowid_hwm", int(top)), ("vec_wm", 0)):
+            row = c.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+            now = int(row[0]) if row else 0
+            c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)",
+                      (key, str(max(now, least) if key == "rowid_hwm" else now + 1)))
 
     def _fill_folded(self) -> None:
         """Fill records.folded for rows above the folded_hwm mark that need
@@ -480,6 +516,7 @@ class NamespaceIndex:
             row = c.execute("SELECT v FROM meta WHERE k='folded_hwm'").fetchone()
             hwm = int(row[0]) if row else 0
             top = c.execute("SELECT MAX(rowid) FROM records").fetchone()[0] or 0
+            self._drop_bad_times(c, after=hwm)
             fill = []
             for rowid, content in c.execute(
                     f"SELECT rowid, content FROM records WHERE rowid > ? AND folded IS NULL "  # nosec B608
@@ -2196,7 +2233,7 @@ class NamespaceIndex:
         sql = """SELECT COUNT(*) FROM (SELECT 1 FROM records WHERE scope_session = ? AND kind = 'raw_event'
                AND deleted = 0 AND quarantined = 0"""
         args: list = [session_id]
-        if user_id:
+        if user_id is not None:   # ("" too: no user's rows, as in a search)
             sql += " AND (scope_user = ? OR scope_user IS NULL)"
             args.append(user_id)
         sql += " LIMIT ?)"
@@ -2277,7 +2314,7 @@ class NamespaceIndex:
             sql = """SELECT * FROM records WHERE scope_session = ? AND kind = 'raw_event'
                    AND deleted = 0 AND quarantined = 0"""
             args: list = [session_id]
-            if user_id:
+            if user_id is not None:   # ("" too: no user's rows, as in a search)
                 sql += " AND (scope_user = ? OR scope_user IS NULL)"
                 args.append(user_id)
             sql += " ORDER BY t_event LIMIT ?"

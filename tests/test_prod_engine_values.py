@@ -8,6 +8,7 @@ already must open.
 """
 import json
 import os
+import sqlite3
 
 import pytest
 
@@ -46,6 +47,20 @@ BAD_CALLS = {
     "add session_id dict": lambda m, rid: m.add("x", session_id={"a": 1}),
     "add actor_id list": lambda m, rid: m.add("x", actor_id=["a"]),
     "add meta list": lambda m, rid: m.add("x", meta=[1]),
+    "add user_id false": lambda m, rid: m.add("x", user_id=False),
+    "add user_id true": lambda m, rid: m.add("x", user_id=True),
+    "add user_id 0.0": lambda m, rid: m.add("x", user_id=0.0),
+    "add session_id false": lambda m, rid: m.add("x", session_id=False),
+    "add actor_id false": lambda m, rid: m.add("x", actor_id=False),
+    "add_events agent_id false": lambda m, rid: m.add_events([{"content": "ok"}, {"content": "x", "agent_id": False}]),
+    "observe user_id false": lambda m, rid: m.observe([{"role": "user", "content": "x"}], "y", user_id=False),
+    "remember org_id 0.0": lambda m, rid: m.remember("x", org_id=0.0),
+    # (they matched the records of user "0", user "1")
+    "search user_id false": lambda m, rid: m.search("x", user_id=False),
+    "find_ids user_id true": lambda m, rid: m.find_ids("x", user_id=True),
+    "forget user_id 0.0": lambda m, rid: m.forget("x", user_id=0.0),
+    "close_session user_id false": lambda m, rid: m.close_session("s", user_id=False),
+    "session_raw_count user_id false": lambda m, rid: m.session_raw_count("s", user_id=False),
     "add link target list": lambda m, rid: m.add("x", kind="link", meta={"target": ["b"]}),
     "add link type none": lambda m, rid: m.add("x", kind="link", meta={"target": "b", "link_type": None}),
     "add_events t_event": lambda m, rid: m.add_events([{"content": "ok"}, {"content": "x", "t_event": BIG}]),
@@ -167,6 +182,40 @@ def test_user_zero_is_a_user(tmp_path):
         m.remember("zebra fact", user_id=0)
         assert len(m.search("zebra", user_id=0).items) == 3
         assert not m.search("zebra", user_id=1).items
+    finally:
+        m.close()
+
+
+def test_actor_zero_is_an_actor(tmp_path):
+    """Integer 0 was replaced by the default actor, in the record and in the
+    audit log. An empty actor still means the default."""
+    m = _mem(tmp_path / "d")
+    try:
+        added = m.add("p", actor_id=0, user_id=5)[0]
+        batched = m.add_events([{"content": "q", "actor_id": 0, "user_id": 5}])[0]
+        remembered = m.remember("r", actor_id=0, user_id=5)
+        for rid in (added, batched, remembered):
+            assert m.get(rid)["provenance"]["actor_id"] == "0"
+        actors = {e["target"]: e["actor"] for e in m.audit.read()}
+        assert (actors[added], actors[remembered]) == ("0", "0")
+        assert m.get(m.add("s", actor_id="", user_id=5)[0])["provenance"]["actor_id"] == "user:5"
+    finally:
+        m.close()
+
+
+def test_closing_the_session_of_user_zero_takes_no_other_users_rows(tmp_path):
+    m = _mem(tmp_path / "d")
+    try:
+        m.add("I live in Oslo", user_id=0, session_id=5)
+        m.add_events([{"content": "I work at Initech", "user_id": 7, "session_id": 5},
+                      {"content": "I live in Paris", "user_id": 7, "session_id": 5}])
+        m.add("nobody said this", session_id=5)
+        for user in (0, "0"):
+            assert m.session_raw_count(5, user_id=user) == 2   # (a row without an owner counts)
+        assert m.session_raw_count(5, user_id="") == 1         # as in search(): no user's rows
+        assert m.session_raw_count(5) == 4
+        assert m.close_session(5, user_id=0)["raw_considered"] == 2
+        assert not m.search("Initech Paris", user_id=7, kinds=["fact"]).items
     finally:
         m.close()
 
@@ -368,3 +417,116 @@ def test_http_a_time_out_of_range_is_a_client_error(tmp_path):
             assert c.post("/v1/ns/acme/memories", json={"content": "good"}).status_code == 201
     finally:
         app.state.engine.close()
+
+
+# ------------------------------------------- such a value in an old index, not only in the log
+
+@pytest.mark.parametrize("lexical", ["fts5", "auto"])
+@pytest.mark.parametrize("older_build_wrote", ["the file", "a row after a downgrade"])
+@pytest.mark.parametrize("column,value", [
+    ("t_event", "2024-01-01"), ("t_event", float("inf")), ("valid_from", "soon"), ("invalidated_at", "never")])
+def test_an_index_row_with_a_time_that_is_none_is_left_out_at_open(
+        tmp_path, column, value, older_build_wrote, lexical, caplog):
+    """v0.5.2 put t_event="2024-01-01" in the index. Nothing read the record
+    again from the log, so every search that met the row failed."""
+    root = tmp_path / "d"
+    m = _mem(root, lexical_backend=lexical)
+    good = m.add("alice prefers coffee", user_id="alice")[0]
+    half = m.add("carol tried coffee once")[0]
+    bad = m.remember("bob drinks coffee on trips", user_id="bob", entity_keys=["user.drink"])
+    m._embed_worker.drain(30)
+    path = m.ns.index.path
+    m.close()
+    con = sqlite3.connect(path)
+    con.execute(f"UPDATE records SET {column}=? WHERE id=?", (value, bad))
+    con.execute("UPDATE records SET t_event=1.5 WHERE id=?", (half,))
+    if older_build_wrote == "the file":
+        con.execute("UPDATE meta SET v='3' WHERE k='schema_version'")
+    else:
+        con.execute("UPDATE meta SET v='0' WHERE k='folded_hwm'")
+    con.commit()
+    con.close()
+
+    before = _skipped("time_out_of_range")
+    m = _mem(root, lexical_backend=lexical)
+    try:
+        assert _skipped("time_out_of_range") == before + 1
+        assert any(bad in r.getMessage() for r in caplog.records)
+        assert {i.id for i in m.search("coffee").items} == {good, half}
+        assert m.search("what is the latest coffee?").items
+        assert set(m.find_ids("coffee")) == {good, half}
+        assert m.get(bad) is None
+        assert m.get(half)["time"]["t_event"] == 1      # as the log reads back
+        assert bad.encode() in m.export_jsonl(), "the export must still hold the record"
+        assert m.ns.index._con.execute("SELECT count(*) FROM entities").fetchone()[0] == 0
+        m.ns.index._con.execute("INSERT INTO fts(fts, rank) VALUES('integrity-check', 1)")
+        new = m.add("dave likes coffee")[0]             # (its rowid is not the removed row's)
+        assert {i.id for i in m.search("coffee").items} == {good, half, new}
+    finally:
+        m.close()
+    m = _mem(root, lexical_backend=lexical)
+    try:
+        assert _skipped("time_out_of_range") == before + 1, "removed once, not at each open"
+        assert {i.id for i in m.search("coffee").items} == {good, half, new}
+    finally:
+        m.close()
+
+
+# --------------------------------------------------------- one check for each record, at every door
+
+def test_a_record_is_checked_once_on_the_write_path(tmp_path, monkeypatch):
+    from memd.storage import engine as st
+
+    m = _mem(tmp_path / "d")
+    calls = []
+    real_fault, real_dict = st._index_fault, MemoryRecord.to_dict
+    monkeypatch.setattr(st, "_index_fault", lambda r: calls.append("fault") or real_fault(r))
+    monkeypatch.setattr(MemoryRecord, "to_dict", lambda r: calls.append("dict") or real_dict(r))
+    try:
+        m.add_events([{"content": f"event {i}", "user_id": "u"} for i in range(20)])
+        assert calls.count("fault") <= 20
+        assert calls.count("dict") == 20, "one walk: the one that makes the log frame"
+    finally:
+        m.close()
+
+
+HIGH, LOW = "\ud83d", "\ude00"
+
+
+@pytest.mark.parametrize("text", [
+    HIGH, LOW, LOW + HIGH, HIGH + "x" + LOW, "\U0001f600" + LOW, HIGH + "\U0001f600",
+    # the escape written out as text, next to a real half
+    "\\ud83d" + LOW, HIGH + "\\ude00", "\\" + HIGH, "\\\\ud83d" + LOW])
+@pytest.mark.parametrize("where", ["content", "meta value", "meta key", "nested", "user", "entity", "lineage"])
+def test_the_storage_append_refuses_a_lone_surrogate_anywhere(tmp_path, where, text):
+    m = _mem(tmp_path / "d")
+    try:
+        rec = MemoryRecord.create(namespace=m.ns.namespace, kind="fact", content="fine")
+        if where == "content":
+            rec.content = text
+        elif where == "user":
+            rec.scope = Scope(user=text)
+        elif where == "entity":
+            rec.entity_keys = [text]
+        elif where == "lineage":
+            rec.provenance.lineage = [text]
+        else:
+            rec.meta = {"meta value": {"a": text}, "meta key": {text: 1}, "nested": {"a": [{"b": (text,)}]}}[where]
+        fine = MemoryRecord.create(namespace=m.ns.namespace, kind="fact", content="fine too")
+        seq = m.ns.manifest.seq
+        with pytest.raises(ValueError, match="lone surrogate"):
+            m.ns.append([fine, rec])
+        assert m.ns.manifest.seq == seq
+    finally:
+        m.close()
+
+
+@pytest.mark.parametrize("text", ["\U0001f600", "\\ud83d", "\\ud83d\\ude00", "\uac00\ud7a3", "\\\U0001f600"])
+def test_valid_text_that_resembles_a_surrogate_is_stored(tmp_path, text):
+    m = _mem(tmp_path / "d")
+    try:
+        rid = m.add_events([{"content": text, "meta": {text: text}}])[0]
+        got = m.get(rid)
+        assert got["content"] == text and got["meta"][text] == text
+    finally:
+        m.close()
