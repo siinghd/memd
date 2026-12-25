@@ -178,15 +178,17 @@ def test_an_ipv6_host_is_advertised_with_brackets(monkeypatch):
 
 
 @pytest.mark.parametrize("url", ["http://::1:48251", "http://", "http://:8700", "http://h:x",
-                                 "http://h:1/?a=b", "http://h:1/#f"])
+                                 "http://h:1/?a=b", "http://h:1/#f", "http://h:99999", "http://h:0"])
 def test_an_advertise_url_no_peer_can_use_is_refused(url):
     with pytest.raises(ValueError, match="advertise URL"):
         ClusterConfig("n1", url, SECRET)
 
 
-def test_a_peer_with_an_unusable_url_is_unreachable_not_a_500(app):
+@pytest.mark.parametrize("url", ["http://::1:48251", "http://127.0.0.1:99999", "http://127.0.0.1:0",
+                                 "ftp://127.0.0.1:1"])
+def test_a_peer_with_an_unusable_url_is_unreachable_not_a_500(app, url):
     cfg = ClusterConfig("n1", "http://127.0.0.1:1", SECRET, route_retry_s=0.2)
-    with _served(ClusterMiddleware(app, _Router("http://::1:48251"), cfg)) as entry:
+    with _served(ClusterMiddleware(app, _Router(url), cfg)) as entry:
         status, body = _raw(entry, "GET", "/v1/ns/acme/stats")
     assert (status, body["code"]) == (503, "namespace_unavailable")
 
@@ -239,6 +241,29 @@ def test_a_key_pinned_to_the_empty_user_is_not_an_unpinned_key(app, tmp_path, ca
     assert r.status_code == 403 and "pin" in r.json()["detail"]
 
 
+def test_key_migrate_skips_a_key_with_an_empty_pin(tmp_path, capsys):
+    from memd import cli
+    from memd.hosted.store import AdminStore
+
+    data = tmp_path / "data"
+    data.mkdir()
+    ks = KeyStore(str(data / "keys.toml.json"))
+    _, good = ks.create("acme", pinned_user="alice")
+    _, bad = ks.create("acme", pinned_user="PLACEHOLDER")
+    path = data / "keys.toml.json"
+    path.write_text(path.read_text().replace("PLACEHOLDER", ""))
+    store = AdminStore.for_data_root(str(data))
+    try:
+        org = store.create_org("o")
+        assert cli.main(["key", "migrate", "--hosted", "--org", org, "--data", str(data)]) == 0
+        out = capsys.readouterr()
+        assert json.loads(out.out) == {"migrated": 1, "skipped": 1, "org": org}
+        assert bad in out.err and "pin" in out.err
+        assert [k["key_id"] for k in store.list_keys()] == [good]
+    finally:
+        store.close()
+
+
 # ------------------------------------------------- ids with a slash
 
 def _import(app, rid, ns="acme"):
@@ -255,6 +280,41 @@ def test_a_record_id_with_a_slash_can_be_read_and_deleted(app, rid):
     assert mem.get(rid)["id"] == rid
     assert mem.delete(rid) is True
     assert mem.get(rid) is None
+
+
+@pytest.mark.parametrize("proxied", [False, True])
+def test_one_slash_after_a_record_id_is_not_part_of_it(app, proxied):
+    _import(app, "tea")
+    _import(app, "both")
+    _import(app, "both/")
+    base = "/v1/ns/acme/memories"
+    with _two_nodes(app) as (entry, owner):
+        port = entry if proxied else owner
+        assert _raw(port, "GET", f"{base}/tea/")[1]["id"] == "tea"
+        # an escaped slash is always a part of the id
+        assert _raw(port, "GET", f"{base}/tea%2F")[0] == 404
+        assert _raw(port, "DELETE", f"{base}/tea%2F")[0] == 404
+        status, body = _raw(port, "DELETE", f"{base}/tea/")
+        assert (status, body["deleted"]) == (200, "tea")
+        assert _raw(port, "GET", f"{base}/tea")[0] == 404
+        # an id that ends with a slash wins, and a repeated delete of it does
+        # not go on to the other record
+        assert _raw(port, "GET", f"{base}/both/")[1]["id"] == "both/"
+        assert _raw(port, "DELETE", f"{base}/both/")[1]["deleted"] == "both/"
+        assert _raw(port, "DELETE", f"{base}/both/")[0] == 404
+        assert _raw(port, "GET", f"{base}/both/")[0] == 404
+        assert _raw(port, "GET", f"{base}/both")[1]["id"] == "both"
+        assert _raw(port, "DELETE", f"{base}//")[0] == 404
+
+
+def test_a_slash_after_an_id_does_not_show_another_users_record(app):
+    app.state.engine.remember("bob likes tea", user_id="bob", namespace="acme")
+    rid = app.state.engine.find_ids("tea", namespace="acme")[0]
+    key, _ = app.state.keystore.create("acme", pinned_user="alice")
+    c, h = TestClient(app), {"Authorization": f"Bearer {key}"}
+    for method in ("GET", "DELETE"):
+        assert c.request(method, f"/v1/ns/acme/memories/{rid}/", headers=h).status_code == 404
+    assert app.state.engine.get(rid, namespace="acme")
 
 
 def test_a_session_id_with_a_line_break_can_be_closed(app):

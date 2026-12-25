@@ -374,8 +374,10 @@ class AdminStore:
                    scopes: str | list[str] | None = None, pinned_user: str | None = None,
                    created: int | None = None) -> None:
         """Adopt a legacy (keys.toml.json) key: same `memd_<ns>_<kid>_<secret>`
-        format and the same secret hash, so the key keeps working unchanged."""
+        format and the same secret hash, so the key keeps working unchanged.
+        ValueError for one with an empty pin: the server refuses such a key."""
         validate_namespace(ns)
+        require_user_pin(pinned_user)
         sc = " ".join(parse_scopes(scopes))
         with self.txn() as con:
             if con.execute("SELECT 1 FROM org WHERE id = ?", (org_id,)).fetchone() is None:

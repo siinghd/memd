@@ -185,7 +185,7 @@ def _migrate_legacy_keys(store, data_dir: str, args) -> int:
             store.import_key(args.org, r["namespace"], r["key_id"], r["hash"], name=r.get("name", ""),
                              scopes=scopes, pinned_user=r.get("pinned_user"), created=r.get("created"))
             moved += 1
-        except (OwnershipError, KeyError) as ex:
+        except (OwnershipError, KeyError, ValueError) as ex:
             print(f"skipped {r['key_id']}: {ex}", file=sys.stderr)
             skipped += 1
     print(json.dumps({"migrated": moved, "skipped": skipped, "org": args.org}))

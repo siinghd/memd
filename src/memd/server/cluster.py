@@ -104,8 +104,6 @@ class ClusterConfig:
         if not self.secret or len(self.secret) < 16:
             raise ValueError("cluster mode needs MEMD_CLUSTER_SECRET (>= 16 chars), shared by every "
                              "node: it signs proxied requests")
-        if not self.advertise_url.startswith(("http://", "https://")):
-            raise ValueError(f"advertise URL must be http(s)://host:port, got {self.advertise_url!r}")
         _require_usable_url(self.advertise_url)
         self.advertise_url = self.advertise_url.rstrip("/")
 
@@ -155,9 +153,10 @@ def _is_wildcard(host: str) -> bool:
         return False
 
 
-def _require_usable_url(url: str) -> None:
-    """Refuse an advertise URL no peer could send to: the peers, not this
-    node, would fail - on each request they route here."""
+def _require_usable_url(url: str):
+    """The parsed URL. Refuses (ValueError) an advertise URL no peer could
+    send to: the peers, not this node, would fail - on each request they
+    route here."""
     import httpx
 
     try:
@@ -165,8 +164,11 @@ def _require_usable_url(url: str) -> None:
     except httpx.InvalidURL as ex:
         raise ValueError(f"advertise URL {url!r} is not valid ({ex}); an IPv6 address needs "
                          "brackets: http://[::1]:8700") from None
-    if not u.host or u.query or u.fragment:
+    if u.scheme not in ("http", "https") or not u.host or u.query or u.fragment:
         raise ValueError(f"advertise URL must be http(s)://host:port, got {url!r}")
+    if u.port is not None and not 1 <= u.port <= 65535:   # httpx takes any number
+        raise ValueError(f"advertise URL {url!r}: the port must be 1 to 65535")
+    return u
 
 
 def node_of(holder: str) -> str | None:
@@ -705,8 +707,8 @@ class ClusterMiddleware:
         import httpx
 
         try:
-            base = httpx.URL(d.url)
-        except httpx.InvalidURL:
+            base = _require_usable_url(d.url)
+        except ValueError:   # registered by an earlier version
             _log.warning("node %s advertises a URL that is not valid: %r", d.node, d.url)
             return "unreachable"
         target = scope.get("raw_path") or quote(scope["path"]).encode()

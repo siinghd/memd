@@ -446,6 +446,14 @@ class _IdConvertor(PathConvertor):
 register_url_convertor("memd_id", _IdConvertor())
 
 
+def _without_slash(request: Request, record_id: str) -> str | None:
+    """The id a path like /memories/<id>/ can also mean: the one before the
+    slash, as on every other route. None if the slash was sent escaped (%2F):
+    then it is a part of the id."""
+    raw = request.scope.get("raw_path") or b""
+    return record_id[:-1] or None if raw.endswith(b"/") and record_id.endswith("/") else None
+
+
 def _route_label(path: str) -> str:
     """The route TEMPLATE a path matches, as a metric label - never a
     request-supplied string.
@@ -954,8 +962,16 @@ def create_app(
             raise HTTPException(403, "include_deleted requires an override-capable key")
         consistency, max_staleness_ms = read_consistency(request)
         info: dict = {}
-        got = engine.get(record_id, history=history, include_deleted=include_deleted, namespace=ns,
-                         consistency=consistency, max_staleness_ms=max_staleness_ms, read_info=info)
+
+        def read(rid: str, **kw):
+            return engine.get(rid, namespace=ns, consistency=consistency,
+                              max_staleness_ms=max_staleness_ms, read_info=info, **kw)
+
+        # an id that really ends with the slash wins, also a deleted one
+        other = _without_slash(request, record_id)
+        if other and read(record_id, include_deleted=True) is None:
+            record_id = other
+        got = read(record_id, history=history, include_deleted=include_deleted)
         _served_headers(response, info)
         if got is None:
             raise HTTPException(404, "not found", headers={
@@ -969,7 +985,11 @@ def create_app(
         return jsonsafe.finite_or_null(got)
 
     @app.delete("/v1/ns/{ns}/memories/{record_id:memd_id}")
-    def delete_memory(ns: str, record_id: str, hard: bool = False, p: Principal = Depends(auth)):
+    def delete_memory(ns: str, record_id: str, request: Request, hard: bool = False,
+                      p: Principal = Depends(auth)):
+        other = _without_slash(request, record_id)
+        if other and engine.get(record_id, include_deleted=True, namespace=ns) is None:
+            record_id = other
         # a hard delete of a soft-deleted record is how its text gets purged
         existing = engine.get(record_id, include_deleted=hard, namespace=ns)
         if existing is None:
