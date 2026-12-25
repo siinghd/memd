@@ -142,6 +142,25 @@ def _index_sound(path: str, what: str) -> list[str]:
         con.close()
 
 
+def _purged_text(root: str, purged: dict[str, str]) -> list[str]:
+    """Files that still hold a purged text (its first word is unique)."""
+    con = sqlite3.connect(os.path.join(root, "store", "_cache", "default.sqlite"))
+    try:
+        # a fact extracted from a purged turn repeats its words, and stays: in
+        # the files too when it is soft-deleted
+        others = " ".join(c for i, c in con.execute("SELECT id, content FROM records") if i not in purged)
+    finally:
+        con.close()
+    needles = {rid: text.split()[0].encode() + b" " for rid, text in purged.items()
+               if text.split()[0] + " " not in others}
+    out = []
+    for rel, data in _files(root):
+        left = [rid for rid, n in needles.items() if n in data]
+        if left:
+            out.append(f"PURGED TEXT of {left[:2]} is back in {rel}")
+    return out
+
+
 def check(root: str, marks: list[str], P: dict, cold: bool) -> list[str]:
     """Open memd on the state in `root` and compare it with the journal; then
     write, and open once more (`cold`: without the local index)."""
@@ -196,14 +215,7 @@ def check(root: str, marks: list[str], P: dict, cold: bool) -> list[str]:
         m = None
         out += _index_sound(os.path.join(root, "store", "_cache", "default.sqlite"), "after the cut")
         if not P["enc"] and want.purged:
-            # (a fact extracted from a deleted turn repeats its words, and lives on)
-            alive = " ".join(c for c, _s in exp.values())
-            needles = {rid: text.split()[0].encode() + b" " for rid, text in want.purged.items()
-                       if text.split()[0] + " " not in alive}
-            for rel, data in _files(root):
-                left = [rid for rid, n in needles.items() if n in data]
-                if left:
-                    out.append(f"PURGED TEXT of {left[:2]} is back in {rel}")
+            out += _purged_text(root, want.purged)
         step = "second open"
         if cold:
             shutil.rmtree(os.path.join(root, "store", "_cache"))
