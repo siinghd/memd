@@ -42,6 +42,8 @@ from typing import Any
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from memd.storage.objectstore import make_dirs
+
 KEY_LEN = 32
 # a `local` wrapped data key: 12-byte nonce || AES-GCM(32-byte key) || 16-byte tag
 _WRAPPED_KEY_LEN = 12 + KEY_LEN + 16
@@ -622,7 +624,9 @@ class LocalKeyEnvelope(KeyEnvelope):
         place, which does not replace an existing file: it is never
         visible without all of its bytes."""
         d = os.path.dirname(path) or "."
-        os.makedirs(d, exist_ok=True)
+        # (with their parents' entries fsynced: a power cut that took the new
+        # keys directory took every key in it, and all data written under them)
+        make_dirs(d)
         tmp = f"{path}.tmp-{secrets.token_hex(6)}"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:

@@ -768,6 +768,34 @@ class NamespaceIndex:
             self._con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (k, v))
             self._con.commit()
 
+    def mark_applied(self, seq: int) -> None:
+        """Stamp the watermark: every event up to `seq` is in this file (and
+        durable in the log) - with the highest rowid so far, in the same
+        transaction. A row above that mark is newer than the watermark."""
+        with self._lock:
+            top = self._con.execute("SELECT MAX(rowid) FROM records").fetchone()[0] or 0
+            self._con.executemany("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", [
+                ("applied_seq", str(int(seq))), ("applied_rowid", str(max(int(top), self._rowid_hwm)))])
+            self._con.commit()
+
+    def drop_unlogged(self, durable: set[str]) -> list[str]:
+        """Remove the rows newer than the watermark whose ids are not in
+        `durable`, and return their ids. They are not remembered as hard
+        deleted (known_ids): the write that is retried must be written."""
+        with self._lock:
+            row = self._con.execute("SELECT v FROM meta WHERE k='applied_rowid'").fetchone()
+            if row is None:
+                return []   # stamped by an older build
+            gone = [r[0] for r in self._con.execute(
+                "SELECT id FROM records WHERE rowid > ? ORDER BY rowid", (int(row[0]),))
+                if r[0] not in durable]
+            for rid in gone:
+                self.hard_delete(rid)
+            if gone:
+                self._con.executemany("DELETE FROM hard_deleted WHERE id=?", [(rid,) for rid in gone])
+                self._con.commit()
+            return gone
+
     def get_meta(self, k: str) -> str | None:
         with self._lock:
             row = self._con.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
@@ -1142,7 +1170,7 @@ class NamespaceIndex:
                     c.execute("VACUUM")
                     # it may renumber the rowids these marks compare with;
                     # without its mark a closed session's taint applies again
-                    c.execute("DELETE FROM meta WHERE k LIKE 'session_closed:%'")
+                    c.execute("DELETE FROM meta WHERE k LIKE 'session_closed:%' OR k='applied_rowid'")
                     c.commit()
                 else:
                     c.execute("PRAGMA incremental_vacuum").fetchall()

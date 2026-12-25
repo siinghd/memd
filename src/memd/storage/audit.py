@@ -21,11 +21,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import threading
 from typing import Callable, NamedTuple
 
 from memd.core.schema import now_ms
-from memd.storage.objectstore import PreconditionFailed
+from memd.storage.objectstore import ObjectStore, PreconditionFailed, unwritten
+
+_log = logging.getLogger(__name__)
 
 _UNKNOWN = object()   # a sidecar version not read yet
 
@@ -92,6 +95,7 @@ class AuditLog:
     # history you deliberately discarded.
     _chain_start = "0" * 64
     rotate_bytes = ROTATE_BYTES
+    _cut: int | None = None   # where a torn tail starts, until _repair cuts it off
 
     def __init__(self, store, key: str, envelope=None, rotate_bytes: int | None = None):
         self.store = store
@@ -310,6 +314,7 @@ class AuditLog:
         cold path so the expensive full read is paid at most once per ledger."""
         size = self._size()
         raw = None
+        durable = 0   # the ledger was fsynced up to here, says the sidecar
         try:
             if hasattr(self.store, "get_versioned"):
                 got = self.store.get_versioned(self._state_key())
@@ -327,16 +332,82 @@ class AuditLog:
                 if int(st.get("bytes", -1)) == size and isinstance(st.get("h"), str) and st["h"]:
                     self._tail_hash = str(st["h"])  # O(1): no ledger read at all
                     return self._tail_hash
+                durable = int(st.get("bytes", 0) or 0)
             except Exception:
                 pass
         # cold path: sidecar absent (first open / upgrade) or stale (crash
-        # between append and checkpoint). Decode properly so an encrypted
-        # ledger yields its real tail instead of resetting the chain.
+        # between append and checkpoint, or a power cut: it is never
+        # fsynced). Decode properly so an encrypted ledger yields its real
+        # tail instead of resetting the chain.
+        self._count_segments()
         data = self.store.get(self.key) or b""
+        torn = self._torn_at(data, durable)
+        if torn is not None:
+            self._cut = torn
+            data = data[:torn]
         self._tail_hash = self._last_hash(self._decode(data))
-        if data:
+        if self._segments and self._tail_hash == "0" * 64:
+            # sealed just before: the chain goes on from the last segment
+            self._tail_hash = self._last_hash(self._decode(
+                self.store.get(self._seg_key(self._segments - 1)) or b""))
+        if data and self._cut is None:
             self._checkpoint(size)  # heal: the next open is O(1)
         return self._tail_hash
+
+    def _count_segments(self) -> None:
+        """(cold path) Sealed segments the sidecar does not know of. Without
+        them the next rotation overwrote one, and its entries were gone."""
+        try:
+            names = [k[len(self.key) + 1:] for k in self.store.list(self.key + ".")]
+        except Exception:  # noqa: BLE001 - as many as the sidecar says
+            return
+        found = sorted(int(n) for n in names if len(n) >= 5 and n.isdigit())
+        if not found:
+            return
+        self._segments = max(self._segments, found[-1] + 1)
+        # the window that is left: the unbroken run of numbers up to the last
+        # (a power cut can bring one pruned segment back, and not the next)
+        first = next((n for n, m in zip(found[:0:-1], found[-2::-1]) if m != n - 1), found[0])
+        if first > self._pruned:
+            self._pruned = first
+            self._chain_start = self._first_prev(self._seg_key(first)) or self._chain_start
+
+    def _torn_at(self, data: bytes, durable: int) -> int | None:
+        """Where a write that a crash or a power cut tore starts at the end
+        of the ledger (a local file); None if none did. An entry appended
+        behind it did not read, and the chain never verified again.
+
+        Only what no fsync covered may go: an entry cut short with nothing
+        behind it, or one with a hole (see objectstore.unwritten) past the
+        `durable` bytes. Anything else that does not read stays, and
+        verify() reports it."""
+        if not data or getattr(type(self.store), "open_log", None) in (None, ObjectStore.open_log):
+            return None   # an append to an object store is whole or absent
+        framed = self.envelope is not None and self.envelope.enabled and data[:1] != b"{"
+        i = 0
+        while i < len(data):
+            if framed:
+                end = i + 4 + int.from_bytes(data[i : i + 4], "big")
+                if end > len(data):
+                    return i
+                if unwritten(data, i, end if end > i + 4 else min(len(data), ((i + 3) // 512 + 1) * 512)):
+                    return i if i >= durable else None
+            else:
+                nl = data.find(b"\n", i)
+                end = len(data) if nl < 0 else nl + 1
+                if nl < 0 or b"\0" in data[i:end]:
+                    return i if i >= durable or b"\0" not in data[i:end] else None
+            i = end
+        return None
+
+    def _repair(self) -> None:
+        """(before this ledger writes - so by the namespace's writer) Cut a
+        torn tail off (see _torn_at)."""
+        if self._cut is not None:
+            self.store.truncate(self.key, self._cut)
+            self._cut = None
+            _log.warning("memd: cut the entries of an interrupted write off the end of the audit "
+                         "ledger %s", self.key)
 
     @staticmethod
     def _last_hash(data: bytes) -> str:
@@ -350,6 +421,7 @@ class AuditLog:
 
     def append(self, actor: str, action: str, target: str, detail: dict | None = None) -> None:
         with self._lock:
+            self._repair()
             self.store.append(self.key, self._seal(actor, action, target, detail))
             self._checkpoint()
             self._maybe_rotate()
@@ -364,7 +436,8 @@ class AuditLog:
         seen: set[str] = set()
         plain_at: int | None = None
         encrypted = self.envelope is not None and self.envelope.enabled
-        keys = [self._seg_key(n) for n in range(self._segments)] + [self.key]
+        # (a pruned segment that a power cut brought back is not read)
+        keys = [self._seg_key(n) for n in range(self._pruned, self._segments)] + [self.key]
         for k in keys:
             try:
                 blob = self.store.get(k)
@@ -443,6 +516,7 @@ class BufferedAuditLog(AuditLog):
             self._buffer.clear()
             self._since = 0
             try:
+                self._repair()
                 # append() returns the new size, so neither the checkpoint nor
                 # the rotate check needs to re-measure it. Letting each call
                 # _size() cost two extra round trips per flush on a remote
@@ -496,6 +570,7 @@ def read_verified(store, key: str, envelope=None) -> VerifiedLedger:
         if raw:
             st = json.loads(raw.decode())
             log._segments = int(st.get("segs", 0) or 0)
+            log._pruned = int(st.get("pruned", 0) or 0)
             log._chain_start = str(st.get("chain_start") or "0" * 64)
     except Exception:  # noqa: BLE001 - no usable sidecar: the live object alone, anchored at zero
         pass

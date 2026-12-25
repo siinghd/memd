@@ -303,7 +303,7 @@ class LogWriter(ABC):
     def close(self) -> None: ...
 
 
-def _fsync_dir(path: str) -> None:
+def sync_dir(path: str) -> None:
     """Make the entries of directory `path` durable (best effort: not every
     filesystem can fsync a directory)."""
     try:
@@ -330,7 +330,7 @@ def make_dirs(path: str) -> None:
         p = parent
     os.makedirs(path, exist_ok=True)
     for d in reversed(missing):
-        _fsync_dir(os.path.dirname(d))
+        sync_dir(os.path.dirname(d))
 
 
 def _write_all(f, data: bytes) -> None:
@@ -339,6 +339,29 @@ def _write_all(f, data: bytes) -> None:
     view = memoryview(data)
     while view:
         view = view[f.write(view):]
+
+
+_SECTOR = 512   # the unit a disk writes whole
+
+
+def unwritten(data: bytes, start: int, stop: int) -> bool:
+    """Whether data[start:stop], a frame at that offset of a log FILE, holds
+    a sector that never reached the disk.
+
+    A power cut keeps any subset of the sectors that no fsync covered, and
+    the size of the file can persist without them: they then read as zeros.
+    So a frame can have its full length and not its bytes. Its part of a
+    sector is all zeros in no frame memd wrote: JSON has no zero byte, and a
+    ciphertext that ends in a sector by k bytes is zero there with a chance
+    of 256**-k. (The first two bytes of a length prefix are zero in most
+    frames and tell nothing.)"""
+    at = start
+    while at < stop:
+        end = min(stop, (at // _SECTOR + 1) * _SECTOR)
+        if end - start > 2 and not data[at:end].strip(b"\0"):
+            return True
+        at = end
+    return False
 
 
 class LocalLogWriter(LogWriter):
@@ -352,7 +375,7 @@ class LocalLogWriter(LogWriter):
         # a fold deletes the log and this creates it again: without its
         # directory entry on disk, a power loss takes the whole new log, and
         # every write acked in it. Once per fold, never per write
-        _fsync_dir(os.path.dirname(path))
+        sync_dir(os.path.dirname(path))
 
     def write(self, data: bytes) -> int:
         """OS-visible at once (read-your-writes via any reader). One that
@@ -427,7 +450,7 @@ class LocalObjectStore(ObjectStore):
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, path)
-            _fsync_dir(os.path.dirname(path))
+            sync_dir(os.path.dirname(path))
         except BaseException:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -438,9 +461,10 @@ class LocalObjectStore(ObjectStore):
 
         put() costs two fsyncs - one for the file, one for the parent dir. On
         the write path that is ~2.7ms of the 10ms write-ack budget, paid for a
-        rebuildable hint. A crash may lose or stale the hint; the reader
-        detects that by size and recomputes, so only the rename atomicity
-        (never a torn hint) actually matters here.
+        rebuildable hint. A crash may lose or stale the hint, and a power cut
+        can leave it empty or with holes: the reader must take only a hint
+        that parses and that agrees with the size of the object, and
+        recompute otherwise.
         """
         _count_op("put_hint")
         path = self._path(key)
@@ -493,7 +517,7 @@ class LocalObjectStore(ObjectStore):
                 os.link(tmp, path)
             except FileExistsError:
                 return False
-            _fsync_dir(os.path.dirname(path))
+            sync_dir(os.path.dirname(path))
             return True
         finally:
             try:
@@ -528,6 +552,7 @@ class LocalObjectStore(ObjectStore):
                 f.flush()
                 os.fsync(f.fileno())
             os.unlink(path)
+            sync_dir(os.path.dirname(path))   # not random bytes under a live name
         except FileNotFoundError:
             pass
 
@@ -582,7 +607,7 @@ class LocalObjectStore(ObjectStore):
                     os.fsync(f.fileno())
                 raise
             if start == 0:
-                _fsync_dir(os.path.dirname(path))   # possibly created just now
+                sync_dir(os.path.dirname(path))   # possibly created just now
             return f.tell()
 
     def size(self, key: str) -> int:
@@ -647,6 +672,9 @@ class LocalObjectStore(ObjectStore):
         base = self._path(prefix.rstrip("/")) if prefix else None
         if base and os.path.isdir(base):
             shutil.rmtree(base, ignore_errors=True)
+        if base:
+            # a power cut must not bring back what the caller will call gone
+            sync_dir(os.path.dirname(base) if not os.path.isdir(base) else base)
         return n
 
     def copy(self, src: str, dst: str) -> None:
