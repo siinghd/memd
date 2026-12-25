@@ -307,3 +307,78 @@ def test_a_disk_that_was_full_for_a_moment_does_not_break_the_ledger(tmp_path, m
         assert [e["target"] for e in m.audit.read() if e["action"] == "add"] == ids
     finally:
         m.close()
+
+
+# ------------------------------------------------------------------ rotation
+
+
+class FailingDelete(LocalObjectStore):
+    """Emptying the live ledger raises `left` times: after it did it, or not."""
+    left = 0
+    done = True
+
+    def truncate(self, key, size):
+        if self.left and key == KEY:
+            self.left -= 1
+            if self.done:
+                super().truncate(key, size)
+            raise OSError(errno.EIO, "I/O error")
+        return super().truncate(key, size)
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+@pytest.mark.parametrize("done", [False, True])
+def test_a_rotation_that_fails_to_empty_the_ledger_loses_nothing(tmp_path, encrypted, done):
+    store = FailingDelete(str(tmp_path / "s"))
+    env = LocalKeyEnvelope(str(tmp_path / "k")) if encrypted else None
+    log = BufferedAuditLog(store, KEY, env, flush_every=1)
+    log.rotate_bytes = 1500
+    store.left, store.done = 3, done
+    want = [f"t{i}" for i in range(40)]
+    for t in want:
+        log.append("a", "add", t)
+    assert store.left == 0
+    assert _targets(log) == want and log.verify()
+    again = BufferedAuditLog(store, KEY, env, flush_every=1)
+    assert _targets(again) == want and again.verify()
+
+
+def test_a_ledger_that_cannot_be_emptied_for_long_still_prunes_in_order(tmp_path, monkeypatch):
+    monkeypatch.setattr(AuditLog, "KEEP_SEGMENTS", 3)
+    store = FailingDelete(str(tmp_path / "s"))
+    log = BufferedAuditLog(store, KEY, None, flush_every=1)
+    log.rotate_bytes = 1500
+    for i in range(200):
+        if i == 60:
+            assert log._pruned
+            store.left, store.done = 5, False
+        log.append("a", "add", f"t{i}")
+        got = _targets(log)
+        assert got == [f"t{k}" for k in range(i + 1 - len(got), i + 1)] and log.verify()
+        assert len(got) == i + 1 or log._segments - log._pruned >= 2
+    assert store.left == 0 and log._pruned == log._segments - 3
+    assert sorted(k for k in store.list("ns/n") if k[-1].isdigit()) == [
+        log._seg_key(n) for n in range(log._pruned, log._segments)]
+
+
+def test_a_ledger_that_cannot_be_emptied_keeps_its_older_segments(tmp_path, monkeypatch):
+    monkeypatch.setattr(AuditLog, "KEEP_SEGMENTS", 3)
+    store = FailingDelete(str(tmp_path / "s"))
+    log = BufferedAuditLog(store, KEY, None, flush_every=1)
+    log.rotate_bytes = 1500
+    n = 0
+    while log._segments < 1:
+        log.append("a", "add", f"t{n}")
+        n += 1
+    store.left, store.done = 10 ** 9, False
+    for i in range(n, n + 30):
+        log.append("a", "add", f"t{i}")
+    assert _targets(log) == [f"t{i}" for i in range(n + 30)] and log.verify()
+
+
+def test_an_entry_for_a_ledger_that_was_put_away_is_counted(tmp_path):
+    log = BufferedAuditLog(LocalObjectStore(str(tmp_path / "s")), KEY, None)
+    log.discard()
+    before = _dropped()
+    log.append("a", "add", "late")
+    assert _dropped() == before + 1 and not log.waiting()
