@@ -15,6 +15,7 @@ Providers: LLMExtractor (BYO OpenAI-compatible key) and HeuristicExtractor
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -117,6 +118,43 @@ def min_source_tier(records: list[MemoryRecord]) -> Source:
     return min((r.provenance.source for r in records), key=lambda s: int(s))
 
 
+def _value_slug(s: str, max_len: int) -> str:
+    """slug(s, max_len), with a hash of the whole text when it is cut: two
+    long statements with the same start must not share a key."""
+    full = slug(s, len(s) * 4)  # folding can lengthen a text
+    if len(full) <= max_len:
+        return full
+    return f"{full[:max_len]}_{hashlib.sha256(full.encode()).hexdigest()[:8]}"
+
+
+_TEXT = r".{1,400}?"  # bounded: a pattern stays linear in the length of a turn
+# the end of a value: punctuation only before a space, so that "python3.12"
+# and "./ship.sh" are not cut at their dot
+_END = r"(?:[.,;!](?=[\s\"'`)\]]|$)|$)"
+# the words that may stand between "I" and "work": all others ("not", "no
+# longer", "used to", "would love to") make it no statement of a current job
+_AT_WORK = (r"(?:(?:now|currently|presently|still|just|recently|also|actually|really|mainly|mostly|"
+            r"do|have been|(?:started|began)(?: to)?)\s+){0,3}?")
+_NAME = r"[A-Z][\w'-]*"
+# capitalised words after "call me" / "my name is" that are not a name
+_NOT_A_NAME = frozenset("""
+    monday tuesday wednesday thursday friday saturday sunday mon tue tues wed thu thur thurs fri sat sun
+    today tonight tomorrow later soon now again back asap anytime sometime whenever when if once after before
+    at on in by from maybe please not no never
+""".split())
+# a value that starts with one of these is no value ("my editor is not vim",
+# "I work for a bank", "I moved to the new office")
+_NEGATIONS = frozenset("not no never none neither".split())
+_DETERMINERS = frozenset("a an the my your his her its our their this that these those".split())
+_NOT = r"\b(?:not|never|cannot|dont|doesnt|didnt)|n['’]t"
+_NEGATED_BEFORE = re.compile(rf"(?:{_NOT})\s+(?:\w+\s+)?$", re.I)
+# "always"/"never" after these words is a remark, not a rule: "not always",
+# "I have never been", "it always crashes" (but "let's always ...")
+_REMARK_BEFORE = re.compile(
+    rf"(?:{_NOT}|(?<!\blet)['’](?:ve|s|re|m)|\b(?:almost|nearly|hardly|have|has|had|am|is|are|was|were|be|been|"
+    r"it|he|she|they|who|which|that))\s+$", re.I)
+
+
 class HeuristicExtractor(Extractor):
     """High-precision pattern extraction. Zero keys, zero network.
 
@@ -126,28 +164,32 @@ class HeuristicExtractor(Extractor):
 
     name = "heuristic"
 
+    # (pattern, entity key). A key that ends with "." is completed with the
+    # statement (_full_key). The names are case-sensitive: with re.I,
+    # "call me tomorrow" made "tomorrow" the user's name.
     _PATTERNS: list[tuple[re.Pattern, str]] = [
         # identity
-        (re.compile(r"\bmy name is\s+([A-Z][\w'-]*(?:\s[A-Z][\w'-]*)?)", re.I), "user.name"),
-        (re.compile(r"\b(?:call me|i(?:'m| am) called)\s+([A-Z][\w'-]*)", re.I), "user.name"),
+        (re.compile(rf"\b(?i:my name is)[ \t]+({_NAME}(?:[ \t](?!I\b){_NAME})?)"), "user.name"),
+        (re.compile(rf"\b(?i:call me|i(?:['’]m| am) called)[ \t]+({_NAME})"), "user.name"),
         # employment
-        (re.compile(r"\bi\s+(?:\w+\s+){0,3}?work(?:ed|ing)?\s+(?:at|for)\s+([A-Za-z0-9&.-]+)", re.I), "user.employer"),
+        (re.compile(rf"\bi\s+{_AT_WORK}work(?:ing)?\s+(?:at|for)\s+([A-Za-z0-9&.-]+)", re.I), "user.employer"),
         (re.compile(r"\bmy employer is\s+([A-Za-z0-9&.-]+)", re.I), "user.employer"),
         # location
-        (re.compile(r"\bi\s+(?:live|moved|relocated)\s+(?:to|in)\s+([A-Za-z .'-]+?)(?:[.,;!]|$)", re.I), "user.city"),
+        (re.compile(rf"\bi\s+(?:live|moved|relocated)\s+(?:to|in)\s+([A-Za-z .'-]{{1,100}}?){_END}", re.I), "user.city"),
         # deployment / tooling
-        (re.compile(r"\bwe\s+(?:deploy|ship|release)\s+(?:with|using|via)\s+(.+?)(?:[.,;!]|$)", re.I), "team.deploy_cmd"),
-        (re.compile(r"\bthe\s+(?:deploy|deployment)\s+command\s+is\s+(.+?)(?:[.,;!]|$)", re.I), "team.deploy_cmd"),
-        (re.compile(r"\bthe\s+(?:build|test|run)\s+command\s+is\s+(.+?)(?:[.,;!]|$)", re.I), "repo.build_cmd"),
+        (re.compile(rf"\bwe\s+(?:deploy|ship|release)\s+(?:with|using|via)\s+({_TEXT}){_END}", re.I), "team.deploy_cmd"),
+        (re.compile(rf"\bthe\s+(?:deploy|deployment)\s+command\s+is\s+({_TEXT}){_END}", re.I), "team.deploy_cmd"),
+        (re.compile(rf"\bthe\s+(build|test|run)\s+command\s+is\s+({_TEXT}){_END}", re.I), "repo."),
         # editors
         (re.compile(r"\bmy editor is\s+([\w.-]+)", re.I), "user.editor"),
         (re.compile(r"\b(?:i|we)\s+(?:switched|moved)\s+(?:my |our )?editor\s+to\s+([\w.-]+)", re.I), "user.editor"),
         (re.compile(r"\bi\s+use\s+([\w.-]+)\s+as\s+my\s+editor", re.I), "user.editor"),
         # preferences
-        (re.compile(r"\bwe\s+use\s+(.+?)\s+(?:for|to)\s+(\w+)", re.I), None),
-        (re.compile(r"\b(?:i|we)\s+(?:prefer|like)\s+(.+?)(?:[.,;!]|$)", re.I), None),
-        (re.compile(r"\b(?:i|we)\s+(?:hate|dislike|avoid|don't like|do not like)\s+(.+?)(?:[.,;!]|$)", re.I), None),
-        (re.compile(r"\b(?:always|never)\s+([a-z].*?)(?:[.,;!]|$)", re.I), None),
+        (re.compile(rf"\bwe\s+use\s+(.{{1,100}}?)\s+(?:for|to)\s+(.{{1,200}}?){_END}", re.I), "tool."),
+        (re.compile(rf"\b(?:i|we)\s+(?:prefer|like)\s+({_TEXT}){_END}", re.I), "user.pref."),
+        (re.compile(rf"\b(?:i|we)\s+(?:hate|dislike|avoid|don['’]t like|do not like)\s+({_TEXT}){_END}", re.I),
+         "user.avoid."),
+        (re.compile(rf"\b(always|never)\s+(?!mind\b)([a-z].{{0,400}}?){_END}", re.I), "policy."),
         # contact / environment
         (re.compile(r"\bmy\s+(?:email|e-mail)\s+is\s+(\S+@\S+)", re.I), "user.email"),
         (re.compile(r"\bmy\s+(?:timezone|tz)\s+is\s+([\w/+_-]+)", re.I), "user.timezone"),
@@ -166,48 +208,77 @@ class HeuristicExtractor(Extractor):
             subject_id = rec.scope.user or rec.scope.agent or rec.scope.org or "the user"
             subject = name_map.get(subject_id, subject_id)
             for pat, key in self._PATTERNS:
-                m = pat.search(text)
-                if not m:
+                groups = self._first_statement(pat, key, text)
+                if groups is None:
                     continue
-                groups = [g.strip() for g in m.groups() if g and g.strip()]
-                if not groups:
-                    continue
-                if key is None:
-                    key = self._dynamic_key(pat, groups)
+                key = self._full_key(key, groups)
                 nkey = normalize_entity_key(key) if key else ""
                 ekeys = [nkey] if nkey else []
                 content = self._third_person(nkey, subject, groups)
                 facts.append(
                     ExtractedFact(content=content, entity_keys=ekeys, lineage=[rec.id])
                 )
-        seen: set[str] = set()
+        # a repeat of the latest value on its key adds nothing; a value that
+        # comes back after another one is a change, and one user's statement
+        # is not a repeat of another's
+        scopes = {r.id: (r.scope.org, r.scope.agent, r.scope.user) for r in records}
+        latest: dict[tuple, str] = {}
         out = []
         for f in facts:
-            k = f.content.lower()
-            if k in seen:
+            slot = (scopes[f.lineage[0]], tuple(f.entity_keys))
+            if latest.get(slot) == f.content.lower():
                 continue
-            seen.add(k)
+            latest[slot] = f.content.lower()
             out.append(f)
         return out
 
     @staticmethod
-    def _batch_names(records: list[MemoryRecord]) -> dict[str, str]:
+    def _first_statement(pat: re.Pattern, key: str, text: str) -> list[str] | None:
+        """The groups of the first match in `text` that states a fact. A
+        match that a word around it turns into another meaning is skipped:
+        no fact is better than a wrong one, which would supersede the right
+        one (the raw turn is kept in any case)."""
+        for m in pat.finditer(text):
+            groups = [g.strip() for g in m.groups() if g and g.strip()]
+            if len(groups) < pat.groups:
+                continue
+            before = text[max(0, m.start() - 40):m.start()]
+            first, *rest = groups[-1].split()
+            word = first.strip(".,;:!?\"'`").lower()
+            if key == "policy.":
+                if _REMARK_BEFORE.search(before):
+                    continue
+            elif key == "user.name":
+                if word in _NOT_A_NAME or _NEGATED_BEFORE.search(before):
+                    continue
+            elif not key.startswith(("tool.", "user.pref.", "user.avoid.")):
+                if word in _NEGATIONS:
+                    continue
+                # "the Netherlands", but not "the new office"
+                if key in ("user.employer", "user.city", "user.editor") and word in _DETERMINERS \
+                        and not (rest and rest[0][0].isupper()):
+                    continue
+            return groups
+        return None
+
+    @classmethod
+    def _batch_names(cls, records: list[MemoryRecord]) -> dict[str, str]:
         names: dict[str, str] = {}
         for rec in records:
             sid = rec.scope.user or rec.scope.agent
             if not sid:
                 continue
-            m = re.search(r"\bmy name is\s+([A-Z][\w'-]*(?:\s[A-Z][\w'-]*)?)", rec.content, re.I)
-            if not m:
-                m = re.search(r"\b(?:call me|i(?:'m| am) called)\s+([A-Z][\w'-]*)", rec.content, re.I)
-            if m:
-                names.setdefault(sid, m.group(1).strip())
+            for pat, key in cls._PATTERNS:
+                groups = cls._first_statement(pat, key, rec.content) if key == "user.name" else None
+                if groups:
+                    names.setdefault(sid, groups[0])
+                    break
         return names
 
     @staticmethod
     def _third_person(key: str, subject: str, groups: list[str]) -> str:
         x = groups[0].strip().rstrip(".,;!")
-        y = groups[1].strip() if len(groups) > 1 else ""
+        y = groups[1].strip().rstrip(".,;!") if len(groups) > 1 else ""
         if key == "user.name":
             return f"{subject} is called {x}"
         if key == "user.employer":
@@ -216,8 +287,8 @@ class HeuristicExtractor(Extractor):
             return f"{subject} lives in {x}"
         if key == "team.deploy_cmd":
             return f"the team deploys with {x}"
-        if key == "repo.build_cmd":
-            return f"the build command is {x}"
+        if key.startswith("repo."):
+            return f"the {x.lower()} command is {y}"
         if key == "user.editor":
             return f"{subject}'s editor is {x}"
         if key == "user.email":
@@ -233,22 +304,20 @@ class HeuristicExtractor(Extractor):
         if key.startswith("user.avoid."):
             return f"{subject} avoids {x}"
         if key.startswith("policy."):
-            return f"policy: {x}"
+            return f"policy: {x.lower()} {y}"
         return f"{subject}: {x}"
 
     @staticmethod
-    def _dynamic_key(pat: re.Pattern, groups: list[str]) -> str:
-        pats = pat.pattern
-        if "for|to" in pats:
-            return f"tool.{slug(groups[-1])}"
-        if "prefer|like" in pats:
-            return f"user.pref.{slug(groups[0], 24)}"
-        if "hate|dislike" in pats:
-            return f"user.avoid.{slug(groups[0], 24)}"
-        if "always|never" in pats:
-            head = slug(groups[0].split()[0] if groups[0].split() else "rule", 16)
-            return f"policy.{head}"
-        return GENERIC_ENTITY_KEY
+    def _full_key(key: str, groups: list[str]) -> str:
+        if key == "repo.":
+            return f"repo.{groups[0].lower()}_cmd"
+        if key in ("user.pref.", "user.avoid."):
+            return key + _value_slug(groups[0], 24)
+        if key in ("tool.", "policy."):
+            # a policy is keyed on the whole rule, without "always"/"never":
+            # "never X" replaces "always X", and no other rule
+            return key + _value_slug(groups[1], 40)
+        return key
 
 
 class LLMExtractor(Extractor):
