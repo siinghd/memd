@@ -126,7 +126,7 @@ python ../local_server.py -- npx tsx 01_quickstart.ts
 
 Every method accepts per-call options: `namespace` (overrides the client's), `signal`, `timeoutMs` and `retries`.
 
-An id or a namespace that is empty, or that has a `.` or `..` path segment, causes a `TypeError`, and the client sends no request. All other characters are permitted, for example `slack/C1/99` as a session id (this one needs a server later than 0.5.2).
+An id or a namespace that is empty, or that has a `.` or `..` path segment, causes a `TypeError`, and the client sends no request. All other characters are permitted, for example `slack/C1/99` as a session id or a record id (a slash needs a server later than 0.5.2).
 
 | Method | Route | Returns |
 |---|---|---|
@@ -151,7 +151,7 @@ An id or a namespace that is empty, or that has a `.` or `..` path segment, caus
 | `status(opts?)` | `GET /v1/status` | `ServerStatus` |
 | `health(opts?)` | `GET /health` | `HealthResult` |
 
-Request fields keep the server's names (`user_id`, `session_id`, `budget_tokens`, `entity_keys`, …). `null` and `undefined` both mean "use the server default".
+Request fields keep the server's names (`user_id`, `session_id`, `budget_tokens`, `entity_keys`, …). `null` and `undefined` both mean "use the server default". An empty scope id (`user_id: ""`, and the same for `session_id`, `agent_id` and `org_id`) is an error (422) with a server later than 0.5.2. An older server reads an empty `user_id` as "all users".
 
 `search` and `pack` pack their results into `budget_tokens` (server default 12,000) as `packed_context`. The layout is the server's `packing` setting. A call can give `packing`:
 

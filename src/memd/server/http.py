@@ -21,6 +21,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
+from starlette.convertors import PathConvertor, register_url_convertor
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
@@ -38,7 +39,14 @@ from memd.engine.memory import (
     forget_fingerprint,
 )
 from memd.metrics import METRICS
-from memd.server.auth import FailureLimiter, KeyStore, Principal, RateLimiter, client_identity
+from memd.server.auth import (
+    FailureLimiter,
+    KeyStore,
+    Principal,
+    RateLimiter,
+    client_identity,
+    has_dot_segment,
+)
 from memd.storage.engine import NamespaceBusyError
 
 _log = logging.getLogger("memd.http")
@@ -51,6 +59,12 @@ CLOSE_THREADS = 40
 # epoch ms in the signed 64 bits the index can hold: a larger value was a 500
 # from the SQLite driver on a read, and unreplayable on a write
 TimeMs = Annotated[int, Field(ge=-2**63, le=2**63 - 1)]
+
+# A scope id, or null for "not set". An empty string (an unset variable in the
+# client) is a 422: it has no safe reading. As "not set", a search or a forget
+# covered every user; as a value, a write stored a record without an owner,
+# which every user sees.
+ScopeId = Annotated[str | None, Field(min_length=1)]
 
 # Read replicas: a read opts into eventual consistency with
 # this header (or ?consistency=eventual), optionally bounding how stale the
@@ -101,10 +115,10 @@ def _served_headers(response: Response, info: dict | None) -> None:
 class EventIn(BaseModel):
     content: str = Field(min_length=1, max_length=1_000_000)
     role: str = "user"
-    session_id: str | None = None
-    user_id: str | None = None
-    agent_id: str | None = None
-    org_id: str | None = None
+    session_id: ScopeId = None
+    user_id: ScopeId = None
+    agent_id: ScopeId = None
+    org_id: ScopeId = None
     source: str | None = None
     actor_id: str | None = None
     t_event: TimeMs | None = None
@@ -120,10 +134,10 @@ class MemoryIn(BaseModel):
     content: str = Field(min_length=1, max_length=100_000)
     kind: str = Kind.FACT
     entity_keys: list[str] | None = None
-    session_id: str | None = None
-    user_id: str | None = None
-    agent_id: str | None = None
-    org_id: str | None = None
+    session_id: ScopeId = None
+    user_id: ScopeId = None
+    agent_id: ScopeId = None
+    org_id: ScopeId = None
     source: str = "agent"
     actor_id: str | None = None
     t_event: TimeMs | None = None
@@ -149,10 +163,10 @@ class SearchIn(BaseModel):
     budget_tokens: int = Field(default=DEFAULT_BUDGET_TOKENS, ge=64, le=128_000)
     as_of: TimeMs | None = None
     kinds: list[str] | None = Field(default=None, max_length=len(Kind.ALL))
-    user_id: str | None = None
-    session_id: str | None = None
-    agent_id: str | None = None
-    org_id: str | None = None
+    user_id: ScopeId = None
+    session_id: ScopeId = None
+    agent_id: ScopeId = None
+    org_id: ScopeId = None
     include_quarantined: bool = False
     # the packed context's layout, "sessions" or "flat" (any case); None =
     # the server's `packing` config
@@ -174,10 +188,10 @@ class FindIn(BaseModel):
     kinds: list[str] | None = Field(default=None, max_length=len(Kind.ALL))
 
     _ck = field_validator("kinds")(_validate_kinds)
-    user_id: str | None = None
-    session_id: str | None = None
-    agent_id: str | None = None
-    org_id: str | None = None
+    user_id: ScopeId = None
+    session_id: ScopeId = None
+    agent_id: ScopeId = None
+    org_id: ScopeId = None
     confirm: bool = False  # forget only: two-phase like the MCP tool
     # forget confirm only: the preview's fingerprint - refused (409) if the
     # confirm would delete a different set
@@ -294,6 +308,11 @@ class _Instrument:
         # (label cardinality guard - see _route_label)
         route_label = _route_label(scope["path"])
         method_label = _method_label(scope["method"])
+        if has_dot_segment(scope["path"]):
+            # on every node, before a route or the cluster router can match
+            METRICS.inc("memd_dot_segment_requests_total",
+                        help="requests refused for a '.' or '..' path segment")
+            return await _error(404, "not found: the path has a '.' or '..' segment")(scope, receive, send)
         cl = Headers(scope=scope).get("content-length")
         if cl and cl.isdigit() and int(cl) > MAX_BODY_BYTES:
             METRICS.inc("memd_oversized_requests_total", route=route_label)
@@ -415,6 +434,18 @@ _NS_ROUTE_SHAPES = {
 _METHOD_LABELS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 
 
+class _IdConvertor(PathConvertor):
+    """A record or session id in a path: {x:memd_id}. The server decodes %2F
+    before it matches a route, so an id can hold a slash. "path" itself also
+    matches nothing at all (which hid the redirect of /memories/) and stops
+    at a line break."""
+
+    regex = "(?s:.+)"
+
+
+register_url_convertor("memd_id", _IdConvertor())
+
+
 def _route_label(path: str) -> str:
     """The route TEMPLATE a path matches, as a metric label - never a
     request-supplied string.
@@ -436,7 +467,9 @@ def _route_label(path: str) -> str:
             if len(shape) == len(rest) and all(
                     (seg != "") if want is None else seg == want for want, seg in zip(shape, rest)):
                 return label
-        # a session id may hold slashes ("slack/C1/99")
+        # an id may hold slashes ("slack/C1/99")
+        if len(rest) > 2 and rest[0] == "memories":
+            return _NS_ROUTE_SHAPES["memories", None]
         if len(rest) > 3 and rest[0] == "sessions" and rest[-1] == "close":
             return _NS_ROUTE_SHAPES["sessions", None, "close"]
     return "other"
@@ -749,6 +782,9 @@ def create_app(
         creds: HTTPAuthorizationCredentials | None = Depends(bearer),
     ) -> Principal:
         p = _authenticate(request, creds)
+        if p.pinned_user == "":
+            # stored by an earlier version, which read it as "not pinned"
+            raise HTTPException(403, "this key is pinned to an empty user; create a new key")
         if ns is not None and p.namespace not in ("*", ns):
             # AUTHZ, not authn: this key authenticated fine. Booking it as an
             # auth failure fed the anti-credential-stuffing limiter, whose
@@ -804,8 +840,8 @@ def create_app(
     def apply_scope(p: Principal, body_user: str | None, body_session: str | None):
         """Scope pinning: a user-pinned key cannot widen its scope. Cross-user
         reads require explicit scope_override capability."""
-        user = body_user or p.pinned_user
-        if body_user and p.pinned_user and body_user != p.pinned_user and not p.scope_override:
+        user = p.pinned_user if body_user is None else body_user
+        if body_user is not None and p.pinned_user and body_user != p.pinned_user and not p.scope_override:
             raise HTTPException(403, "key pinned to another user (scope_override required)")
         if user is None and not p.scope_override and p.pinned_user is None and p.namespace != "*":
             pass  # namespace-admin queries allowed; per-user keys always pin
@@ -907,7 +943,7 @@ def create_app(
             "latency_ms": res.latency_ms,
         }
 
-    @app.get("/v1/ns/{ns}/memories/{record_id}")
+    @app.get("/v1/ns/{ns}/memories/{record_id:memd_id}")
     def get_memory(ns: str, record_id: str, request: Request, response: Response,
                    history: bool = False, include_deleted: bool = False,
                    p: Principal = Depends(auth)):
@@ -932,7 +968,7 @@ def create_app(
         # an earlier version could store a NaN, which no JSON response holds
         return jsonsafe.finite_or_null(got)
 
-    @app.delete("/v1/ns/{ns}/memories/{record_id}")
+    @app.delete("/v1/ns/{ns}/memories/{record_id:memd_id}")
     def delete_memory(ns: str, record_id: str, hard: bool = False, p: Principal = Depends(auth)):
         # a hard delete of a soft-deleted record is how its text gets purged
         existing = engine.get(record_id, include_deleted=hard, namespace=ns)
@@ -988,12 +1024,8 @@ def create_app(
     def stats(ns: str, p: Principal = Depends(auth)):
         return engine.stats(namespace=ns)
 
-    # :path - the server decodes %2F before it matches a route, and a session
-    # id may hold a slash
-    @app.post("/v1/ns/{ns}/sessions/{session_id:path}/close")
+    @app.post("/v1/ns/{ns}/sessions/{session_id:memd_id}/close")
     async def close_session(ns: str, session_id: str, p: Principal = Depends(auth)):
-        if not session_id:  # (which {session_id} alone did not match)
-            raise HTTPException(404, "Not Found")
         # pinned keys constrain extraction to their user (blocks cross-user
         # session-id injection into the fact lane); override keys may target any
         heavy(ns, "close_session", p)

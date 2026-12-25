@@ -16,6 +16,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -72,6 +73,21 @@ def client_identity(host: str, forwarded_for: str | None) -> str:
                      "clients share one authentication-failure limit. If it is your proxy, set "
                      "FORWARDED_ALLOW_IPS to its address (SECURITY.md, hardening checklist)", host)
     return host
+
+
+def has_dot_segment(path: str) -> bool:
+    """Whether a decoded URL path has a "." or ".." segment ("\\" separates
+    too: some proxies read it as "/"). A client library or a proxy resolves
+    those, so DELETE /v1/ns/acme/memories/.. can arrive as DELETE /v1/ns/acme,
+    the crypto-shred of the namespace. No client of memd sends one."""
+    return any(seg in (".", "..") for seg in re.split(r"[/\\]", path))
+
+
+def require_user_pin(pinned_user: str | None) -> None:
+    """An empty pin (`--pin-user "$UNSET"`) read as "not pinned": the key saw
+    every user."""
+    if pinned_user == "":
+        raise ValueError("the user to pin a key to is empty; give a user id, or no pin")
 
 
 def hash_secret(secret: str) -> str:
@@ -254,6 +270,7 @@ class KeyStore:
 
     def create(self, namespace: str, name: str = "", pinned_user: str | None = None,
                scope_override: bool = False) -> tuple[str, str]:
+        require_user_pin(pinned_user)
         full, kid = generate_key(namespace)
         h = hash_secret(full.rsplit("_", 1)[1])
         with self._lock:

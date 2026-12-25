@@ -271,7 +271,16 @@ probe, the build fails.
   `MEMD_CLUSTER_SECRET` authenticates the routing header (HMAC over node,
   time, client, method and path, 60 s window), but it does not encrypt
   anything. Run the node-to-node network as a private segment. memd routes
-  a request without a valid signature like any client request.
+  a request without this header like any client request. It refuses (403
+  `bad_route_header`) a request whose signature does not verify, because its
+  path can be different from the path that the first node received. A
+  signature that verifies but is older than the window makes a client request.
+
+- **Dot segments in a path.** Each server refuses (404) a request path that
+  has a `.` or `..` segment, also in the encoded form (`%2e%2e`). Some HTTP
+  clients and proxies resolve these segments. Then the delete of a record
+  could become the delete of its namespace. A proxy in front of memd must
+  not resolve them: it must send the path without a change.
 
 - **Audit retention has a limit** (by default, 16 sealed segments of 64MB
   each). After that limit, memd drops the oldest segment and re-anchors the

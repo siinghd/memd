@@ -27,7 +27,9 @@ one server:
     timestamp, the original client address and an HMAC over them with the
     shared MEMD_CLUSTER_SECRET. The receiving node serves it LOCALLY (never
     re-forwards: no loops) and uses that client address for its
-    auth-failure throttle. Without a valid signature the header is ignored.
+    auth-failure throttle. The signature covers the method and the path: a
+    request whose signature does not verify is refused (403), because its
+    path may not be the one the entry node was asked for.
   - metering and auth happen once, on the node that executes the request:
     the entry node forwards the raw request (Authorization included) before
     any of its own handlers run, so usage is never counted twice.
@@ -60,9 +62,10 @@ import socket
 import threading
 import time
 from dataclasses import dataclass, field
+from urllib.parse import quote, unquote_to_bytes
 
 from memd.metrics import METRICS
-from memd.server.auth import client_identity
+from memd.server.auth import client_identity, has_dot_segment
 
 _log = logging.getLogger("memd.cluster")
 
@@ -74,7 +77,7 @@ CONSISTENCY_HEADER = "x-memd-read-consistency"
 REPLICA_UNAVAILABLE_HEADER = "x-memd-replica-unavailable"
 # the reads a replica may serve: POST .../search and GET .../memories/{id}
 _REPLICA_READS = (("POST", re.compile(r"^/v1/ns/[^/]+/search/?$")),
-                  ("GET", re.compile(r"^/v1/ns/[^/]+/memories/[^/]+/?$")))
+                  ("GET", re.compile(r"^/v1/ns/[^/]+/memories/(?s:.+)$")))
 _NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _NS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")   # memd.storage.engine._validate_ns
 # hop-by-hop headers (RFC 9110 7.6.1) plus the ones the client recomputes
@@ -103,6 +106,7 @@ class ClusterConfig:
                              "node: it signs proxied requests")
         if not self.advertise_url.startswith(("http://", "https://")):
             raise ValueError(f"advertise URL must be http(s)://host:port, got {self.advertise_url!r}")
+        _require_usable_url(self.advertise_url)
         self.advertise_url = self.advertise_url.rstrip("/")
 
     @property
@@ -130,6 +134,8 @@ class ClusterConfig:
             if _is_wildcard(h):
                 raise ValueError("binding all interfaces: set --advertise / MEMD_ADVERTISE_URL to the "
                                  "address other nodes reach this one at")
+            if ":" in h:
+                h = f"[{h}]"   # an IPv6 address
             advertise = f"http://{h}:{port or int(os.environ.get('MEMD_PORT', '8700'))}"
         return cls(node_id=node_id, advertise_url=advertise,
                    secret=os.environ.get("MEMD_CLUSTER_SECRET", ""),
@@ -138,12 +144,29 @@ class ClusterConfig:
 
 
 def _is_wildcard(host: str) -> bool:
-    """True for an unspecified address (0.0.0.0, ::, any spelling of them):
-    bound there, a node has no address other nodes could reach it at."""
+    """True for an unspecified address (0.0.0.0, ::, any spelling of them,
+    or no host): bound there, a node has no address other nodes could reach
+    it at."""
+    if not host:
+        return True
     try:
         return ipaddress.ip_address(host).is_unspecified
     except ValueError:      # a hostname
         return False
+
+
+def _require_usable_url(url: str) -> None:
+    """Refuse an advertise URL no peer could send to: the peers, not this
+    node, would fail - on each request they route here."""
+    import httpx
+
+    try:
+        u = httpx.URL(url)
+    except httpx.InvalidURL as ex:
+        raise ValueError(f"advertise URL {url!r} is not valid ({ex}); an IPv6 address needs "
+                         "brackets: http://[::1]:8700") from None
+    if not u.host or u.query or u.fragment:
+        raise ValueError(f"advertise URL must be http(s)://host:port, got {url!r}")
 
 
 def node_of(holder: str) -> str | None:
@@ -419,6 +442,10 @@ def _json(status: int, detail: str, code: str, headers: list | None = None):
     return {"type": "http.response.start", "status": status, "headers": hdrs + (headers or [])}, body
 
 
+class BadRouteHeader(Exception):
+    """An X-Memd-Route header whose signature does not verify."""
+
+
 class OwnerDiedMidStream(RuntimeError):
     """A proxied response broke after its start was sent. Raised out of the
     app, so that the ASGI server drops the connection without the end of the
@@ -489,6 +516,10 @@ class ClusterMiddleware:
         return replay
 
     def _verified_route(self, scope) -> dict | None:
+        """The peer that routed the request here, or None for a direct one.
+        BadRouteHeader: neither. A header that verifies but is too old (a
+        clock that is off, a slow request) is a direct request: its path is
+        the one that was signed."""
         raw = None
         for k, v in scope.get("headers") or []:
             if k == ROUTE_HEADER.encode():
@@ -499,12 +530,16 @@ class ClusterMiddleware:
             node, ts, client, sig = raw.split("|")
             ok = hmac.compare_digest(sig, _sign(self.cfg.secret, node, ts, client,
                                                 scope["method"], scope["path"]))
-            fresh = abs(time.time() - float(ts)) <= _ROUTE_MAX_SKEW_S
+            fresh = ok and abs(time.time() - float(ts)) <= _ROUTE_MAX_SKEW_S
         except Exception:
             ok = fresh = False
-        if not (ok and fresh):
+        if not fresh:
             METRICS.inc("memd_router_bad_route_header_total",
-                        help="X-Memd-Route headers that failed verification (ignored)")
+                        help="X-Memd-Route headers that failed verification (refused, or "
+                             "ignored if only too old)")
+        if not ok:
+            raise BadRouteHeader
+        if not fresh:
             return None
         return {"node": node, "client": client}
 
@@ -533,6 +568,16 @@ class ClusterMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+        try:
+            routed = self._verified_route(scope)
+        except BadRouteHeader:
+            # not served as a direct request: an entry node's HTTP client can
+            # have made another path of the one it signed
+            return await self._send_json(
+                send, 403, "the X-Memd-Route header does not verify (every node needs the same "
+                "MEMD_CLUSTER_SECRET)", "bad_route_header")
+        if has_dot_segment(scope["path"]):
+            return await self.app(scope, receive, send)   # which refuses it (404)
         ns = namespace_of_path(scope["path"])
         if ns is None or not _NS_RE.fullmatch(ns):
             # not a namespace route, or not a valid namespace name: the app
@@ -544,7 +589,6 @@ class ClusterMiddleware:
         body = await self._read_body(receive)
         if body is None:
             return await self._send_json(send, 413, "request body too large", "payload_too_large")
-        routed = self._verified_route(scope)
         if routed is not None:
             # a peer resolved this namespace to us: serve it, never forward
             # it again (no loops); throttle auth failures by the REAL client
@@ -660,10 +704,15 @@ class ClusterMiddleware:
     async def _proxy(self, d: Decision, ns: str, scope, body: bytes, send, client: str) -> str:
         import httpx
 
-        path = scope.get("raw_path") or scope["path"].encode()
-        url = d.url + path.decode("latin-1")
+        try:
+            base = httpx.URL(d.url)
+        except httpx.InvalidURL:
+            _log.warning("node %s advertises a URL that is not valid: %r", d.node, d.url)
+            return "unreachable"
+        target = scope.get("raw_path") or quote(scope["path"]).encode()
         if scope.get("query_string"):
-            url += "?" + scope["query_string"].decode("latin-1")
+            target += b"?" + scope["query_string"]
+        url = d.url + target.decode("latin-1")
         ts = f"{time.time():.3f}"
         sig = _sign(self.cfg.secret, self.cfg.node_id, ts, client, scope["method"], scope["path"])
         headers = [(k, v) for k, v in scope.get("headers") or [] if k.lower() not in _HOP]
@@ -671,7 +720,19 @@ class ClusterMiddleware:
         t0 = time.monotonic()
         http = self._http()
         try:
-            req = http.build_request(scope["method"], url, headers=headers, content=body)
+            try:
+                req = http.build_request(scope["method"], url, headers=headers, content=body)
+                sent = req.url.raw_path
+            except httpx.InvalidURL:
+                sent = b""
+            # httpx normalises a URL. Only its escaping may change: a path it
+            # resolved or cut is another request (a delete of a record became
+            # the shred of its namespace).
+            prefix = base.raw_path.rstrip(b"/")
+            if unquote_to_bytes(sent) != unquote_to_bytes(prefix + target):
+                await self._send_json(send, 400, "the request path or query is not a valid URL",
+                                      "validation_error")
+                return "done"
             resp = await self._await_response(d, ns, asyncio.ensure_future(http.send(req, stream=True)))
             if resp is None:
                 # it may have executed (or may, if it resumes - then fenced):
