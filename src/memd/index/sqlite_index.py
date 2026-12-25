@@ -678,8 +678,9 @@ class NamespaceIndex:
             c = self._con
             try:
                 ann_on = self.ann is not None and self.ann.tracking()
-                existing = (self._existing_ids(c, [rec.id for rec, _, _ in items])
-                            if self.lexical is not None or ann_on or self._vec_loaded else [])
+                stored = self._existing_ids(c, [rec.id for rec, _, _ in items])
+                existing = stored if self.lexical is not None or ann_on or self._vec_loaded else []
+                has_row = set(stored)
                 if self.lexical is not None:
                     # an upsert that overwrites an existing id (a native
                     # import keeps ids) changes a row the accelerator may
@@ -709,28 +710,34 @@ class NamespaceIndex:
                             rowid, rec.id, rec.kind, rec.content,
                             rec.scope.org, rec.scope.agent, rec.scope.user, rec.scope.session,
                             int(p.source), p.actor_id, p.session_id,
-                            json.dumps(p.lineage),
+                            json.dumps(p.lineage) if p.lineage else "[]",   # (mostly empty)
                             json.dumps(p.extractor.to_dict()) if p.extractor else None,
                             rec.time.t_event, rec.time.t_ingested, rec.time.valid_from,
                             rec.time.invalidated_at, rec.time.superseded_by,
-                            json.dumps(rec.entity_keys), rec.embedding_version,
-                            json.dumps(rec.meta), int(quarantined.get(rec.id, False)), int(rec.deleted),
+                            json.dumps(rec.entity_keys) if rec.entity_keys else "[]", rec.embedding_version,
+                            json.dumps(rec.meta) if rec.meta else "{}", int(quarantined.get(rec.id, False)), int(rec.deleted),
                             textnorm.fts_folded(rec.content),
                         ),
                     )
                     if rowid is not None:
                         rowid += 1  # (an overwrite leaves a gap: harmless)
-                    c.execute("DELETE FROM entities WHERE record_id=?", (rec.id,))
-                    c.executemany(
-                        "INSERT OR IGNORE INTO entities(entity_key, record_id) VALUES(?,?)",
-                        [(k, rec.id) for k in rec.entity_keys],
-                    )
-                    c.execute("DELETE FROM entity_segments WHERE entity_key IN (SELECT entity_key FROM entities WHERE record_id=?)", (rec.id,))
-                    segs = {(part, k) for k in rec.entity_keys for part in k.split(".") if part}
-                    c.executemany(
-                        "INSERT OR IGNORE INTO entity_segments(segment, entity_key) VALUES(?,?)",
-                        list(segs),
-                    )
+                    if rec.id in has_row:
+                        # (only then: `entities` has no index by record, so
+                        # this reads all of it)
+                        c.execute("DELETE FROM entities WHERE record_id=?", (rec.id,))
+                    has_row.add(rec.id)   # an id can come twice in one batch
+                    if rec.entity_keys:
+                        c.executemany(
+                            "INSERT OR IGNORE INTO entities(entity_key, record_id) VALUES(?,?)",
+                            [(k, rec.id) for k in rec.entity_keys],
+                        )
+                        # a key's segments never change, so none is deleted
+                        # first: that read the whole table for every record
+                        segs = {(part, k) for k in rec.entity_keys for part in k.split(".") if part}
+                        c.executemany(
+                            "INSERT OR IGNORE INTO entity_segments(segment, entity_key) VALUES(?,?)",
+                            list(segs),
+                        )
                     if rec.kind == "link":
                         lt = rec.meta.get("link_type", "refers_to")
                         dst = rec.meta.get("target")
@@ -1445,9 +1452,17 @@ class NamespaceIndex:
         args: list = []
         where = self._filter_where(f, args)
         args.append(limit)
+        by_id = order = ""
+        if f.entity_keys:
+            # By id: left alone, SQLite reads every current record through
+            # ix_rec_valid (23 ms at 10,000 records), and each remember() with
+            # a key and each session close asks several times. Equal times in
+            # the order they were written, as that plan gave them
+            by_id, order = "INDEXED BY sqlite_autoindex_records_1 ", ", rowid"
         with self._read() as _c:
             rows = _c.execute(
-                f"SELECT * FROM records WHERE {where} ORDER BY t_event DESC LIMIT ?", args  # nosec B608
+                f"SELECT * FROM records {by_id}WHERE {where} "  # nosec B608
+                f"ORDER BY t_event DESC{order} LIMIT ?", args
             ).fetchall()
         out = []
         for r in rows:

@@ -161,7 +161,7 @@ def test_other_sessions_cannot_evict_taint(tmp_path):
     try:
         m.add("page", session_id="mine", source="web", namespace="b")
         for i in range(10):
-            m.add("turn", session_id=f"s{i}", namespace="a")
+            m.add("turn", session_id=f"s{i}", namespace="a", source="agent")
         assert _tier(m, "mine", "b") == "web"
         assert len(m._taints) <= 3
     finally:

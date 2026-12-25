@@ -39,7 +39,10 @@ DEFAULT_BUCKETS = LATENCY_MS_BUCKETS
 
 
 def _labels_key(labels: dict[str, Any]) -> tuple:
-    return tuple(sorted((k, str(v)) for k, v in labels.items()))
+    if len(labels) == 1:   # most of them: only `ns`
+        [(k, v)] = labels.items()
+        return ((k, str(v)),)
+    return tuple(sorted([(k, str(v)) for k, v in labels.items()]))
 
 
 class _Series:

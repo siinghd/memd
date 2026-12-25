@@ -231,19 +231,20 @@ def require_storable(rec: MemoryRecord) -> None:
     textnorm.require_unicode(rec.to_dict(), "")
 
 
-# the types of an optional text field of a record that is as it should be
-_TEXT_OR_NONE = {str, type(None)}
-
-
 def _plain(rec: MemoryRecord) -> bool:
     """Every value of `rec` clearly has the type and the range the index
     needs. Only a shortcut: False means that _require_values() decides."""
     s, p, t, meta = rec.scope, rec.provenance, rec.time, rec.meta
-    return (type(meta) is dict and _is_expiry(meta.get("quarantine_expires")) and rec.kind != Kind.LINK
-            and type(rec.id) is type(rec.kind) is type(rec.content) is str
-            and {type(k) for k in rec.entity_keys} <= {str}
-            and {type(s.org), type(s.agent), type(s.user), type(s.session), type(p.actor_id),
-                 type(p.session_id), type(t.superseded_by), type(rec.embedding_version)} <= _TEXT_OR_NONE
+    # (loops, not sets of types: this runs for every record of every write)
+    for v in (rec.id, rec.kind, rec.content, *rec.entity_keys):
+        if type(v) is not str:
+            return False
+    for v in (s.org, s.agent, s.user, s.session, p.actor_id, p.session_id, t.superseded_by,
+              rec.embedding_version):
+        if v is not None and type(v) is not str:
+            return False
+    return (type(meta) is dict and (not meta or _is_expiry(meta.get("quarantine_expires")))
+            and rec.kind != Kind.LINK
             and is_time(t.t_event) and is_time(t.t_ingested)
             and (t.valid_from is None or is_time(t.valid_from))
             and (t.invalidated_at is None or is_time(t.invalidated_at)))
@@ -1190,6 +1191,7 @@ class NamespaceStore:
         # writers are most likely.
         self._owner_path = None
         self._owner_fd = None      # the fd that holds the lock at _owner_path
+        self._owner_file = None    # (device, inode) of the file _owner_fd has open
         self._owner_guard = None   # releases _owner_fd, once
         self._owner_lease = None
         # the manifest's version as this process last read or wrote it: every
@@ -1231,6 +1233,8 @@ class NamespaceStore:
                         # shared with the store that replaces it
                         self._owner_guard = weakref.finalize(self, _release_owner, fd)
                         self._owner_guard.atexit = False
+                        st = os.fstat(fd)
+                        self._owner_file = (st.st_dev, st.st_ino)
         safe = namespace.replace("/", "__")
         self._cache_lock = None
         # held shared until the index is closed (_close_index): a sweep -
@@ -1419,6 +1423,15 @@ class NamespaceStore:
         that was deleted, with its data directory: what is at that path now
         is another store's, and this one must neither write nor collect it."""
         if self._owner_fd is not None:
+            # Asked twice per write. An open file keeps its device and inode
+            # number, so the lock file's own were read once; only an answer
+            # that is not a plain "still there" asks _still_guards().
+            try:
+                cur = os.stat(self._owner_path)
+                if (cur.st_dev, cur.st_ino) == self._owner_file:
+                    return False
+            except OSError:
+                pass
             return not _still_guards(self._owner_fd, self._owner_path)
         if self._owner_lease is None:
             return False
@@ -3924,7 +3937,6 @@ class NamespaceStore:
                 finally:
                     with self._sync_lock:
                         self._sync_busy = False
-                time.sleep(0)
             else:
                 time.sleep(0.0002)
 

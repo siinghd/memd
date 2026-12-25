@@ -44,7 +44,7 @@ def test_taint_store_bounded_and_dropped_on_close(tmp_path):
     m = Memory(str(tmp_path / "d"), config={"max_tracked_sessions": 5})
     try:
         for i in range(20):
-            m.add(f"session churn {i}", session_id=f"s{i}", user_id="u1")
+            m.add(f"session churn {i}", session_id=f"s{i}", user_id="u1", source="agent")
         assert len(m._taints) <= 5, "taint map must stay bounded"
         m.close_session("s19")
         assert (m.ns.namespace, "s19") not in m._taints._taints

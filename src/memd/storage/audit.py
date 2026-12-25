@@ -41,8 +41,13 @@ def chain_key(envelope, ns: str) -> bytes | None:
     return hmac.new(envelope.data_key(ns), _CHAIN_LABEL, hashlib.sha256).digest()
 
 
+# built once: json.dumps() with an option builds an encoder for every call
+_SORTED = json.JSONEncoder(sort_keys=True)
+_COMPACT = json.JSONEncoder(separators=(",", ":"))
+
+
 def _body(e: dict) -> bytes:
-    return json.dumps({k: v for k, v in e.items() if k != "h"}, sort_keys=True).encode()
+    return _SORTED.encode({k: v for k, v in e.items() if k != "h"}).encode()
 
 
 def _verified_prefix(entries: list[dict], start: str,
@@ -207,10 +212,10 @@ class AuditLog:
         key = self._chain_key()
         if key is not None:
             entry["alg"] = CHAIN_KEYED
-            entry["h"] = hmac.new(key, _body(entry), hashlib.sha256).hexdigest()
+            entry["h"] = hmac.digest(key, _body(entry), "sha256").hex()
         else:
             entry["h"] = hashlib.sha256(_body(entry)).hexdigest()
-        payload = json.dumps(entry, separators=(",", ":")).encode() + b"\n"
+        payload = _COMPACT.encode(entry).encode() + b"\n"
         if self.envelope is not None and self.envelope.enabled:
             enc = self.envelope.encrypt(self._ns(), payload)
             # frame the CIPHERTEXT length - read() walks [len][ciphertext]
