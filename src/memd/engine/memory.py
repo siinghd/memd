@@ -2446,7 +2446,7 @@ class Memory:
                         ns=ns.namespace, stage="plan")
         t0 = time.monotonic()
         filt = IndexFilter(
-            scope=scope, kinds=tuple(kinds) if kinds else plan.kinds, as_of=as_of,
+            scope=scope, kinds=tuple(kinds) if kinds else None, as_of=as_of,
             include_quarantined=False,
         )
         # no packing budget here: a delete-by-query sweep must see every match
