@@ -8,6 +8,7 @@ import os
 import shutil
 import threading
 import time
+from contextlib import nullcontext
 
 import pytest
 
@@ -92,12 +93,17 @@ def test_a_lock_that_cannot_be_looked_at_is_not_given_up(mem, monkeypatch):
 
 
 def _statements(m, write):
-    out = []
-    m.ns.index._con.set_trace_callback(out.append)
+    """The hook is set and removed under the lock of the index: sqlite3 keeps
+    the GIL there while it waits for the connection, and the embedding thread
+    can have the connection, in a callback that waits for the GIL."""
+    index, out = m.ns.index, []
+    with index._lock:
+        index._con.set_trace_callback(out.append)
     try:
         write()
     finally:
-        m.ns.index._con.set_trace_callback(None)
+        with index._lock:
+            index._con.set_trace_callback(None)
     return out
 
 
@@ -122,14 +128,17 @@ def test_an_overwrite_that_drops_the_entity_keys_drops_the_rows(mem):
     assert [r.id for r in mem.ns.index.entity_cluster("user.last")] == ["B"]
 
 
-def _steps(con, call) -> int:
-    """SQLite virtual machine steps of call() on `con`, in units of 100."""
-    n = [0]
-    con.set_progress_handler(lambda: n.__setitem__(0, n[0] + 1), 100)
+def _steps(con, call, lock=None) -> int:
+    """SQLite virtual machine steps of call() on `con`, in units of 100. A
+    connection that other threads use needs its `lock`: see _statements."""
+    n, lock = [0], lock or nullcontext()
+    with lock:
+        con.set_progress_handler(lambda: n.__setitem__(0, n[0] + 1), 100)
     try:
         call()
     finally:
-        con.set_progress_handler(None, 0)
+        with lock:
+            con.set_progress_handler(None, 0)
     return n[0]
 
 
@@ -137,11 +146,11 @@ def test_an_entity_key_costs_the_same_with_many_keys_in_the_index(mem):
     def keyed(i):
         return MemoryRecord.create(mem.ns.namespace, "fact", f"fact {i}", entity_keys=[f"user.k{i}"])
 
-    con = mem.ns.index._con
+    con, lock = mem.ns.index._con, mem.ns.index._lock
     mem.ns.append([keyed(0)])
-    small = _steps(con, lambda: mem.ns.append([keyed(1)]))
+    small = _steps(con, lambda: mem.ns.append([keyed(1)]), lock)
     mem.ns.append([keyed(i) for i in range(2, 3000)])
-    assert _steps(con, lambda: mem.ns.append([keyed(3000)])) <= small + 5
+    assert _steps(con, lambda: mem.ns.append([keyed(3000)]), lock) <= small + 5
     rows = {tuple(r) for r in con.execute("SELECT segment, entity_key FROM entity_segments")}
     assert rows == {(seg, f"user.k{i}") for i in range(3001) for seg in ("user", f"k{i}")}
 

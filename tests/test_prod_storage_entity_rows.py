@@ -119,7 +119,7 @@ def test_an_overwrite_keeps_the_entity_tables_exact(tmp_path):
 def test_a_hard_delete_does_not_read_the_entity_tables_in_full(tmp_path, call):
     m = _open(tmp_path / "d")
     try:
-        ns, con = m.ns, m.ns.index._con
+        ns, index = m.ns, m.ns.index
 
         def add(lo, hi):
             ns.append([MemoryRecord.create(ns.namespace, "fact", f"fact {i}", record_id=f"R{i}",
@@ -127,7 +127,10 @@ def test_a_hard_delete_does_not_read_the_entity_tables_in_full(tmp_path, call):
 
         def steps(rid):
             n = [0]
-            con.set_progress_handler(lambda: n.__setitem__(0, n[0] + 1), 100)
+            # The lock: sqlite3 keeps the GIL while it waits for the connection,
+            # and the embedding thread can have the connection and wait for the GIL.
+            with index._lock:
+                index._con.set_progress_handler(lambda: n.__setitem__(0, n[0] + 1), 100)
             try:
                 if call == "hard_delete":
                     ns.index.hard_delete(rid)
@@ -137,7 +140,8 @@ def test_a_hard_delete_does_not_read_the_entity_tables_in_full(tmp_path, call):
                     ns.index.upsert(MemoryRecord.create(ns.namespace, "fact", "new", record_id=rid,
                                                         entity_keys=["user.new"]))
             finally:
-                con.set_progress_handler(None, 0)
+                with index._lock:
+                    index._con.set_progress_handler(None, 0)
             return n[0]
 
         add(0, 5)
