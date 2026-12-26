@@ -43,7 +43,7 @@ from memd.metrics import METRICS
 from memd.storage.crypto import KeyCustodyError, KeyEnvelope, NullKeyEnvelope, ReadOnlyKeyEnvelope
 from memd.storage.engine import (STORE_FORMAT, Manifest, NamespaceStore, StoreFormatError,
                                  _cache_lock_path, _drop_cache_files, _frame_seq, _frame_start,
-                                 _frames_with_offsets, _merge_events)
+                                 _frames_with_offsets, _merge_events, _plaintext)
 from memd.storage.objectstore import ObjectStore, ReadOnlyError
 
 _log = logging.getLogger(__name__)
@@ -761,7 +761,7 @@ class ReplicaStore(NamespaceStore):
         for c, data in chunks:
             if not data:
                 continue
-            if data[:1] == b"{":
+            if _plaintext(data):
                 raise StoreFormatError(f"namespace {self.namespace!r}: an unframed (format-1) "
                                        f"{which} log; a writer must migrate it first")
             if which == "ops":

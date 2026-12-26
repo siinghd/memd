@@ -519,9 +519,10 @@ it is. In all cases, memd changed nothing.
   (or an `ops` frame; with encryption off, *"(it does not parse)"*): the log
   on disk has damage (bit rot, a bad copy, a manual edit). memd does not cut
   off the frame, because it can hold acknowledged writes, and everything
-  logged after it is behind it. Two other messages tell of the same type of
-  damage: *"M zero byte(s) (at byte N of ...) are where WAL frames must
-  be"*, and *"the last WAL frame (at byte N of ...) is cut short, and the log
+  logged after it is behind it. Three other messages tell of the same type of
+  damage: *"M byte(s) (at byte N of ...) are no WAL frame, and a frame that
+  reads is behind them"* (the length of a frame is damaged), *"M zero
+  byte(s) (at byte N of ...) are where WAL frames must be"*, and *"the last WAL frame (at byte N of ...) is cut short, and the log
   is shorter than at the last clean close"*. To recover:
     1. Stop memd. Then make a backup of the data root (`store/` and `keys/`;
         on S3, the `ns/<namespace>/` prefix and the local keys directory).
@@ -547,7 +548,7 @@ it is. In all cases, memd changed nothing.
         open(p, "wb").write(b[:n] + b[n + 4 + ln:])
         ```
 
-        If the message names M zero bytes, remove exactly those bytes: use
+        If the message names M bytes, remove exactly those bytes: use
         `b[:n] + b[n + M:]` in the last line. If the message tells that the
         last frame is cut short, the lines above remove what is left of it.
         The next open logs a warning, because the log is still shorter, and

@@ -284,6 +284,15 @@ upgrade.
   namespace with a plaintext ledger. Now `read()` returns all entries.
   `verify()` stays false for such a ledger, because a plaintext entry in an
   encrypted namespace has no key behind it.
+- **One damaged length in the WAL removed all the writes behind it.** Each
+  entry of the log starts with its length. If a damaged length led past the
+  end of the log, memd took all that followed for a torn write and cut it
+  off, without an error. In a test, one damaged length removed 6 of 8 records.
+  Now memd looks for an entry that reads behind it. If there is one, memd
+  refuses the open, changes nothing, and names the bytes that are damaged.
+- **The rest of a damaged delete could hide the other deletes.** If it started
+  with the character `{`, memd took the full log of deletes for the format of
+  the oldest versions. Then the deletes were undone, or the open failed.
 - **A log that lost its end was not reported.** If a log was shorter than at
   the last clean close (for example, a partial copy), memd cut the rest off
   as a torn write. Search and export then disagreed. Now memd refuses the

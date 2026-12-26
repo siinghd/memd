@@ -8,6 +8,7 @@ as a whole.
 """
 import glob
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -1059,7 +1060,11 @@ def test_zeros_that_an_older_build_wrote_behind_do_not_block_the_open(enc, prior
 
 
 @BOTH
-def test_zeros_with_only_ops_of_this_build_behind_are_refused_and_removed_at_once(enc, tmp_path):
+@pytest.mark.parametrize("first", [b"\x07", b"{", b"\0"], ids=["byte", "brace", "zero"])
+def test_zeros_with_only_ops_of_this_build_behind_are_refused_and_removed_at_once(enc, first, tmp_path):
+    """`first`: what is left of the damaged op can start with any byte. A "{"
+    is also how the one-blob ops log of the oldest versions starts, and a
+    zero counts with the zeros in front of it."""
     root, e, ns = written(tmp_path, enc, texts=())
     recs = [rec(f"r{i:03d}") for i in range(12)]
     ns.append(recs)
@@ -1069,14 +1074,18 @@ def test_zeros_with_only_ops_of_this_build_behind_are_refused_and_removed_at_onc
     ops = f"{d}/store/ns/n/ops"
     size = next(b for _a, b in frames(ops) if b > 512) - 512   # what is left of an op
     zero(ops, 0, 512)
+    with open(ops, "r+b") as f:
+        f.seek(512)
+        f.write(first + b"\x07")
     refused(d, enc, ops)
-    with pytest.raises(KeyCustodyError, match=r"512 zero byte\(s\) \(at byte 0 of ns/n/ops\)"):
+    zeros = 513 if first == b"\0" else 512
+    with pytest.raises(KeyCustodyError, match=rf"{zeros} zero byte\(s\) \(at byte 0 of ns/n/ops\)"):
         served(d, enc)
     with open(ops, "rb") as f:
         data = f.read()
     left = list(frames_behind(data, 512 + size))
     with open(ops, "wb") as f:
-        f.write(data[512:])
+        f.write(data[zeros:])
     assert len(served(d, enc)) == 12 - len(left)
 
 
@@ -1168,3 +1177,53 @@ def test_a_damaged_length_in_an_encrypted_ledger_costs_one_entry(tmp_path):
     zero(path, *(lambda a: (a, a + 4))(frames(path)[2][0]))
     assert [x["target"] for x in log().read()] == ["t0", "t1", "t3", "t4", "t5"]
     assert not log().verify()
+
+
+def recover(path: str, message: str) -> None:
+    """What SECURITY.md tells an operator to do for this message."""
+    with open(path, "rb") as f:
+        data = f.read()
+    at = int(re.search(r"at byte (\d+)", message)[1])
+    if m := re.search(r"(\d+) (?:zero )?byte\(s\) \(at byte", message):
+        end = at + int(m[1])
+    else:
+        end = at + 4 + int.from_bytes(data[at:at + 4], "big")
+    with open(path, "wb") as f:
+        f.write(data[:at] + data[end:])
+
+
+@BOTH
+@pytest.mark.parametrize("clean", [False, True], ids=["killed", "closed"])
+@pytest.mark.parametrize("damage", ["sector", "brace", "long", "short"])
+def test_a_wal_frame_with_a_damaged_length_costs_only_that_frame(enc, damage, clean, tmp_path):
+    """The length leads nowhere, so the frames behind it did not count: the
+    open took all of them for a torn tail and cut them off."""
+    texts = [f"r{i:03d}" for i in range(8)]
+    root, e, _ = written(tmp_path, enc, texts=texts)
+    d = root
+    if clean:
+        e.close()
+    else:
+        d = cut(e, root, tmp_path)
+    wal = f"{d}/store/ns/n/wal"
+    a, b = frames(wal)[2]
+    with open(wal, "r+b") as f:
+        f.seek(a)
+        if damage in ("sector", "brace"):
+            # (what follows the zeros can start with any byte, also with the
+            # "{" that the one-blob logs of the oldest versions start with)
+            f.write(bytes(600) + (b"{\x07" if damage == "brace" else b"\x07\x07"))
+        else:
+            f.write((b - a - 4 + (1 << 30 if damage == "long" else -700)).to_bytes(4, "big"))
+    for _ in range(4):
+        try:
+            got = served(d, enc)
+            break
+        except KeyCustodyError as ex:
+            size = os.path.getsize(wal)
+            assert "nothing was truncated" in str(ex).lower()
+            recover(wal, str(ex))
+            assert os.path.getsize(wal) < size
+    else:
+        pytest.fail("the recovery does not end")
+    assert got == [t for t in texts if t != "r002"]

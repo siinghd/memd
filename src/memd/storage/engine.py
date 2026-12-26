@@ -1941,6 +1941,10 @@ class NamespaceStore:
             wal = wal[:torn]
         base = self.manifest.wal_base_seq  # frames at or below it are folded
         tail, good_end, n_frames, last_seq = self._scan_wal(wal, max(applied, base))
+        if good_end < wal_size:
+            # only a frame cut short by its length prefix is a torn tail, or
+            # one with a hole that no fsync ever covered (_never_durable)
+            self._refuse_unreadable(wal, good_end, "WAL")
         # ONE order: checkpoints, then every op and frame past the watermark
         # by seq (see _fold_events). Applying the ops log before the WAL
         # records re-created records whose delete had been acked.
@@ -1967,9 +1971,6 @@ class NamespaceStore:
             self._drop_log(self.wal_key, self._log_bounds()[0])
             n_frames = 0
         elif good_end < wal_size:
-            # only a frame cut short by its length prefix is a torn tail, or
-            # one with a hole that no fsync ever covered (_never_durable)
-            self._refuse_unreadable(wal, good_end, "WAL")
             self.store.truncate(self.wal_key, good_end)  # torn-tail repair
             _log.info("namespace %s: cut %d byte(s) of an interrupted write off the WAL",
                       self.namespace, wal_size - good_end)
@@ -2244,14 +2245,14 @@ class NamespaceStore:
         binary tore and appended behind (the open's ops scan settles that
         log, see _read_ops). A legacy single-blob log is yielded whole."""
         wal = self._open_blob(self.wal_key)
-        if wal[:1] == b"{":
+        if _plaintext(wal):
             yield "WAL", wal, True
         else:
             for i, (end, fr) in enumerate(_frames_with_offsets(wal)):
                 if not (self._has_log_writer() and self._hole(wal, _frame_start(end, fr), end)):
                     yield f"WAL frame {i}", fr, True   # (one a power cut tore proves nothing)
         ops = self._open_blob(self.ops_key)
-        if ops[:1] == b"{":
+        if _plaintext(ops):
             yield "ops log", ops, False
         else:
             for i, (_end, fr) in enumerate(_frames_with_offsets(ops)):
@@ -3316,7 +3317,7 @@ class NamespaceStore:
         An op that reads behind the hole proves that all before its own
         append was durable. If the hole starts there, it is damage, for
         _refuse_unreadable. So is a complete record without a hole."""
-        if not self._has_log_writer() or data[:1] == b"{":
+        if not self._has_log_writer() or _plaintext(data):
             return None
         n = len(data)
 
@@ -3391,9 +3392,8 @@ class NamespaceStore:
         if data[:1] == b"{":  # legacy single blob
             try:
                 return [_usable_op(json.loads(self._decrypt_frame(data)))], len(data)
-            except ValueError:
-                METRICS.inc("memd_storage_parse_errors_total", where="ops-replay", ns=self.namespace)
-                return [], len(data)
+            except (ValueError, KeyCustodyError):
+                pass   # what is left of a damaged op can start with a "{" too
         ops: list[dict] = []
         i = good_end = last = 0
         while i < len(data):
@@ -3576,7 +3576,7 @@ class NamespaceStore:
         them apart, and all of it from the hole on counts as torn, unless
         the last clean close noted that it was durable (_note_durable)."""
         n = len(wal)
-        if not n or wal[:1] == b"{" or not self._has_log_writer():
+        if not n or _plaintext(wal) or not self._has_log_writer():
             return None
         if n <= self._proven.get(self.wal_key, 0):
             return None   # (the last clean close saw all of it durable)
@@ -3691,7 +3691,7 @@ class NamespaceStore:
         base = self.manifest.wal_base_seq
         out: list[tuple[int, list[MemoryRecord]]] = []
         data = self.store.get(self.wal_key) or b""
-        legacy = data[:1] == b"{"  # a single blob (see _read_frames)
+        legacy = _plaintext(data)  # a single blob (see _read_frames)
         for end, fr in [(len(data), data)] if legacy else _frames_with_offsets(data):
             at = None if legacy else _frame_start(end, fr)
             try:
@@ -3876,7 +3876,7 @@ class NamespaceStore:
         data = self.store.get(key) or b""
         if limit_size is not None:
             data = data[:limit_size]
-        if data[:1] == b"{":
+        if _plaintext(data):
             return [data]  # legacy single blob
         return list(_frame_iter(data))
 
@@ -3915,13 +3915,35 @@ class NamespaceStore:
         ANY envelope: data under a key this process does not have, a
         ciphertext read with encryption off, or a damaged frame that may hold
         acknowledged writes. Cutting it would destroy it for good; refuse
-        instead, nothing cut."""
+        instead, nothing cut.
+
+        In the WAL, a length can itself be damaged. If it leads anywhere but
+        to the next frame that reads, the bytes up to that one are what is
+        lost - also if it leads past the end of the log, which is no torn
+        tail then. (The ops scan finds the next op by itself: _scan_ops.)"""
+        good = start
         for end, fr in _frames_with_offsets(data[start:stop]):
             fault = self._frame_fault(fr, what)
             if fault:
                 at = start + _frame_start(end, fr)
+                self._refuse_lost_framing(data, at, what, start + end)
                 raise self._frame_refusal(what, fault, at=at,
                                           zeros=0 if fr else self._zeros(data, at, what, stop))
+            good = start + end
+        if good < len(data[:stop]):
+            self._refuse_lost_framing(data, good, what)
+
+    def _refuse_lost_framing(self, data: bytes, at: int, what: str, end: int | None = None) -> None:
+        """Refuse a WAL whose frame at `at` does not read, and has a length
+        that does not lead (to `end`) to the next frame that does."""
+        if what != "WAL":
+            return
+
+        def reads(frame: bytes) -> bool | None:
+            return True if self._frame_fault(frame, what) is None else None
+        got = find_frame(data, at + 1, self.envelope, self.namespace, reads)
+        if got is not None and got[0] != end:
+            raise self._frame_refusal(what, "framing", at=at, size=got[0] - at)
 
     def _zeros(self, data: bytes, at: int, what: str, stop: int | None) -> int:
         """How many zero bytes from `at` on belong to no frame: the next one
@@ -3933,7 +3955,7 @@ class NamespaceStore:
         return (got[0] if got else end) - at
 
     def _frame_refusal(self, what: str, fault: str | None = None,
-                       at: int | None = None, zeros: int = 0) -> KeyCustodyError:
+                       at: int | None = None, zeros: int = 0, size: int = 0) -> KeyCustodyError:
         ns = self.namespace
         fault = fault or ("damaged" if self._key_proven else "key")
         log = self.wal_key if what == "WAL" else self.ops_key
@@ -3950,6 +3972,11 @@ class NamespaceStore:
                    f"the log is shorter than at the last clean close ({self._proven.get(log, 0)} bytes): "
                    "the end of it is lost, with acknowledged writes. Refusing to cut the rest off as a "
                    f"torn tail. Nothing was truncated or deleted; {recovery}")
+        elif fault == "framing":
+            msg = (f"namespace {ns!r}: {size} byte(s) (at byte {at} of {log}) are no {what} frame, and "
+                   "a frame that reads is behind them: the log is damaged. Refusing to cut them off - "
+                   "they may stand for acknowledged writes. Nothing was truncated or deleted; "
+                   f"{recovery}")
         elif zeros:
             msg = (f"namespace {ns!r}: {zeros} zero byte(s) (at byte {at} of {log}) are where {what} "
                    "frames must be: the log is damaged. Refusing to cut them off - they may stand for "
