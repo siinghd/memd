@@ -1818,3 +1818,46 @@ def test_a_store_without_a_log_writer_names_a_copy_of_a_torn_log(tmp_path):
             e.namespace("n")
     finally:
         e.close()
+
+
+@pytest.mark.parametrize("log", ["wal", "ops"])
+def test_a_damaged_log_that_was_never_encrypted_names_its_bytes(log, tmp_path):
+    """Random bytes over all of a short log look like a ciphertext. The
+    message told only to turn encryption on, and that open refused too."""
+    root, e, ns = written(tmp_path, False, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(4)]
+    ns.append(recs)
+    ns.rotate()
+    if log == "wal":
+        ns.append([rec("short")])
+    else:
+        delete(ns, [recs[0]])
+    d = cut(e, root, tmp_path)
+    path = f"{d}/store/ns/n/{log}"
+    overwrite(path, 0, "random")
+    size = os.path.getsize(path)
+    with pytest.raises(KeyCustodyError, match="looks encrypted") as ex:
+        served(d, False)
+    assert os.path.getsize(path) == size
+    recover(path, str(ex.value))
+    assert sorted(served(d, False)) == ["r000", "r001", "r002", "r003"]
+
+
+@pytest.mark.parametrize("field,damaged", [(b'"id"', b'"ie"'), (b'"op"', b'"oq"')])
+def test_a_delete_with_a_damaged_field_name_is_named(field, damaged, tmp_path):
+    """It is still valid JSON: the open raised a bare KeyError for "id", and
+    undid the delete in silence for "op"."""
+    root, e, ns = written(tmp_path, False, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(4)]
+    ns.append(recs)
+    for r in recs[:3]:
+        delete(ns, [r])
+    d = cut(e, root, tmp_path)
+    path = f"{d}/store/ns/n/ops"
+    with open(path, "rb") as f:
+        data = f.read()
+    at = data.index(field, frames(path)[1][0])
+    with open(path, "wb") as f:
+        f.write(data[:at] + damaged + data[at + len(field):])
+    refused(d, False, path)
+    assert recovered(d, False, path) == (["r001", "r003"], 1)

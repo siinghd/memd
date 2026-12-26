@@ -352,6 +352,10 @@ def _index_fault(rec: MemoryRecord) -> tuple[str, str] | None:
     return None
 
 
+# The fields without which an op cannot be applied
+_OP_NEEDS = {"tombstone": ("id",), "hard_delete": ("id",), "quarantine": ("id",), "supersede": ("old", "new")}
+
+
 def _usable_op(op: dict) -> dict:
     """A logged op as every reader can apply it. delete([id]) logged an op
     whose target is a list: it names no record, and each fold and replay
@@ -2433,13 +2437,17 @@ class NamespaceStore:
             if not sealed and _looks_sealed(log[at:]):
                 sealed = what
         if sealed:
+            key = self.wal_key if sealed.startswith("WAL") else self.ops_key
+            never = "" if keyed else (
+                f". If the namespace was never encrypted, all {len(self._open_blob(key))} byte(s) (at byte 0 "
+                f'of {key}) are damaged: see "Recovering from an unreadable log frame" in SECURITY.md')
             raise self._custody_refusal("key", (
                 f"namespace {self.namespace!r} looks encrypted - its {sealed} looks like a "
                 "ciphertext" + (", and this deployment's keys directory holds its data key"
                                 if keyed else ", and none of its log frames parses as plaintext")
                 + " - and this process opened it with encryption off: its frames would read "
                 "as garbage and be cut off as a torn tail. Open it with encryption on and the "
-                "keys it was written with. Refusing to open; nothing was changed"))
+                f"keys it was written with{never}. Refusing to open; nothing was changed"))
 
     def _custody_refusal(self, what: str, msg: str) -> KeyCustodyError:
         METRICS.inc("memd_key_custody_refusals_total",
@@ -3396,7 +3404,12 @@ class NamespaceStore:
             # (_read_ops decides whether a complete frame that does not
             # decrypt is damage; resynchronizing probes arbitrary offsets)
             return None
-        return op if isinstance(op, dict) and isinstance(op.get("seq"), int) else None
+        if not isinstance(op, dict) or not isinstance(op.get("seq"), int):
+            return None
+        # One flipped bit in the name of a field leaves valid JSON. memd never
+        # logs an op without these: such a frame is damaged.
+        kind = op.get("op")
+        return op if isinstance(kind, str) and all(k in op for k in _OP_NEEDS.get(kind, ())) else None
 
     def _torn_batch(self, data: bytes, spans: list[tuple[int, dict]],
                     damaged: list[tuple[int, int]], good_end: int, base: int = 0

@@ -301,6 +301,9 @@ upgrade.
   short log of deletes, without an error. In a log of deletes from 0.5.2 or
   earlier, an overwritten sector undid the deletes in it. A torn write keeps
   its first bytes. Now memd looks at them, and refuses to open such a log.
+- **One flipped bit in a plaintext log of deletes could undo a delete**, or
+  stop the open with only `KeyError: 'id'`. Now memd refuses a delete without
+  the fields that it needs, and names the bytes.
 - **A damaged log that starts with the character `{` was not reported.** The
   oldest versions wrote a log as one block that starts with this character.
   The rest of a damaged delete can start with it too. memd then took the full

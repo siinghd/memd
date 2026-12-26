@@ -513,7 +513,9 @@ it is. In all cases, memd changed nothing.
   write the data (`root.key` and `ns-<namespace>.key` together). Then open
   again with encryption on. You lose nothing.
 - *"looks encrypted ... opened it with encryption off"*: open again with
-  encryption on (the default) and with those keys.
+  encryption on (the default) and with those keys. If you never used
+  encryption for this namespace, the log has damage: the message names the
+  bytes, and you recover as below.
 - *"a complete WAL frame (at byte N of ns/<namespace>/wal) is unreadable
   although the data key in hand is the right one: the frame is damaged"*
   (or an `ops` frame; with encryption off, *"(it does not parse)"*): the log
@@ -537,7 +539,15 @@ it is. In all cases, memd changed nothing.
   length that is too large. A sector with other contents at the start of the
   last write is not a torn write, and memd refuses to open. In a log of
   deletes from version 0.5.2 or earlier, a full sector of zeros looks like a
-  torn write at each place. memd then logs a warning and opens.
+  torn write at each place. memd then logs a warning and opens. A frame
+  that lost bytes from its middle can also look like a torn write. This is
+  so for the last write after a killed session, and in such an old log.
+
+  In rare cases, memd refuses a log that only a power cut tore. One case is
+  a power cut under version 0.5.2 or earlier while more than one thread
+  wrote. Two others occur only if a frame starts in the last three bytes of a
+  sector. memd cannot tell these from damage, or does not try. You lose
+  nothing: recover as below.
 
   On S3, no write is ever cut short, so memd cuts off nothing there. The
   log of a killed local process can end in a torn write. If you copy its
