@@ -416,6 +416,80 @@ def test_a_prune_whose_sidecar_is_lost_keeps_the_chain(tmp_path, monkeypatch, en
     assert len(opened().read()) == n + 1
 
 
+class Killed(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+@pytest.mark.parametrize("times", [1, 2, 3])
+@pytest.mark.parametrize("how", ["killed", "refused", "killed after"])
+def test_prunes_that_did_not_finish_are_done_in_order(tmp_path, monkeypatch, how, times, encrypted):
+    monkeypatch.setattr(AuditLog, "KEEP_SEGMENTS", 3)
+    store = LocalObjectStore(str(tmp_path / "s"))
+    env = LocalKeyEnvelope(str(tmp_path / "keys")) if encrypted else None
+    real, n = store.delete, 0
+
+    def opened():
+        return AuditLog(store, KEY, env, rotate_bytes=900)
+
+    def whole(log):
+        got = _targets(log)
+        assert log.verify() and got == [f"t{i}" for i in range(n - len(got), n)]
+        assert log._segments - log._pruned >= min(3, log._segments)
+
+    def rotate(log):
+        nonlocal n
+        segs = log._segments
+        while log._segments == segs:
+            n += 1
+            log.append("u", "add", f"t{n - 1}")
+
+    def fails(key):
+        if how == "refused":
+            raise OSError(errno.EIO, "I/O error")
+        if how == "killed after":
+            real(key)
+        raise Killed
+    log = opened()
+    while log._segments < 4:
+        rotate(log)
+    for _ in range(times):
+        store.delete = fails
+        try:
+            rotate(log)
+        except Killed:
+            log = opened()
+        store.delete = real
+        whole(log)
+        whole(opened())
+    for _ in range(times + 1):
+        rotate(log)
+        whole(log)
+        whole(opened())
+    # nothing is left behind, and no more than the bound
+    assert sorted(k for k in store.list("ns/n") if k[-1].isdigit()) == [
+        log._seg_key(i) for i in range(log._segments - 3, log._segments)]
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_a_prune_whose_answer_is_lost_moves_the_anchor(tmp_path, monkeypatch, encrypted):
+    monkeypatch.setattr(AuditLog, "KEEP_SEGMENTS", 3)
+    store = LocalObjectStore(str(tmp_path / "s"))
+    env = LocalKeyEnvelope(str(tmp_path / "keys")) if encrypted else None
+    real, lost = store.delete, []
+
+    def delete(key):
+        real(key)
+        lost.append(key)
+        raise OSError(errno.ETIMEDOUT, "read timed out")
+    store.delete = delete
+    log = AuditLog(store, KEY, env, rotate_bytes=900)
+    while not lost:
+        log.append("u", "add", "t")
+    assert log.verify()
+    assert AuditLog(store, KEY, env, rotate_bytes=900).verify()
+
+
 class Parts(LocalObjectStore):
     """An object store: a log is parts, and a delete of them can stop half way."""
     open_log = ObjectStore.open_log

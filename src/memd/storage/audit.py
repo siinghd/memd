@@ -218,23 +218,28 @@ class AuditLog:
             raise
 
     def _prune(self) -> None:
-        """Drop the segment that is past the retention bound."""
-        oldest = self._segments - self.KEEP_SEGMENTS - 1
-        if oldest < self._pruned:
-            return   # done, by a rotation that then failed (see _empty)
-        # Re-anchor the chain BEFORE dropping the segment: the new oldest
-        # surviving entry's `prev` is the digest of the last entry we are
-        # about to discard, so it becomes the start of the verifiable window.
-        anchor = self._first_prev(self._seg_key(oldest + 1))
-        try:
-            self.store.delete(self._seg_key(oldest))
-        except Exception:
-            return
-        self._pruned += 1
-        if anchor:
-            self._chain_start = anchor
-        METRICS.inc("memd_audit_segments_pruned_total",
-                    help="audit segments dropped past the retention bound")
+        """Drop the segments that are past the retention bound, the oldest
+        first. A prune that failed or was killed leaves one more for the next,
+        so each does up to two. (Not all: in a ledger that an older version
+        numbered from 0 again, the low numbers can be the newest entries.)"""
+        for n in range(self._pruned, self._segments - self.KEEP_SEGMENTS)[:2]:
+            # Re-anchor the chain BEFORE dropping the segment: the new oldest
+            # surviving entry's `prev` is the digest of the last entry we are
+            # about to discard, so it becomes the start of the verifiable window.
+            anchor = self._first_prev(self._seg_key(n + 1))
+            try:
+                self.store.delete(self._seg_key(n))
+            except Exception:
+                try:   # (the answer can be lost, and the segment gone)
+                    if self.store.exists(self._seg_key(n)):
+                        return
+                except Exception:
+                    return
+            self._pruned = n + 1
+            if anchor:
+                self._chain_start = anchor
+            METRICS.inc("memd_audit_segments_pruned_total",
+                        help="audit segments dropped past the retention bound")
 
     def _ns(self) -> str:
         return self.key.split("/")[1] if "/" in self.key else ""
@@ -494,14 +499,15 @@ class AuditLog:
             return
         self._segments = max(self._segments, found[-1] + 1)
         # What retention dropped follows from the count alone: all but the
-        # last KEEP_SEGMENTS, and maybe the one before them (a crash came
-        # before its delete, or a power cut undid that delete; the next copy
+        # last KEEP_SEGMENTS, and maybe some directly before them (a crash
+        # came before their delete, or a power cut undid it; the next copy
         # into this directory makes it final). Any other gap is a segment
         # that somebody took: the anchor stays, and verify() is False.
         first = self._segments - self.KEEP_SEGMENTS
         if first <= self._pruned:
             return
-        if any(self._pruned <= n < first - 1 for n in found):
+        overdue = [n for n in found if self._pruned <= n < first]
+        if overdue and overdue != list(range(overdue[0], first)):
             # Nothing that retention leaves: a version before 0.6.0 that lost
             # its sidecar began again at segment 0, so the low numbers can be
             # the newest entries. All are read, and verify() is False.
@@ -509,8 +515,7 @@ class AuditLog:
                          "with a gap): all of them are read, and the chain does not verify",
                          self.key, found[0], found[-1])
             return
-        if first - 1 in found:
-            first -= 1
+        first = overdue[0] if overdue else first
         anchor = self._first_prev(self._seg_key(first)) if first > self._pruned else None
         if anchor:
             self._pruned, self._chain_start = first, anchor
