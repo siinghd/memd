@@ -243,7 +243,8 @@ upgrade.
   `keys/`. Now it does this before it acknowledges the first write.
 - **A power cut could undo an acknowledged delete.** This was possible during
   a compaction, and after `destroy_namespace`. Now both are durable. A power
-  cut also no longer leaves an unacknowledged `delete_many` half applied.
+  cut also no longer leaves an unacknowledged `delete_many` half applied,
+  with one exception that `SECURITY.md` describes.
 - **A damaged local index stopped the open.** Now memd deletes the index and
   builds it again from the log and the segments. It also removes index
   records that the log does not hold. New metric:
@@ -269,6 +270,25 @@ upgrade.
   numbered its audit segments from 0 again and did not read older entries.
   Now memd reads all the segments and writes a warning, and `verify()`
   returns false.
+- **A rotation of the audit ledger that stopped or failed lost entries.** After
+  a crash or a store error during a rotation, memd did not find the newest
+  sealed segment, and the next rotation wrote over it. `verify()` could still
+  be true. A prune that did not finish could also delete a segment from the
+  middle of the ledger. Now memd finds each segment in the store (also on
+  S3), completes the rotation, and prunes the segments in order.
+- **`verify()` did not report entries that somebody removed from the end of
+  the audit ledger.** Now it is false if the ledger is shorter than its state
+  file says. If the state file is also gone or changed, memd cannot see the
+  loss.
+- **Audit entries were missing after you turned on encryption** for a
+  namespace with a plaintext ledger. Now `read()` returns all entries.
+  `verify()` stays false for such a ledger, because a plaintext entry in an
+  encrypted namespace has no key behind it.
+- **A log that lost its end was not reported.** If a log was shorter than at
+  the last clean close (for example, a partial copy), memd cut the rest off
+  as a torn write. Search and export then disagreed. Now memd refuses the
+  open if a part of a frame is left at the end. If whole frames are gone,
+  memd logs a warning and rebuilds the local index from the log.
 - **An index rebuild that stopped left an empty index.** Search then found
   nothing until the next rebuild. Now the next open completes the rebuild.
 - **An empty `forward.secret` prevented each later open.** A crash or a power
@@ -529,8 +549,7 @@ upgrade.
 - **A hard delete could hide other records from search.** It removed the index
   entries of its entity keys, although other records had the same keys, also
   records of other users. The upgrade repairs the index of an existing store.
-  If you go back to 0.5.2 and then upgrade again, run `memd rebuild-index`
-  one time.
+  It also repairs it if you go back to 0.5.2 and then upgrade again.
 - **An update replaces a fact that 0.5.2 stored under an old key.** The keys
   of rules, tools, long preferences and the test and run commands changed in
   this release. Thus the new fact did not find the old one, and both stayed
