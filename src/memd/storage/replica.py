@@ -770,10 +770,9 @@ class ReplicaStore(NamespaceStore):
                 # is skipped here too - unless it is a COMPLETE frame that
                 # does not read, which is refused as the writer refuses it
                 damaged: list[tuple[int, int]] = []
-                ops, good = self._scan_ops(data, damaged)
-                for a, b in damaged + [(good, len(data))]:
-                    if a < b:
-                        self._refuse_unreadable(data, a, "ops", stop=b)
+                spans: list[tuple[int, dict]] = []
+                ops, good = self._scan_ops(data, damaged, spans)
+                self._vet_ops(data, damaged + [(good, len(data))], spans)
                 out.extend(ops)
                 consumed = good
             else:

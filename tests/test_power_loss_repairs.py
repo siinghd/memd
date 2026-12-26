@@ -626,9 +626,10 @@ def test_a_damaged_short_op_is_not_taken_for_a_torn_one(enc, tmp_path):
     def op(n: int) -> int:
         ns.append_ops([{"op": "tombstone", "id": "x" * n, "at": now_ms()}])
         return os.path.getsize(path)
+    op(1)   # (then the offsets in the ops have three digits)
     one = op(1)
     size = op(1)
-    pad = (509 - size - one) % 512 + 1
+    pad = (509 - size - (size - one)) % 512 + 1
     size = op(pad)
     assert size % 512 == 509
     end = op(26)
@@ -917,3 +918,110 @@ def test_an_open_without_a_sidecar_decrypts_the_ledger_once(tmp_path, monkeypatc
     monkeypatch.setattr(type(env), "decrypt", lambda self, ns, b: calls.append(1) or real(self, ns, b))
     log()
     assert len(calls) == 50
+
+
+# ------------------------------------------------------------------ what an older build left
+
+def by_an_older_build(monkeypatch) -> None:
+    """Ops as 0.5.2 writes them: without "batch"."""
+    real = engine_mod.json.dumps
+
+    def dumps(obj, **kw):
+        if isinstance(obj, dict) and "op" in obj and "seq" in obj:
+            obj = {k: v for k, v in obj.items() if k != "batch"}
+        return real(obj, **kw)
+    monkeypatch.setattr(engine_mod.json, "dumps", dumps)
+
+
+@BOTH
+@pytest.mark.parametrize("prior", [0, 1, 2])
+@pytest.mark.parametrize("torn_by", ["older", "this"])
+def test_zeros_that_an_older_build_wrote_behind_do_not_block_the_open(enc, prior, torn_by, tmp_path, monkeypatch):
+    root, e, ns = written(tmp_path, enc, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(24)]
+    ns.append(recs)
+    path = f"{root}/store/ns/n/ops"
+    with monkeypatch.context() as mp:
+        if torn_by == "older":
+            by_an_older_build(mp)
+        for r in recs[:prior]:
+            delete(ns, [r])
+        start = os.path.getsize(path) if prior else 0
+        delete(ns, recs[4:16])
+        by_an_older_build(mp)
+        for r in recs[20:23]:
+            delete(ns, [r])
+    d = cut(e, root, tmp_path)
+    ops = f"{d}/store/ns/n/ops"
+    zero(ops, start, 512)
+    with open(ops, "rb") as f:
+        before = f.read()
+    n = len(served(d, enc))
+    assert 24 - prior - 3 - 12 < n <= 24 - prior - 3   # (a part of the delete is lost)
+    with open(ops, "rb") as f:
+        assert f.read() == before
+    e = opened(d, enc)
+    e.namespace("n")
+    reader = StorageEngine(f"{d}/store", envelope=e.envelope, read_only=True)
+    assert len(reader.replica("n").export_records()[0]) == n   # (a read replica too)
+    reader.close()
+    e.close()
+    e = opened(d, enc)
+    delete(e.namespace("n"), [recs[23]])   # (and it goes on, with an op of this build behind it)
+    e.close()
+    assert len(served(d, enc)) == n - 1
+    e = opened(d, enc)
+    e.namespace("n").compact()
+    e.close()
+    assert len(served(d, enc)) == n - 1
+
+
+@BOTH
+def test_zeros_with_only_ops_of_this_build_behind_are_refused_and_removed_at_once(enc, tmp_path):
+    root, e, ns = written(tmp_path, enc, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(12)]
+    ns.append(recs)
+    for r in recs[:8]:
+        delete(ns, [r])
+    d = cut(e, root, tmp_path)
+    ops = f"{d}/store/ns/n/ops"
+    size = next(b for _a, b in frames(ops) if b > 512) - 512   # what is left of an op
+    zero(ops, 0, 512)
+    refused(d, enc, ops)
+    with pytest.raises(KeyCustodyError, match=r"512 zero byte\(s\) \(at byte 0 of ns/n/ops\)"):
+        served(d, enc)
+    with open(ops, "rb") as f:
+        data = f.read()
+    left = list(frames_behind(data, 512 + size))
+    with open(ops, "wb") as f:
+        f.write(data[512:])
+    assert len(served(d, enc)) == 12 - len(left)
+
+
+def frames_behind(data: bytes, at: int):
+    while at < len(data):
+        yield at
+        at += 4 + int.from_bytes(data[at:at + 4], "big")
+
+
+@BOTH
+@pytest.mark.parametrize("log", ["wal", "ops"])
+def test_a_log_that_lost_its_end_after_a_clean_close_is_reported(enc, log, tmp_path, caplog):
+    root, e, ns = written(tmp_path, enc)
+    recs = ns.export_records()[0]
+    for r in recs[:2]:
+        delete(ns, [r])
+    e.close()
+    path = f"{root}/store/ns/n/{log}"
+    at = frames(path)[-1][0]
+    os.truncate(path, os.path.getsize(path) - 10)
+    refused(root, enc, path)
+    os.truncate(path, at)   # (as the message says: the rest of that frame goes)
+    want = ["cccc"] if log == "ops" else []
+    want = sorted(want + ([recs[1].content[:4]] if log == "ops" else []))
+    assert served(root, enc) == want
+    assert "missing at its end" in caplog.text
+    e = opened(root, enc)
+    ns = e.namespace("n")
+    assert in_index(ns) == len(ns.export_records()[0]) == len(want)
+    e.close()
