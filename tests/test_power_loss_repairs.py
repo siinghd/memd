@@ -7,7 +7,9 @@ acknowledged must be served from such a store, and what was not must be gone
 as a whole.
 """
 import glob
+import json
 import os
+import random
 import re
 import shutil
 import sqlite3
@@ -16,7 +18,7 @@ import sys
 import pytest
 
 from memd import Memory
-from memd.core.schema import Kind, MemoryRecord, now_ms
+from memd.core.schema import Kind, MemoryRecord, now_ms, records_to_jsonl
 from memd.index.sqlite_index import IndexFilter
 from memd.storage import crypto, engine as engine_mod, objectstore
 from memd.storage.audit import AuditLog
@@ -1063,8 +1065,7 @@ def test_zeros_that_an_older_build_wrote_behind_do_not_block_the_open(enc, prior
 @pytest.mark.parametrize("first", [b"\x07", b"{", b"\0"], ids=["byte", "brace", "zero"])
 def test_zeros_with_only_ops_of_this_build_behind_are_refused_and_removed_at_once(enc, first, tmp_path):
     """`first`: what is left of the damaged op can start with any byte. A "{"
-    is also how the one-blob ops log of the oldest versions starts, and a
-    zero counts with the zeros in front of it."""
+    is also how the one-blob ops log of the oldest versions starts."""
     root, e, ns = written(tmp_path, enc, texts=())
     recs = [rec(f"r{i:03d}") for i in range(12)]
     ns.append(recs)
@@ -1078,14 +1079,11 @@ def test_zeros_with_only_ops_of_this_build_behind_are_refused_and_removed_at_onc
         f.seek(512)
         f.write(first + b"\x07")
     refused(d, enc, ops)
-    zeros = 513 if first == b"\0" else 512
-    with pytest.raises(KeyCustodyError, match=rf"{zeros} zero byte\(s\) \(at byte 0 of ns/n/ops\)"):
-        served(d, enc)
     with open(ops, "rb") as f:
-        data = f.read()
-    left = list(frames_behind(data, 512 + size))
-    with open(ops, "wb") as f:
-        f.write(data[zeros:])
+        left = list(frames_behind(f.read(), 512 + size))
+    with pytest.raises(KeyCustodyError, match=rf"{512 + size} byte\(s\) \(at byte 0 of ns/n/ops\)") as ex:
+        served(d, enc)   # (the zeros, and what is left of the op that they are in)
+    recover(ops, str(ex.value))
     assert len(served(d, enc)) == 12 - len(left)
 
 
@@ -1192,6 +1190,44 @@ def recover(path: str, message: str) -> None:
         f.write(data[:at] + data[end:])
 
 
+def recovered(d: str, enc: bool, log: str) -> tuple[list[str], int]:
+    """(what is served, the refusals before it) if an operator does what
+    SECURITY.md tells until the store opens."""
+    for steps in range(6):
+        size = os.path.getsize(log)
+        try:
+            return served(d, enc), steps
+        except KeyCustodyError as ex:
+            assert "nothing was truncated" in str(ex).lower()
+            assert os.path.getsize(log) == size
+            recover(log, str(ex))
+            assert os.path.getsize(log) < size
+    pytest.fail("the recovery does not end")
+
+
+def killed(tmp_path, enc: bool, texts, *, clean: bool = False, cache: bool = True) -> tuple[str, str]:
+    """(root, WAL) of a store with one frame per text. Its process was
+    killed, or closed it."""
+    root, e, _ = written(tmp_path, enc, texts=texts)
+    if clean:
+        e.close()
+        d = root
+        if not cache:
+            shutil.rmtree(f"{d}/store/_cache")
+    else:
+        d = cut(e, root, tmp_path, cache=cache)
+    return d, f"{d}/store/ns/n/wal"
+
+
+def set_length(path: str, at: int, flipped: int) -> None:
+    """Change the bits `flipped` of the length at `at`."""
+    with open(path, "r+b") as f:
+        f.seek(at)
+        size = int.from_bytes(f.read(4), "big")
+        f.seek(at)
+        f.write((size ^ flipped).to_bytes(4, "big"))
+
+
 @BOTH
 @pytest.mark.parametrize("clean", [False, True], ids=["killed", "closed"])
 @pytest.mark.parametrize("damage", ["sector", "brace", "long", "short"])
@@ -1199,13 +1235,7 @@ def test_a_wal_frame_with_a_damaged_length_costs_only_that_frame(enc, damage, cl
     """The length leads nowhere, so the frames behind it did not count: the
     open took all of them for a torn tail and cut them off."""
     texts = [f"r{i:03d}" for i in range(8)]
-    root, e, _ = written(tmp_path, enc, texts=texts)
-    d = root
-    if clean:
-        e.close()
-    else:
-        d = cut(e, root, tmp_path)
-    wal = f"{d}/store/ns/n/wal"
+    d, wal = killed(tmp_path, enc, texts, clean=clean, cache=clean)
     a, b = frames(wal)[2]
     with open(wal, "r+b") as f:
         f.seek(a)
@@ -1215,15 +1245,300 @@ def test_a_wal_frame_with_a_damaged_length_costs_only_that_frame(enc, damage, cl
             f.write(bytes(600) + (b"{\x07" if damage == "brace" else b"\x07\x07"))
         else:
             f.write((b - a - 4 + (1 << 30 if damage == "long" else -700)).to_bytes(4, "big"))
-    for _ in range(4):
-        try:
-            got = served(d, enc)
-            break
-        except KeyCustodyError as ex:
-            size = os.path.getsize(wal)
-            assert "nothing was truncated" in str(ex).lower()
-            recover(wal, str(ex))
-            assert os.path.getsize(wal) < size
+    got, steps = recovered(d, enc, wal)
+    assert steps and got == [t for t in texts if t != "r002"]
+
+
+@pytest.fixture
+def no_fsync(monkeypatch):
+    monkeypatch.setattr(os, "fsync", lambda fd: None)
+
+
+@BOTH
+@pytest.mark.parametrize("cache", [False, True], ids=["cold", "warm"])
+@pytest.mark.parametrize("clean", [False, True], ids=["killed", "closed"])
+def test_any_bit_of_a_length_costs_at_most_its_own_frame(enc, clean, cache, tmp_path, no_fsync):
+    rng = random.Random(f"{enc}{clean}{cache}")
+    texts = [f"r{i:03d}" + "z" * rng.randrange(1500) for i in range(12)]
+    d, wal = killed(tmp_path, enc, texts, clean=clean, cache=cache)
+    spans, work = frames(wal), str(tmp_path / "work")
+    for _ in range(24):
+        k, bit = rng.randrange(len(spans)), rng.randrange(32)
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.copytree(d, work)
+        set_length(f"{work}/store/ns/n/wal", spans[k][0], 1 << bit)
+        got, steps = recovered(work, enc, f"{work}/store/ns/n/wal")
+        # what the log alone holds: another node, or a rebuild
+        shutil.rmtree(f"{work}/store/_cache")
+        assert served(work, enc) == got, (k, bit)
+        lost = {t[:4] for t in texts} - set(got)
+        assert steps and lost <= {f"r{k:03d}"}, (k, bit, lost, steps)
+
+
+@BOTH
+@pytest.mark.parametrize("cache", [False, True], ids=["cold", "warm"])
+def test_a_stretch_that_is_gone_from_the_middle_costs_only_the_frames_it_was_in(enc, cache, tmp_path, no_fsync):
+    rng = random.Random(f"{enc}{cache}")
+    texts = [f"r{i:03d}" + "z" * rng.randrange(1500) for i in range(12)]
+    d, wal = killed(tmp_path, enc, texts, cache=cache)
+    spans, work = frames(wal), str(tmp_path / "work")
+    with open(wal, "rb") as f:
+        data = f.read()
+    for _ in range(12):
+        a = rng.randrange(spans[-3][0])
+        b = a + rng.randrange(1, 2000)
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.copytree(d, work)
+        with open(f"{work}/store/ns/n/wal", "wb") as f:
+            f.write(data[:a] + data[b:])
+        recovered(work, enc, f"{work}/store/ns/n/wal")
+        shutil.rmtree(f"{work}/store/_cache")
+        got = served(work, enc)
+        lost = {t[:4] for t in texts} - set(got)
+        assert lost <= {f"r{k:03d}" for k, (x, y) in enumerate(spans) if x < b and y > a}, (a, b)
+
+
+@BOTH
+@pytest.mark.parametrize("flipped", [1 << 30, 1 << 11], ids=["past the end", "inside"])
+def test_no_fold_deletes_the_frames_behind_a_damaged_length(enc, flipped, tmp_path):
+    root, e, ns = written(tmp_path, enc, texts=[f"r{i:03d}" for i in range(8)])
+    wal = f"{root}/store/ns/n/wal"
+    a, b = frames(wal)[2]
+    set_length(wal, a, flipped)
+    size = os.path.getsize(wal)
+    for fold in (ns.rotate, lambda: ns.compact(force=True), ns.rebuild_index):
+        with pytest.raises(KeyCustodyError, match=rf"{b - a} byte\(s\) \(at byte {a} of ns/n/wal\)"):
+            fold()
+    assert os.path.getsize(wal) == size
+    recs, skipped = ns.export_records()
+    assert len(recs) == 7
+    assert skipped == [{"log": "ns/n/wal", "at": a, "fault": "framing"}]
+    e.close()
+
+
+@BOTH
+@pytest.mark.parametrize("state", ["warm", "cold", "killed"])
+def test_a_damaged_length_in_the_last_frame_is_reported(enc, state, tmp_path):
+    """The last clean close saw all of the log fsynced. Without that, the
+    frame is all there, and no power cut damages only a length."""
+    d, wal = killed(tmp_path, enc, ["aaaa", "bbbb", "cccc"], clean=state != "killed", cache=state != "cold")
+    a, b = frames(wal)[-1]
+    set_length(wal, a, 1 << 30)
+    with pytest.raises(KeyCustodyError, match=rf"{b - a} byte\(s\) \(at byte {a} of ns/n/wal\)"):
+        served(d, enc)
+    assert recovered(d, enc, wal) == (["aaaa", "bbbb"], 1)
+
+
+@BOTH
+def test_a_damaged_length_in_front_of_a_torn_write_is_reported(enc, tmp_path):
+    """The start of the torn frame names an fsynced offset behind the damage."""
+    d, wal = killed(tmp_path, enc, ["aaaa", "bbbb", "cccc"], cache=False)
+    (a, b), (_, end) = frames(wal)[-2:]
+    set_length(wal, a, 1 << 30)
+    with open(wal, "r+b") as f:
+        f.truncate(end - 700)
+    size = os.path.getsize(wal)
+    with pytest.raises(KeyCustodyError, match=rf"\(at byte {a} of ns/n/wal\)"):
+        served(d, enc)
+    assert os.path.getsize(wal) == size
+
+
+@pytest.mark.parametrize("damage", ["length", "sector"])
+@pytest.mark.parametrize("opener", ["encryption off", "no key", "another key"])
+def test_no_open_without_the_key_cuts_a_wal_with_a_damaged_start(opener, damage, tmp_path):
+    """No manifest has a key check yet: the first session was killed."""
+    d, wal = killed(tmp_path, True, [f"r{i:03d}" for i in range(5)], cache=False)
+    if damage == "length":
+        set_length(wal, 0, 1 << 30)
     else:
-        pytest.fail("the recovery does not end")
-    assert got == [t for t in texts if t != "r002"]
+        zero(wal, 0, 512)
+    with open(wal, "rb") as f:
+        before = f.read()
+    os.rename(f"{d}/keys", f"{d}/right")
+    if opener == "another key":
+        LocalKeyEnvelope(f"{d}/keys").encrypt("n", b"x")
+    with pytest.raises(KeyCustodyError):
+        served(d, opener != "encryption off")
+    with open(wal, "rb") as f:
+        assert f.read() == before
+    assert opener == "another key" or not os.path.exists(f"{d}/keys/ns-n.key"), "no key was minted"
+    shutil.rmtree(f"{d}/keys", ignore_errors=True)
+    os.rename(f"{d}/right", f"{d}/keys")
+    assert recovered(d, True, wal) == ([f"r{i:03d}" for i in range(1, 5)], 1)
+
+
+@BOTH
+def test_the_very_first_write_torn_by_a_power_cut_still_opens(enc, tmp_path):
+    d, wal = killed(tmp_path, enc, ["aaaa"], cache=False)
+    with open(wal, "rb") as f:
+        whole = f.read()
+    work = str(tmp_path / "work")
+    for left in (whole[:3], whole[:6], whole[:900], bytes(512) + whole[512:], bytes(len(whole)),
+                 whole[:512] + bytes(512) + whole[1024:]):
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.copytree(d, work)
+        with open(f"{work}/store/ns/n/wal", "wb") as f:
+            f.write(left)
+        assert served(work, enc) == [], len(left)
+
+
+def test_a_first_group_commit_with_two_lost_sectors_still_opens(tmp_path):
+    """Nothing decrypts, and the length of the second frame leads exactly to
+    the end of the log: that is no sign of another key."""
+    root, e, ns = written(tmp_path, True, texts=())
+    ns._log_synced = lambda: 0   # (the two writes wait for one fsync)
+    for t in ("aaaa", "bbbb"):
+        ns.append([rec(t + " text" * 400)])
+    d = cut(e, root, tmp_path)
+    wal = f"{d}/store/ns/n/wal"
+    sector = (frames(wal)[1][0] // 512 + 2) * 512
+    zero(wal, 0, 512)
+    zero(wal, sector, sector + 512)
+    assert served(d, True) == []
+
+
+@BOTH
+def test_a_lost_sector_over_the_first_two_frames_is_named(enc, tmp_path):
+    """No frame on the way of the lengths decrypts then, and no key check
+    says that the key is right: the frames behind the damage prove it. Only
+    2 bytes of the first frame are in that sector, which alone show no hole."""
+    root, pad = str(tmp_path / "d"), 0
+    while True:
+        shutil.rmtree(root, ignore_errors=True)
+        e = opened(root, enc)
+        ns = e.namespace("n")
+        ns.append([rec("r000" + "a" * pad)])
+        size = os.path.getsize(f"{root}/store/ns/n/wal")
+        if size % 512 == 2:
+            break
+        pad += (2 - size) % 512
+        e.close()
+    for i in range(1, 5):
+        ns.append([rec(f"r{i:03d}" + " text" * 200)])
+    d = cut(e, root, tmp_path)
+    wal = f"{d}/store/ns/n/wal"
+    sector = size - 2
+    zero(wal, sector, sector + 512)
+    assert recovered(d, enc, wal)[0] == ["r002", "r003", "r004"]
+
+
+@BOTH
+@pytest.mark.parametrize("log", ["wal", "ops"])
+@pytest.mark.parametrize("how", ["start", "end"])
+def test_a_damaged_one_blob_log_is_not_migrated(enc, log, how, tmp_path):
+    """The log of the oldest versions has no lengths: the migration deleted
+    a damaged one, or undid the deletes in it."""
+    d = str(tmp_path / "d")
+    ns = f"{d}/store/ns/n"
+    os.makedirs(ns)
+    recs = [rec(f"r{i:03d}" + " text" * 30) for i in range(4)]
+    blobs = {"wal": records_to_jsonl(recs),
+             "ops": json.dumps({"op": "tombstone", "id": recs[1].id, "seq": 8, "at": 1}).encode()}
+    for name, blob in blobs.items():
+        with open(f"{ns}/{name}", "wb") as f:
+            f.write(blob)
+    with open(f"{ns}/manifest.json", "w") as f:
+        json.dump({"version": 3, "seq": 9, "wal_base_seq": 0, "segments": []}, f)
+    shutil.copytree(d, d + "2")
+    assert served(d + "2", enc) == ["r000", "r002", "r003"]
+    blob = blobs[log]
+    blob = b"{\x07" + blob[2:] if how == "start" else blob[:-20]
+    with open(f"{ns}/{log}", "wb") as f:
+        f.write(blob)
+    with pytest.raises(KeyCustodyError, match=f"ns/n/{log}"):
+        served(d, enc)
+    for name in blobs:
+        with open(f"{ns}/{name}", "rb") as f:
+            assert f.read() == (blob if name == log else blobs[name])
+
+
+def test_the_search_for_a_frame_decrypts_only_what_starts_as_one(tmp_path):
+    """In a ciphertext, one place of 256 that looks like a length has a "{"
+    behind it by chance. To authenticate each took 53 s for 64 MB."""
+    env = LocalKeyEnvelope(str(tmp_path / "keys"))
+    good = env.encrypt("n", b'{"a":1}')
+    junk = b"".join((50_000).to_bytes(4, "big") + b"{" + os.urandom(20) for _ in range(4000))
+    log = junk + len(good).to_bytes(4, "big") + good
+    read = []
+
+    def reads(blob):
+        read.append(len(blob))
+        return True if blob == good else None
+    assert crypto.find_frame(log, 0, env, "n", reads) == (len(junk), len(log), True)
+    assert len(read) < 100   # (4000 before; two bytes match by chance too)
+
+
+@BOTH
+def test_a_replica_reports_a_damaged_length(enc, tmp_path):
+    cfg = {"embedder": "hash", "replica_refresh_s": 0.05, "encrypt": enc}
+    m = Memory(str(tmp_path / "d"), namespace="n", config=cfg)
+    try:
+        for i in range(6):
+            m.add(f"record number {i} about topic {i}")
+        wal = f"{tmp_path}/d/store/ns/n/wal"
+        a, b = frames(wal)[2]
+        set_length(wal, a, 1 << 30)
+        with pytest.raises(KeyCustodyError, match=rf"{b - a} byte\(s\) \(at byte {a} of ns/n/wal\)"):
+            Memory(str(tmp_path / "d"), namespace="n", read_only=True, config=cfg).export_jsonl()
+        set_length(wal, a, 1 << 30)
+        r = Memory(str(tmp_path / "d"), namespace="n", read_only=True, config=cfg)
+        try:   # a frame that is being written is no damage
+            with open(wal, "rb") as f:
+                part = f.read()[a:a + 100]
+            with open(wal, "ab") as f:
+                f.write(part)
+            r.ns.refresh()
+            assert len(r.export_jsonl().splitlines()) == 6
+        finally:
+            r.close()
+            os.truncate(wal, os.path.getsize(wal) - 100)
+    finally:
+        m.close()
+
+
+@BOTH
+def test_a_large_write_that_lost_only_the_start_of_its_length_is_torn(enc, tmp_path):
+    """It starts 2 bytes before the end of a sector: what is left of its
+    length is too short, and leads into the frame."""
+    root, pad = str(tmp_path / "d"), 0
+    wal = f"{root}/store/ns/n/wal"
+    while True:
+        shutil.rmtree(root, ignore_errors=True)
+        e = opened(root, enc)
+        ns = e.namespace("n")
+        ns.append([rec("aaaa" + "a" * pad)])
+        size = os.path.getsize(wal)
+        if size % 512 == 510:
+            break
+        pad += (510 - size) % 512
+        e.close()
+    ns.append([rec("bbbb" + "b" * 80_000)])
+    d = cut(e, root, tmp_path)
+    zero(f"{d}/store/ns/n/wal", size, size + 2)
+    assert served(d, enc) == ["aaaa"]
+
+
+@BOTH
+@pytest.mark.parametrize("clean", [False, True], ids=["killed", "closed"])
+def test_any_bit_of_a_length_in_the_ops_log_costs_at_most_its_own_delete(enc, clean, tmp_path, no_fsync):
+    """A delete behind a damaged length was applied, and the damaged one was
+    undone with only a warning in the log."""
+    root, e, ns = written(tmp_path, enc, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(8)]
+    ns.append(recs)
+    for r in recs[:6]:
+        delete(ns, [r])
+    d = root
+    if clean:
+        e.close()
+    else:
+        d = cut(e, root, tmp_path)
+    ops, work = f"{d}/store/ns/n/ops", str(tmp_path / "work")
+    spans, rng = frames(ops), random.Random(f"{enc}{clean}")
+    for _ in range(24):
+        k, bit = rng.randrange(len(spans)), rng.randrange(32)
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.copytree(d, work)
+        set_length(f"{work}/store/ns/n/ops", spans[k][0], 1 << bit)
+        got, steps = recovered(work, enc, f"{work}/store/ns/n/ops")
+        assert steps and set(got) <= {"r006", "r007", f"r{k:03d}"}, (k, bit, got, steps)

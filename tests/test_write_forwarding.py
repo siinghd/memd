@@ -33,7 +33,6 @@ import pytest
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 sys.path.insert(0, SRC)
 
-from memd.core.schema import records_from_jsonl  # noqa: E402
 from memd.engine import forward as fw  # noqa: E402
 from memd.engine.memory import Memory  # noqa: E402
 from memd.metrics import METRICS  # noqa: E402
@@ -161,8 +160,8 @@ def _verify(m: Memory, adds: dict, deletes: dict, raw_bytes) -> None:
     # the same record id written twice (a retry run again) into the log
     ns = m.engine.namespace(NS)
     per_id = Counter()
-    for fr in ns._read_frames(ns.wal_key):
-        for r in records_from_jsonl(ns._decrypt_frame(fr)):
+    for _seq, recs in ns._wal_events("test"):
+        for r in recs:
             per_id[r.id] += 1
     assert not [i for i, k in per_id.items() if k > 1], "a record id appears in two log frames"
     blob = raw_bytes()
@@ -629,8 +628,7 @@ def test_a_retried_write_is_applied_once(tmp_path):
         lines = [json.loads(ln) for ln in a.export_jsonl(namespace=NS).splitlines()]
         assert [r["id"] for r in lines if r["content"] == "exactly once please"] == [rid]
         ns = a.engine.namespace(NS)
-        frames = [r.id for fr in ns._read_frames(ns.wal_key)
-                  for r in records_from_jsonl(ns._decrypt_frame(fr))]
+        frames = [r.id for _seq, recs in ns._wal_events("test") for r in recs]
         assert frames.count(rid) == 1
     finally:
         a.close()

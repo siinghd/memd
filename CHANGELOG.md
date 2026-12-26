@@ -284,15 +284,24 @@ upgrade.
   namespace with a plaintext ledger. Now `read()` returns all entries.
   `verify()` stays false for such a ledger, because a plaintext entry in an
   encrypted namespace has no key behind it.
-- **One damaged length in the WAL removed all the writes behind it.** Each
-  entry of the log starts with its length. If a damaged length led past the
-  end of the log, memd took all that followed for a torn write and cut it
-  off, without an error. In a test, one damaged length removed 6 of 8 records.
-  Now memd looks for an entry that reads behind it. If there is one, memd
-  refuses the open, changes nothing, and names the bytes that are damaged.
-- **The rest of a damaged delete could hide the other deletes.** If it started
-  with the character `{`, memd took the full log of deletes for the format of
-  the oldest versions. Then the deletes were undone, or the open failed.
+- **One damaged length in a log removed all the writes behind it.** Each
+  entry of the WAL and of the log of deletes starts with its length. If a
+  damaged length led past the end of the WAL, memd took all that followed for
+  a torn write and cut it off, without an error. In a test, one damaged length
+  removed 6 of 8 records. A rotate or a compaction deleted these entries, an
+  export did not include them, and an open with the wrong key could empty the
+  WAL. A damaged length in the log of deletes undid that delete, with only a
+  warning. Now memd looks for the next entry that it can read. The open, the
+  rotate and the compaction refuse, change nothing, and name exactly the bytes
+  that are damaged. An export leaves out only these bytes and reports them. A
+  read replica also refuses. memd still cuts off a write that a power cut or a
+  killed process tore.
+- **A damaged log that starts with the character `{` was not reported.** The
+  oldest versions wrote a log as one block that starts with this character.
+  The rest of a damaged delete can start with it too. memd then took the full
+  log of deletes for that format, and undid the deletes, or the open failed.
+  The migration of a damaged log in the old format could also delete it, or
+  undo its delete. Now memd refuses to open such a log and changes nothing.
 - **A log that lost its end was not reported.** If a log was shorter than at
   the last clean close (for example, a partial copy), memd cut the rest off
   as a torn write. Search and export then disagreed. Now memd refuses the

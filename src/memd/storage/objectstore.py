@@ -283,6 +283,11 @@ class ObjectStore(ABC):
         """`cursor` (the end of a chunk) moved back over its last `nbytes`."""
         return int(cursor) - int(nbytes)
 
+    def log_offset(self, cursor) -> int:
+        """The byte of the log that `cursor` stands at (not for a store whose
+        cursors count parts)."""
+        return int(cursor)
+
 
 class LogWriter(ABC):
     """Persistent-handle append log. write() makes bytes visible (flushed);
@@ -658,6 +663,9 @@ class LocalObjectStore(ObjectStore):
 
     def log_cursor_back(self, cursor, nbytes: int):
         return (cursor[0], cursor[1], cursor[2] - int(nbytes))
+
+    def log_offset(self, cursor) -> int:
+        return int(cursor[2])
 
     def remove_prefix(self, prefix: str) -> int:
         # A prefix that names neither a directory nor a file has nothing under

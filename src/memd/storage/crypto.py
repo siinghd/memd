@@ -37,7 +37,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -480,13 +480,22 @@ class KeyEnvelope:
                 "key: the key is not the one it was written with (lost, replaced, restored from "
                 "another deployment) or the ciphertext is damaged") from None
 
-    def peek(self, namespace: str, blob: bytes) -> bytes:
-        """The first two bytes that `blob`, or a prefix of it, decrypts to -
+    def peek(self, namespace: str, blob: bytes, size: int = 2) -> bytes:
+        """The first `size` bytes that `blob`, or a prefix of it, decrypts to -
         NOT authenticated: only good to reject what is no ciphertext of ours
-        without reading all of it (find_frame). AES-GCM is AES-CTR from
-        counter block 2 on."""
+        without reading all of it, or to recognize the start of one that is
+        cut short (frame_heads). AES-GCM is AES-CTR from counter block 2 on."""
         start = Cipher(algorithms.AES(self.data_key(namespace)), modes.CTR(blob[:12] + b"\0\0\0\2"))
-        return start.decryptor().update(blob[12:14])
+        return start.decryptor().update(blob[12 : 12 + size])
+
+    def open_as_objects(self, namespace: str, blobs: list[bytes]) -> list[bool]:
+        """Which of `blobs` (each at least 14 bytes of one) peek() finds to
+        start as a JSON object with a key. One AES call for all of them: a
+        call for each made the search of a large log slow."""
+        ecb = Cipher(algorithms.AES(self.data_key(namespace)), modes.ECB()).encryptor()   # nosec B305
+        pad = ecb.update(b"".join(b[:12] + b"\0\0\0\2" for b in blobs))
+        return [pad[16 * i] ^ b[12] == 0x7B and pad[16 * i + 1] ^ b[13] == 0x22
+                for i, b in enumerate(blobs)]
 
     def read_view(self, store: Any = None, **timeouts) -> "KeyEnvelope":
         """This envelope for a read replica: one that reads
@@ -516,32 +525,60 @@ class KeyEnvelope:
         return hmac.new(self.data_key(namespace), _KEY_CHECK_LABEL, hashlib.sha256).hexdigest()[:32]
 
 
+# how much of a log frame_heads() looks at in one step
+_HEADS_STEP = 1 << 16
+
+
+def frame_heads(data: bytes, start: int, envelope: "KeyEnvelope | None", namespace: str,
+                stop: int | None = None, torn: bool = False) -> Iterator[tuple[int, int]]:
+    """Every offset at or behind `start` (and before `stop`) of a log whose
+    framing is lost where a `[4-byte length][blob]` frame looks to start ->
+    (offset, end). With `torn`, also a frame that the end of the log cuts
+    short: its end is then behind the end of the log.
+
+    Every offset can start a frame. In a ciphertext many look like a length
+    that fits, and to authenticate each such candidate costs its whole
+    length: the open of an 8 MB log took 24 s. Every payload in a memd log is
+    a JSON object, so its first two bytes, `{"`, reject nearly all of them -
+    in plaintext, and decrypted (KeyEnvelope.open_as_objects). One byte is not
+    enough: in a ciphertext, one candidate of 256 has it by chance, and to
+    authenticate those took 53 s for a log of 64 MB."""
+    n = len(data)
+    stop = n if stop is None else min(stop, n)
+    # (without a key nothing here decrypts, and to ask for one would mint it)
+    sealed = envelope is not None and envelope.enabled and envelope.has_key(namespace)
+    # (the first byte of a length that fits; four zeros are no length)
+    top = max(n - start, 0) >> 24
+    first = re.compile(b"(?!\\0\\0\\0\\0)[\\x00-\\x%02x]" % min(max(top, 1) if torn else top, 255), re.S)
+    for lo in range(start, stop, _HEADS_STEP):
+        found: list[tuple[int, int]] = []
+        ask: list[tuple[int, int]] = []
+        for m in first.finditer(data, lo, min(lo + _HEADS_STEP, stop)):
+            at = m.start()
+            end = at + 4 + int.from_bytes(data[at : at + 4], "big")
+            if (end > n and not torn) or at + 6 > n:
+                continue
+            if data.startswith(b'{"', at + 4):
+                found.append((at, end))
+            elif sealed and end - at - 4 >= _SEALED_MIN and at + 18 <= n:
+                ask.append((at, end))
+        if ask:
+            opens = envelope.open_as_objects(namespace, [data[at + 4 : at + 18] for at, _ in ask])
+            found += [head for head, ok in zip(ask, opens) if ok]
+            found.sort()
+        yield from found
+
+
 def find_frame(data: bytes, start: int, envelope: "KeyEnvelope | None", namespace: str,
                read: Callable[[bytes], Any], stop: int | None = None) -> tuple[int, int, Any] | None:
-    """The first `[4-byte length][blob]` frame that starts at or behind
-    `start` (and before `stop`) of a log whose framing is lost -> (its
-    offset, its end, what `read` made of the blob); None when `read` accepts
-    none.
-
-    Every offset can start one. In a ciphertext many look like a length that
-    fits, and to authenticate each such candidate costs its whole length:
-    the open of an 8 MB log took 24 s. Every payload in a memd log is a JSON
-    object, so two decrypted bytes reject nearly all of them, and the search
-    is O(len(data))."""
-    n = len(data)
-    sealed = envelope is not None and envelope.enabled
-    # (the first byte of a length that fits; four zeros are no length)
-    first = re.compile(b"(?!\\0\\0\\0\\0)[\\x00-\\x%02x]" % min(max(n - start, 0) >> 24, 255), re.S)
-    for m in first.finditer(data, start, n if stop is None else stop):
-        at = m.start() + 4
-        end = at + int.from_bytes(data[at - 4 : at], "big")
-        if at >= n or end > n:
-            continue
-        if data[at] == 0x7B or (sealed and end - at >= _SEALED_MIN
-                                and envelope.peek(namespace, data[at : at + 14]) == b'{"'):
-            got = read(data[at:end])
-            if got is not None:
-                return at - 4, end, got
+    """The first complete frame that starts at or behind `start` (and before
+    `stop`) of a log whose framing is lost -> (its offset, its end, what
+    `read` made of the blob); None when `read` accepts none. O(len(data)):
+    see frame_heads."""
+    for at, end in frame_heads(data, start, envelope, namespace, stop):
+        got = read(data[at + 4 : end])
+        if got is not None:
+            return at, end, got
     return None
 
 

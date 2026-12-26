@@ -520,10 +520,23 @@ it is. In all cases, memd changed nothing.
   on disk has damage (bit rot, a bad copy, a manual edit). memd does not cut
   off the frame, because it can hold acknowledged writes, and everything
   logged after it is behind it. Three other messages tell of the same type of
-  damage: *"M byte(s) (at byte N of ...) are no WAL frame, and a frame that
-  reads is behind them"* (the length of a frame is damaged), *"M zero
-  byte(s) (at byte N of ...) are where WAL frames must be"*, and *"the last WAL frame (at byte N of ...) is cut short, and the log
-  is shorter than at the last clean close"*. To recover:
+  damage:
+    - *"M byte(s) (at byte N of ...) are no WAL frame"* (or `ops` frame): the
+      length of a frame is damaged, or somebody removed a part of the log. The M
+      bytes end where the next frame that memd can read starts, or at the end
+      of the log.
+    - *"M zero byte(s) (at byte N of ...) are where WAL frames must be"*.
+    - *"the last WAL frame (at byte N of ...) is cut short, and the log is
+      shorter than at the last clean close"*.
+
+  memd cuts off the end of a log only if a power cut or a killed process can
+  leave it like that. Any sign that memd acknowledged it prevents this. After
+  a clean close, memd knows that all of the log is durable. After a killed
+  session, two types of damage in the last write look the same as a torn
+  write. One is a full sector of zeros. The other, with encryption off, is a
+  length that is too large.
+
+  To recover:
     1. Stop memd. Then make a backup of the data root (`store/` and `keys/`;
         on S3, the `ns/<namespace>/` prefix and the local keys directory).
 
@@ -549,7 +562,8 @@ it is. In all cases, memd changed nothing.
         ```
 
         If the message names M bytes, remove exactly those bytes: use
-        `b[:n] + b[n + M:]` in the last line. If the message tells that the
+        `b[:n] + b[n + M:]` in the last line. Do not use the length at byte N
+        then, because it has damage. If the message tells that the
         last frame is cut short, the lines above remove what is left of it.
         The next open logs a warning, because the log is still shorter, and
         builds the local index again from the log.
@@ -575,6 +589,10 @@ it is. In all cases, memd changed nothing.
 
     4. Open again. If there is another damaged frame, memd reports it in the
         same way.
+- *"the WAL log (...) is one blob of an old version, and it does not parse"*
+  (or the `ops` log): the oldest versions wrote a log without frames, and a
+  line of it has damage. Restore the log from a backup, or correct the line.
+  memd does not migrate the namespace before that.
 
 A namespace can stay open with a damaged frame. A warm open does not read
 every frame, so the damage can show only at the next rotate. In that case,
@@ -593,8 +611,8 @@ lose the frame:
     The logs grow until a fold succeeds, and memd does not purge a due hard
     delete until then. Set an alert on `memd_ns_maintenance_failing`.
 
-- *Export leaves a damaged WAL frame out* and exports everything else. Run
-  it before step 1, so that you have the readable data. A warning names the
+- *Export leaves a damaged WAL frame out* and exports everything else, also
+  the frames behind a damaged length. Run it before step 1, so that you have the readable data. A warning names the
   byte offset of the frame, `memd_export_frames_skipped_total` counts it,
   and the audit entry of the export lists it (`skipped_frames`).
 
@@ -610,10 +628,14 @@ lose the frame:
     segment as `log`, `0` as `at`, and `damaged` or `missing` as `fault`. If
     the count is not 0, do not use the export as a complete backup.
 
+    In `skipped_frames`, the `fault` of a damaged length is `framing`.
+
     A damaged `ops` frame still refuses the export (now with an error
     status, not a 200 stream cut short). If memd left out a delete, the
     export would contain the records that it deleted, hard-deleted text
     included.
+
+- *A read replica refuses to read past the damage*, and gives the same message.
 
 - *memd applies every acknowledged delete at once*, to the index and, for a
   hard delete, to the purge schedule. Thus, `get()` and search no longer serve

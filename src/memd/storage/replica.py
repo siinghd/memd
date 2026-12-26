@@ -38,12 +38,12 @@ import os
 import threading
 import time
 
-from memd.core.schema import MemoryRecord, records_from_jsonl
+from memd.core.schema import MemoryRecord
 from memd.metrics import METRICS
 from memd.storage.crypto import KeyCustodyError, KeyEnvelope, NullKeyEnvelope, ReadOnlyKeyEnvelope
 from memd.storage.engine import (STORE_FORMAT, Manifest, NamespaceStore, StoreFormatError,
-                                 _cache_lock_path, _drop_cache_files, _frame_seq, _frame_start,
-                                 _frames_with_offsets, _merge_events, _plaintext)
+                                 _cache_lock_path, _drop_cache_files, _frame_seq, _merge_events,
+                                 _plaintext)
 from memd.storage.objectstore import ObjectStore, ReadOnlyError
 
 _log = logging.getLogger(__name__)
@@ -103,6 +103,9 @@ class ReadOnlyObjectStore(ObjectStore):
 
     def log_cursor_back(self, cursor, nbytes: int):
         return self.inner.log_cursor_back(cursor, nbytes)
+
+    def log_offset(self, cursor) -> int:
+        return self.inner.log_offset(cursor)
 
     # --------------------------------------------------------------- writes
     def _refuse(self, what: str):
@@ -753,7 +756,7 @@ class ReplicaStore(NamespaceStore):
         """New events of one log after `cursor` -> (events, cursor past
         them, reset). WAL events are (seq, records); ops are op dicts. A
         frame cut short at the end (being written) is left for the next
-        read; a COMPLETE frame that does not read is refused, never
+        read; anything else that does not read is refused, never
         skipped - the writer would refuse it too."""
         key = self.wal_key if which == "wal" else self.ops_key
         chunks, end, reset = self.store.log_tail(key, cursor)
@@ -772,21 +775,24 @@ class ReplicaStore(NamespaceStore):
                 damaged: list[tuple[int, int]] = []
                 spans: list[tuple[int, dict]] = []
                 ops, good = self._scan_ops(data, damaged, spans)
-                self._vet_ops(data, damaged + [(good, len(data))], spans)
+                try:
+                    self._vet_ops(data, damaged + [(good, len(data))], spans, growing=True)
+                except KeyCustodyError as ex:
+                    raise self._log_refusal(which) from ex
                 out.extend(ops)
                 consumed = good
             else:
                 consumed = 0
-                for fend, payload in _frames_with_offsets(data):
-                    try:
-                        plain = self._decrypt_frame(payload)
-                        recs = records_from_jsonl(plain)
-                    except KeyCustodyError as ex:
-                        raise self._frame_refusal("WAL", at=_frame_start(fend, payload)) from ex
-                    except Exception as ex:  # noqa: BLE001 - a complete frame that does not parse
-                        raise self._frame_refusal("WAL", "damaged",
-                                                  at=_frame_start(fend, payload)) from ex
-                    out.append((_frame_seq(plain), recs))
+                # where these bytes begin in the log (a part of an object
+                # store is never cut short, and its place is not asked for)
+                whole = self.store.log_cursor_back(c, 1) == c
+                begin = 0 if whole or c is None else self.store.log_offset(c) - len(data)
+                for at, fend, payload, recs in self._walk_wal(data):
+                    if payload is None:
+                        if whole or fend < len(data) or self._unacked(data, at, begin) is None:
+                            raise self._log_refusal(which)
+                        break   # (what a power cut left, or being written: the writer's)
+                    out.append((_frame_seq(payload), recs))
                     consumed = fend
             if consumed < len(data):
                 end = self.store.log_cursor_back(c, len(data) - consumed)
@@ -796,6 +802,25 @@ class ReplicaStore(NamespaceStore):
                     raise self._frame_refusal("WAL" if which == "wal" else "ops", "damaged")
                 break
         return out, end, reset
+
+    def _log_refusal(self, which: str) -> KeyCustodyError:
+        """A part of a log that this replica read does not read. It knows only
+        that part: read all of the log, to name the bytes as the writer does."""
+        what = "WAL" if which == "wal" else "ops"
+        log = self.store.get(self.wal_key if which == "wal" else self.ops_key) or b""
+        if which == "wal":
+            for at, end, payload, _recs in self._walk_wal(log):
+                if payload is None:
+                    return self._gap_refusal(log, at, end, what)
+        else:
+            damaged: list[tuple[int, int]] = []
+            spans: list[tuple[int, dict]] = []
+            _ops, good = self._scan_ops(log, damaged, spans)
+            try:
+                self._vet_ops(log, damaged + [(good, len(log))], spans, growing=True)
+            except KeyCustodyError as ex:
+                return ex
+        return self._frame_refusal(what, "damaged")   # (it was folded away, or repaired, since)
 
     def _read_tail(self) -> _Tail:
         """The WAL tail, the ops tail, and the WAL tail again only when an op
