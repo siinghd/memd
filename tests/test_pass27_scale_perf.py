@@ -46,8 +46,13 @@ def test_reads_are_not_serialized_on_the_writer_lock(tmp_path):
 
     A comparison of the throughput at 1 and at 4 threads cannot show this:
     most of a search on this corpus is Python work under the GIL, so four
-    threads give about 1.1x, near the noise of a shared runner."""
-    m = Memory(str(tmp_path / "d"))
+    threads give about 1.1x, near the noise of a shared runner.
+
+    With the hash embedder, as in CI: search skips its vectors. With a real
+    model, the flat vector scan of a small namespace does take the lock of
+    the index, because the writer changes that matrix in place. Under a
+    constant writer it waited less than 4 ms for it."""
+    m = Memory(str(tmp_path / "d"), config={"embedder": "hash"})
     done = []
 
     def reader(tid):
