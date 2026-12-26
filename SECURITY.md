@@ -513,16 +513,48 @@ it is. In all cases, memd changed nothing.
   write the data (`root.key` and `ns-<namespace>.key` together). Then open
   again with encryption on. You lose nothing.
 - *"looks encrypted ... opened it with encryption off"*: open again with
-  encryption on (the default) and with those keys.
+  encryption on (the default) and with those keys. If you never used
+  encryption for this namespace, the log has damage: the message names the
+  bytes, and you recover as below.
 - *"a complete WAL frame (at byte N of ns/<namespace>/wal) is unreadable
   although the data key in hand is the right one: the frame is damaged"*
   (or an `ops` frame; with encryption off, *"(it does not parse)"*): the log
   on disk has damage (bit rot, a bad copy, a manual edit). memd does not cut
   off the frame, because it can hold acknowledged writes, and everything
-  logged after it is behind it. Two other messages tell of the same type of
-  damage: *"M zero byte(s) (at byte N of ...) are where WAL frames must
-  be"*, and *"the last WAL frame (at byte N of ...) is cut short, and the log
-  is shorter than at the last clean close"*. To recover:
+  logged after it is behind it. Three other messages tell of the same type of
+  damage:
+    - *"M byte(s) (at byte N of ...) are no WAL frame"* (or `ops` frame): the
+      length of a frame is damaged, or somebody removed a part of the log. The M
+      bytes end where the next frame that memd can read starts, or at the end
+      of the log.
+    - *"M zero byte(s) (at byte N of ...) are where WAL frames must be"*.
+    - *"the last WAL frame (at byte N of ...) is cut short, and the log is
+      shorter than at the last clean close"*.
+
+  memd cuts off the end of a log only if a power cut or a killed process can
+  leave it like that. Any sign that memd acknowledged it prevents this. After
+  a clean close, memd knows that all of the log is durable. After a killed
+  session, two types of damage in the last write look the same as a torn
+  write. One is a full sector of zeros. The other, with encryption off, is a
+  length that is too large. A sector with other contents at the start of the
+  last write is not a torn write, and memd refuses to open. In a log of
+  deletes from version 0.5.2 or earlier, a full sector of zeros looks like a
+  torn write at each place. memd then logs a warning and opens. A frame
+  that lost bytes from its middle can also look like a torn write. This is
+  so for the last write after a killed session, and in such an old log.
+
+  In rare cases, memd refuses a log that only a power cut tore. One case is
+  a power cut under version 0.5.2 or earlier while more than one thread
+  wrote. Two others occur only if a frame starts in the last three bytes of a
+  sector. memd cannot tell these from damage, or does not try. You lose
+  nothing: recover as below.
+
+  On S3, no write is ever cut short, so memd cuts off nothing there. The
+  log of a killed local process can end in a torn write. If you copy its
+  `store/` to S3, memd refuses that copy. Open and close the local store
+  one time before you copy it, or remove the bytes that the message names.
+
+  To recover:
     1. Stop memd. Then make a backup of the data root (`store/` and `keys/`;
         on S3, the `ns/<namespace>/` prefix and the local keys directory).
 
@@ -547,8 +579,9 @@ it is. In all cases, memd changed nothing.
         open(p, "wb").write(b[:n] + b[n + 4 + ln:])
         ```
 
-        If the message names M zero bytes, remove exactly those bytes: use
-        `b[:n] + b[n + M:]` in the last line. If the message tells that the
+        If the message names M bytes, remove exactly those bytes: use
+        `b[:n] + b[n + M:]` in the last line. Do not use the length at byte N
+        then, because it has damage. If the message tells that the
         last frame is cut short, the lines above remove what is left of it.
         The next open logs a warning, because the log is still shorter, and
         builds the local index again from the log.
@@ -562,8 +595,9 @@ it is. In all cases, memd changed nothing.
         counts across the parts in order. Find the part that holds byte N.
         WARNING: When you delete that part, you lose every frame in it (the
         backup from step 1 still holds them). Delete that one part object.
-        Do not upload an edited single `wal` object again: memd does not
-        read one.
+        Do not upload the parts as one edited `wal` object: memd reads such
+        an object in front of the parts. Edit a `wal` object only if the log
+        already has one (a copy of a local store).
 
         If the frame held the last op of a delete of many records, the other
         ops of that delete stay. The next open logs one warning that this
@@ -574,6 +608,10 @@ it is. In all cases, memd changed nothing.
 
     4. Open again. If there is another damaged frame, memd reports it in the
         same way.
+- *"the WAL log (...) is one blob of an old version, and it does not parse"*
+  (or the `ops` log): the oldest versions wrote a log without frames, and a
+  line of it has damage. Restore the log from a backup, or correct the line.
+  memd does not migrate the namespace before that.
 
 A namespace can stay open with a damaged frame. A warm open does not read
 every frame, so the damage can show only at the next rotate. In that case,
@@ -592,8 +630,8 @@ lose the frame:
     The logs grow until a fold succeeds, and memd does not purge a due hard
     delete until then. Set an alert on `memd_ns_maintenance_failing`.
 
-- *Export leaves a damaged WAL frame out* and exports everything else. Run
-  it before step 1, so that you have the readable data. A warning names the
+- *Export leaves a damaged WAL frame out* and exports everything else, also
+  the frames behind a damaged length. Run it before step 1, so that you have the readable data. A warning names the
   byte offset of the frame, `memd_export_frames_skipped_total` counts it,
   and the audit entry of the export lists it (`skipped_frames`).
 
@@ -609,10 +647,17 @@ lose the frame:
     segment as `log`, `0` as `at`, and `damaged` or `missing` as `fault`. If
     the count is not 0, do not use the export as a complete backup.
 
+    In `skipped_frames`, the `fault` of a damaged length is `framing`.
+
     A damaged `ops` frame still refuses the export (now with an error
     status, not a 200 stream cut short). If memd left out a delete, the
     export would contain the records that it deleted, hard-deleted text
     included.
+
+- *A read replica refuses to read past the damage*, and gives the same message.
+  It does not refuse a write that is not complete at the end of a log (a
+  torn write, or one in progress). It serves and exports all that is before
+  that write, and does not count the write as skipped.
 
 - *memd applies every acknowledged delete at once*, to the index and, for a
   hard delete, to the purge schedule. Thus, `get()` and search no longer serve

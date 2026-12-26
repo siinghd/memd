@@ -297,13 +297,22 @@ def test_a_complete_ops_frame_that_fails_authentication_is_not_cut_off(tmp_path)
     assert _files(root) == before
 
 
+def _torn(root: str, size: int, enc: bool = True) -> bytes:
+    """The first `size` bytes of a frame and its length: a torn write keeps
+    its real start. (With random bytes there, it is damage.)"""
+    payload = b'{"id":"' + b"x" * 465
+    if enc:
+        payload = LocalKeyEnvelope(os.path.join(root, "keys")).encrypt(NS, payload)
+    return _frame_encode(payload)[:4 + size]
+
+
 def test_a_torn_wal_tail_is_still_repaired_under_encryption(tmp_path):
     root = str(tmp_path / "d")
     _write(root, "wal")
     wal = _path(root, "wal")
     good = os.path.getsize(wal)
     with open(wal, "ab") as f:   # a frame cut short by its length prefix
-        f.write((500).to_bytes(4, "big") + os.urandom(40))
+        f.write(_torn(root, 40))
     m = _open(root)
     try:
         assert _count(m) == 6
@@ -325,7 +334,7 @@ def test_ops_acked_behind_a_torn_record_are_still_salvaged_under_encryption(tmp_
     op = json.dumps({"op": "tombstone", "id": ids[1], "at": 1, "seq": seq + 1},
                     separators=(",", ":")).encode()
     with open(_path(root, "ops"), "ab") as f:
-        f.write((500).to_bytes(4, "big") + os.urandom(20))   # torn...
+        f.write(_torn(root, 20))   # torn...
         f.write(_frame_encode(env.encrypt(NS, op)))          # ...and acked behind it
     size = os.path.getsize(_path(root, "ops"))
     shutil.rmtree(os.path.join(root, "store", "_cache"))
@@ -509,7 +518,7 @@ def test_a_complete_frame_that_does_not_parse_is_never_cut_under_any_envelope(tm
     wal = _path(root, "wal")
     good = os.path.getsize(wal)
     with open(wal, "ab") as f:   # a torn tail: still repaired
-        f.write((500).to_bytes(4, "big") + os.urandom(40))
+        f.write(_torn(root, 40, enc))
     m = _open(root, encrypt=enc)
     try:
         assert _count(m) == 4

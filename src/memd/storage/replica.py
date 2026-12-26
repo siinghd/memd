@@ -32,18 +32,19 @@ which exist exactly as long as it is open (close deletes them).
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
 import threading
 import time
 
-from memd.core.schema import MemoryRecord, records_from_jsonl
+from memd.core.schema import MemoryRecord
 from memd.metrics import METRICS
 from memd.storage.crypto import KeyCustodyError, KeyEnvelope, NullKeyEnvelope, ReadOnlyKeyEnvelope
 from memd.storage.engine import (STORE_FORMAT, Manifest, NamespaceStore, StoreFormatError,
-                                 _cache_lock_path, _drop_cache_files, _frame_seq, _frame_start,
-                                 _frames_with_offsets, _merge_events)
+                                 _cache_lock_path, _drop_cache_files, _frame_seq, _merge_events,
+                                 _plaintext)
 from memd.storage.objectstore import ObjectStore, ReadOnlyError
 
 _log = logging.getLogger(__name__)
@@ -103,6 +104,9 @@ class ReadOnlyObjectStore(ObjectStore):
 
     def log_cursor_back(self, cursor, nbytes: int):
         return self.inner.log_cursor_back(cursor, nbytes)
+
+    def log_offset(self, cursor) -> int:
+        return self.inner.log_offset(cursor)
 
     # --------------------------------------------------------------- writes
     def _refuse(self, what: str):
@@ -248,6 +252,8 @@ class ReplicaStore(NamespaceStore):
         self._fresh_index = True  # the index file holds nothing yet
         self.exists = False       # the namespace has a manifest
         self._cursors: dict = {"wal": None, "ops": None}
+        # the end of a log that the last read left: (its offset, its hash)
+        self._torn_end: dict[str, tuple[int, bytes]] = {}
         self._pending: list[tuple[int, int, object]] = []   # (seq, kind 0 frame / 1 op, event)
         self._seen = {"wal": 0, "ops": 0}
         self._covered = 0
@@ -275,6 +281,10 @@ class ReplicaStore(NamespaceStore):
         ro = store if isinstance(store, ReadOnlyObjectStore) else ReadOnlyObjectStore(store)
         super().__init__(namespace, ro, cache_dir, env, lexical=lexical, vector_index=vector_index)
         self._opened = True
+
+    def _has_log_writer(self) -> bool:
+        # (the read-only store overrides open_log for every store, to refuse it)
+        return type(self.store.inner).open_log is not ObjectStore.open_log
 
     # ------------------------------------------------------------- status
 
@@ -751,42 +761,47 @@ class ReplicaStore(NamespaceStore):
 
     def _read_log(self, which: str, cursor):
         """New events of one log after `cursor` -> (events, cursor past
-        them, reset). WAL events are (seq, records); ops are op dicts. A
-        frame cut short at the end (being written) is left for the next
-        read; a COMPLETE frame that does not read is refused, never
-        skipped - the writer would refuse it too."""
+        them, reset). WAL events are (seq, records); ops are op dicts. What
+        nobody acknowledged at the end - being written, or what a power cut
+        left of it - is left for the next read; anything else that does not
+        read is refused, never skipped - the writer would refuse it too."""
         key = self.wal_key if which == "wal" else self.ops_key
         chunks, end, reset = self.store.log_tail(key, cursor)
         out: list = []
         for c, data in chunks:
             if not data:
                 continue
-            if data[:1] == b"{":
+            if _plaintext(data):
                 raise StoreFormatError(f"namespace {self.namespace!r}: an unframed (format-1) "
                                        f"{which} log; a writer must migrate it first")
+            # where these bytes begin in the log (a part of an object store is
+            # never cut short, and its place is not asked for)
+            whole = self.store.log_cursor_back(c, 1) == c
+            begin = 0 if whole or c is None else self.store.log_offset(c) - len(data)
+            torn = self._torn_end.get(which)
+            if torn is not None and torn[0] == begin and torn[1] == hashlib.sha256(data).digest():
+                end = self.store.log_cursor_back(c, len(data))
+                break   # (the search for a frame in it would find none again)
+            start = begin % 512   # (what a power cut left is told by the sectors of the disk)
+            data, base = bytes(start) + data, begin - start
             if which == "ops":
                 # the writer's own scan: a record it skipped as damaged (an
                 # older binary's torn append, kept with acked ops behind it)
                 # is skipped here too - unless it is a COMPLETE frame that
                 # does not read, which is refused as the writer refuses it
-                damaged: list[tuple[int, int]] = []
-                spans: list[tuple[int, dict]] = []
-                ops, good = self._scan_ops(data, damaged, spans)
-                self._vet_ops(data, damaged + [(good, len(data))], spans)
+                try:
+                    ops, consumed, _logged, _torn = self._sound_ops(data, True, start, base)
+                except KeyCustodyError as ex:
+                    raise self._log_refusal(which) from ex
                 out.extend(ops)
-                consumed = good
             else:
-                consumed = 0
-                for fend, payload in _frames_with_offsets(data):
-                    try:
-                        plain = self._decrypt_frame(payload)
-                        recs = records_from_jsonl(plain)
-                    except KeyCustodyError as ex:
-                        raise self._frame_refusal("WAL", at=_frame_start(fend, payload)) from ex
-                    except Exception as ex:  # noqa: BLE001 - a complete frame that does not parse
-                        raise self._frame_refusal("WAL", "damaged",
-                                                  at=_frame_start(fend, payload)) from ex
-                    out.append((_frame_seq(plain), recs))
+                consumed = start
+                for at, fend, payload, recs in self._walk_wal(data, start):
+                    if payload is None:
+                        if self._unacked(data, at, base) is None:
+                            raise self._log_refusal(which)
+                        break
+                    out.append((_frame_seq(payload), recs))
                     consumed = fend
             if consumed < len(data):
                 end = self.store.log_cursor_back(c, len(data) - consumed)
@@ -794,8 +809,25 @@ class ReplicaStore(NamespaceStore):
                     # an object store part is one whole append: one that ends
                     # mid-frame (or holds an op that does not parse) is damage
                     raise self._frame_refusal("WAL" if which == "wal" else "ops", "damaged")
+                self._torn_end[which] = base + consumed, hashlib.sha256(data[consumed:]).digest()
                 break
         return out, end, reset
+
+    def _log_refusal(self, which: str) -> KeyCustodyError:
+        """A part of a log that this replica read does not read. It knows only
+        that part: read all of the log, to name the bytes as the writer does."""
+        what = "WAL" if which == "wal" else "ops"
+        log = self.store.get(self.wal_key if which == "wal" else self.ops_key) or b""
+        if which == "wal":
+            for at, end, payload, _recs in self._walk_wal(log):
+                if payload is None:
+                    return self._gap_refusal(log, at, end, what)
+        else:
+            try:
+                self._sound_ops(log, True)
+            except KeyCustodyError as ex:
+                return ex
+        return self._frame_refusal(what, "damaged")   # (it was folded away, or repaired, since)
 
     def _read_tail(self) -> _Tail:
         """The WAL tail, the ops tail, and the WAL tail again only when an op
@@ -982,7 +1014,8 @@ class ReplicaStore(NamespaceStore):
 
     def export_records(self):
         """Folded from durable data, like the writer's - after a refresh, and
-        again from the new manifest if a fold deleted a segment under it."""
+        again from the new manifest if a fold deleted a segment or a log under
+        it."""
         with self._refresh_lock:
             for _attempt in range(self.REFRESH_ATTEMPTS):
                 self._sync()
@@ -998,19 +1031,37 @@ class ReplicaStore(NamespaceStore):
                     with self._lock:
                         recs = self._visible_records()
                         skipped = list(self.last_export_skipped)
+                except _Moved:
+                    continue
                 finally:
                     del self._load_checkpoints
                 # (one the writer already keeps as unreadable is lost, not
                 # deleted by a fold: the export says so, as the writer's does)
                 skipped += [self._lost_segment(s) for s in missing if s.get("unreadable")]
                 missing = [s for s in missing if not s.get("unreadable")]
-                again = self.store.get_versioned(self.manifest_key)
-                if not missing and (again is None) == (self._manifest_ver is None) and (
-                        again is None or again[1] == self._manifest_ver):
+                if not missing and not self._moved():
                     recs.sort(key=lambda r: (r.time.t_ingested, r.id))
                     return recs, skipped
             raise ReplicaUnavailableError(f"namespace {self.namespace!r}: the manifest kept "
                                           "changing during the export")
+
+    def _log_bytes(self, key: str) -> bytes:
+        """(export) A log up to where the refresh read it: a write that was
+        not complete then is no damage. (A part of an object store is there as
+        a whole.) A fold commits the manifest before it deletes a log, so the
+        log read here is the one that the refresh read if that did not move."""
+        data = self.store.get(key) or b""
+        if self._moved():
+            raise _Moved(f"{key} may be another log")
+        if not self._has_log_writer():
+            return data
+        cursor = self._cursors["wal" if key == self.wal_key else "ops"]
+        return data[:0 if cursor is None else self.store.log_offset(cursor)]
+
+    def _moved(self) -> bool:
+        """Whether the manifest is another one than this replica follows."""
+        now = self.store.get_versioned(self.manifest_key)
+        return (now[1] if now else None) != self._manifest_ver
 
     def stats(self) -> dict:
         with self.holding():   # (a failed rebuild's state is reported, not refused)
