@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import pickle
+import queue
 import random
 import shutil
 import subprocess
@@ -35,7 +36,6 @@ def quick(P: dict):
     """The settings of the workload that are no configuration. And: the
     checker opens thousands of small stores one after another: no
     fsync, no idle waits of the worker threads, no log output."""
-    from memd.engine import memory
     from memd.storage.audit import AuditLog
     from memd.storage.engine import NamespaceStore
 
@@ -45,9 +45,10 @@ def quick(P: dict):
         AuditLog.ROTATE_BYTES, AuditLog.KEEP_SEGMENTS = P["audit_rotate"], 3
     if P["snap"]:
         NamespaceStore.SNAPSHOT_MIN_RECORDS = 5
-    fsync, waits, level = os.fsync, memory._EmbedWorker.__init__.__defaults__, logging.root.manager.disable
+    fsync, get, level = os.fsync, queue.Queue.get, logging.root.manager.disable
     os.fsync = lambda fd: None
-    memory._EmbedWorker.__init__.__defaults__ = tuple(0.005 if d == 0.5 else d for d in waits)
+    # (a worker looks at its stop flag between two waits, and close() joins it)
+    queue.Queue.get = lambda q, block=True, timeout=None: get(q, block, timeout and min(timeout, 0.005))
     logging.disable(logging.CRITICAL)
     try:
         yield
@@ -55,7 +56,7 @@ def quick(P: dict):
         AuditLog.ROTATE_BYTES, AuditLog.KEEP_SEGMENTS = ledger
         NamespaceStore.SNAPSHOT_MIN_RECORDS = snapshots
         os.fsync = fsync
-        memory._EmbedWorker.__init__.__defaults__ = waits
+        queue.Queue.get = get
         logging.disable(level)
 
 

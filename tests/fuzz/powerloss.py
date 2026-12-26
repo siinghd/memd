@@ -20,6 +20,7 @@ own files) and parse_strace (every call of the process, SQLite's included).
 from __future__ import annotations
 
 import builtins
+import copy
 import io
 import os
 import re
@@ -41,6 +42,8 @@ class Trace:
     def __init__(self, root: str, journal: str = "", cwd: str = "/"):
         self.root, self.journal, self.cwd = os.path.abspath(root), journal, cwd
         self.ops: list[tuple] = []
+        self.thread = 0                # the thread whose call comes next, and
+        self.threads: list[int] = []   # the thread of each of the ops
         self.dirs: dict[int, dict[str, int]] = {0: {}}
         self.size: dict[int, int] = {}
         self.fds: dict[int, list] = {}      # fd -> [ino | "J", position, append]
@@ -95,6 +98,7 @@ class Trace:
 
     def _op(self, start: int, kind: str, *args) -> None:
         self.ops.append((start, self.tick(), kind, *args))
+        self.threads.append(self.thread)
 
     # each of these is one call that SUCCEEDED
 
@@ -187,25 +191,55 @@ class Trace:
         self.names[ino] = os.path.join(self.names[b[0]], b[1])
         self._op(start, "link", *b, ino)
 
-    def by_file(self, skip: str = "/_cache") -> dict[str, list[tuple]]:
-        """The operations on each file and in each directory, in order, by
-        path - without the caches: what two recorders of one run must agree on."""
-        out: dict[str, list[tuple]] = {}
+    def calls(self, skip: str = "/_cache") -> list[tuple | None]:
+        """Each operation as (path, kind, arguments): with no inode number, so
+        two recorders of one run can agree on it. None: a mark, or a cache."""
+        out: list[tuple | None] = []
         for _s, _e, kind, *args in self.ops:
-            if kind == "mark":
-                continue
-            path = self.names[args[0]]
+            path = "" if kind == "mark" else self.names[args[0]]
             names = [a for a in args if isinstance(a, str)]
-            if skip in "/" + path or any(skip in f"/{path}/{n}" for n in names):
-                continue
-            what = names if names else args[1:]
-            if kind == "write" and out.get(path) and out[path][-1][0] == "write":
-                _k, off, data = out[path][-1]
-                if off + len(data) == args[1]:   # (one buffered write or two: the same bytes)
-                    out[path][-1] = ("write", off, data + args[2])
-                    continue
-            out.setdefault(path, []).append((kind, *what))
+            if kind == "mark" or skip in "/" + path or any(skip in f"/{path}/{n}" for n in names):
+                out.append(None)
+            else:
+                out.append((path, kind, *(names or args[1:])))
         return out
+
+    def without(self, k: int) -> Trace:
+        """This trace, had the recorder missed operation `k`."""
+        out = copy.copy(self)
+        out.ops, out.threads = self.ops[:k] + self.ops[k + 1:], self.threads[:k] + self.threads[k + 1:]
+        return out
+
+
+def differences(a: Trace, b: Trace) -> list[str]:
+    """Where two recorders of one run disagree about it, the caches aside.
+
+    A recorder sees a call as an interval around the moment when the kernel
+    does it. So each thread made the same calls in the same order. But for
+    the calls of two threads, the order of the returns proves nothing: only a
+    call that returned before another one started was before it."""
+    def by_thread(t: Trace) -> dict[int, list[tuple]]:
+        out: dict[int, list[tuple]] = {}
+        for op, thread, call in zip(t.ops, t.threads, t.calls(), strict=True):
+            if call is not None:
+                out.setdefault(thread, []).append((call, op[0], op[1]))
+        return out
+
+    left, right = by_thread(a), by_thread(b)
+    bad = []
+    for thread in sorted({*left, *right}):
+        x, y = ([call for call, _s, _e in side.get(thread, [])] for side in (left, right))
+        if x != y:
+            k = next((k for k, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+            bad.append(f"thread {thread}, call {k} of {len(x)} and {len(y)}: {x[k:k + 1]} and {y[k:k + 1]}")
+    if bad:
+        return bad
+    pairs = [(p, q) for thread in left for p, q in zip(left[thread], right[thread])]
+    for (p, p_start, _), (_, _, q_end) in pairs:
+        for (other, _, o_end), (_, q_start, _) in pairs:
+            if o_end < p_start and q_end < q_start:
+                bad.append(f"{other} was before {p} in one, and after it in the other")
+    return bad
 
 
 def tree_of(root: str) -> dict[str, bytes | None]:
@@ -247,6 +281,7 @@ class Hooks:
                     start = t.tick()
                 out = real(*a, **kw)
                 with lock:
+                    t.thread = threading.get_native_id()
                     record(start, out, *a, **kw)
                 return out
             setattr(mod, name, call)
@@ -360,20 +395,23 @@ def parse_strace(path: str, trace: Trace) -> Trace:
             if m is None:
                 continue
             pid, resumed, tail, name, body = m.groups()
+            trace.thread = int(pid)
             if resumed is None:
                 start = trace.tick()
                 if body.endswith("<unfinished ...>"):
-                    open_calls[pid] = (start, body[:-len("<unfinished ...>")])
+                    head = body[:-len("<unfinished ...>")]
+                    open_calls[pid] = (start, head)
                     if name == "close":
-                        # its number is free from now on: a file that another
-                        # thread opens before the end of this call can have it
-                        trace.close(int(open_calls[pid][1]))
+                        # the kernel frees the number before the call returns:
+                        # another thread may get it from an open that returns
+                        # first, and the close must not drop that file
+                        trace.close(int(head.strip(" )")))
                     continue
             else:
                 start, head = open_calls.pop(pid)
+                if resumed == "close":
+                    continue   # (done when it started)
                 name, body = resumed, head + tail
-                if name == "close":
-                    continue   # (done at its start)
             args, _, ret = body.rpartition(" = ")
             if not ret or ret[0] in "-?" or not args.rstrip().endswith(")"):
                 continue   # it failed, or the process ended in it
