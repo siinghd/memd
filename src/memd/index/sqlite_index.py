@@ -421,14 +421,16 @@ class NamespaceIndex:
             with self._write_lock():
                 if self._older_build_wrote():
                     self._write_segments_again(c)
-                    c.execute("INSERT OR REPLACE INTO meta(k,v) SELECT 'segments_seq', v FROM meta "
-                              "WHERE k='applied_seq'")
+                    c.execute("INSERT OR REPLACE INTO meta(k,v) SELECT 'segments_lineage', v FROM meta "
+                              "WHERE k='lineage'")
         self._fill_folded()
 
     def _older_build_wrote(self) -> bool:
-        """It moves applied_seq alone (see mark_applied)."""
-        marks = dict(self._con.execute("SELECT k, v FROM meta WHERE k IN ('applied_seq', 'segments_seq')"))
-        return marks.get("applied_seq") != marks.get("segments_seq")
+        """Each open of a namespace stamps its lineage in the index, and this
+        build stamps segments_lineage with it. An older build does not, so
+        they differ once it opened the index, however it ended."""
+        marks = dict(self._con.execute("SELECT k, v FROM meta WHERE k IN ('lineage', 'segments_lineage')"))
+        return marks.get("lineage") != marks.get("segments_lineage")
 
     def _write_segments_again(self, c: sqlite3.Connection) -> None:
         keys = [k for (k,) in c.execute("SELECT DISTINCT entity_key FROM entities")]
@@ -801,11 +803,11 @@ class NamespaceIndex:
         durable in the log) - with the highest rowid so far, in the same
         transaction. A row above that mark is newer than the watermark - or
         an older build wrote it, which moves applied_seq alone (see
-        rows_past_mark, _older_build_wrote)."""
+        rows_past_mark)."""
         with self._lock:
             top = self._con.execute("SELECT MAX(rowid) FROM records").fetchone()[0] or 0
             self._con.executemany("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", [
-                ("applied_seq", str(int(seq))), ("segments_seq", str(int(seq))), ("applied_rowid", str(max(int(top), self._rowid_hwm)))])
+                ("applied_seq", str(int(seq))), ("applied_rowid", str(max(int(top), self._rowid_hwm)))])
             self._con.commit()
 
     def rows_past_mark(self) -> list[str]:

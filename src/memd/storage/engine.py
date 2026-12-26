@@ -1993,6 +1993,7 @@ class NamespaceStore:
         # to date in it (a crash before the pending stamp above discards the
         # cache next time)
         self.index.set_meta("lineage", self.manifest.lineage)
+        self.index.set_meta("segments_lineage", self.manifest.lineage)   # (see _older_build_wrote)
         self._scrub_caches()
         self._collect_garbage()
         if self._migrated_t0 is not None:
