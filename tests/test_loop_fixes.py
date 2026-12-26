@@ -141,17 +141,20 @@ def test_concurrent_rotate_vs_append_no_loss(tmp_path):
 def test_rotate_vs_wal_write_no_closed_file(tmp_path):
     """Regression: rotate() closed the WAL fd while another thread was mid-
     write -> ValueError('write to closed file') -> lost frames."""
-    from memd.storage.engine import StorageEngine
+    from memd.core.schema import Kind, MemoryRecord, records_to_jsonl
+    from memd.storage.engine import StorageEngine, _frame_encode
 
     e = StorageEngine(str(tmp_path / "d"))
     ns = e.namespace("race")
+    # (a real frame: a rotate refuses to delete bytes that are none)
+    frame = _frame_encode(records_to_jsonl([MemoryRecord.create(namespace="race", kind=Kind.RAW_EVENT, content="x")]))
     errors: list[str] = []
     stop = threading.Event()
 
     def writer():
         while not stop.is_set():
             try:
-                ns._wal_write(b"x" * 64)
+                ns._wal_write(frame)
             except Exception as ex:  # noqa: BLE001
                 errors.append(repr(ex))
                 return
@@ -168,6 +171,7 @@ def test_rotate_vs_wal_write_no_closed_file(tmp_path):
     t = threading.Thread(target=writer)
     t.start()
     rotator()
+    stop.set()   # (also after an error: the writer would hold up the process)
     t.join(timeout=30)
     assert not errors, f"concurrent rotate broke writer: {errors[:2]}"
     e.close()
