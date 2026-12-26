@@ -627,6 +627,7 @@ def test_a_data_key_under_another_local_root_is_a_custody_error():
 def test_a_torn_tail_is_still_repaired(tmp_path):
     """Control: a frame cut short by its length (a torn write) is still cut."""
     from memd.engine.memory import Memory
+    from memd.storage.crypto import LocalKeyEnvelope
 
     data = str(tmp_path / "d")
     m = Memory(data, config={"embedder": "hash"})
@@ -634,8 +635,10 @@ def test_a_torn_tail_is_still_repaired(tmp_path):
     m.close()
     wal = os.path.join(data, "store", "ns", "default", "wal")
     good = open(wal, "rb").read()
+    # (the real start of a frame: other bytes there are damage)
+    real = LocalKeyEnvelope(os.path.join(data, "keys")).encrypt("default", b'{"id":"' + b"x" * 465)
     with open(wal, "ab") as f:
-        f.write((500).to_bytes(4, "big") + b"\x01" * 20)     # length says 500
+        f.write((500).to_bytes(4, "big") + real[:20])     # length says 500
     m = Memory(data, config={"embedder": "hash"})
     assert any("kept" in i.content for i in m.search("kept").items)
     m.close()

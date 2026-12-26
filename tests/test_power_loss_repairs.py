@@ -24,7 +24,7 @@ from memd.storage import crypto, engine as engine_mod, objectstore
 from memd.storage.audit import AuditLog
 from memd.storage.crypto import KeyCustodyError, LocalKeyEnvelope, NullKeyEnvelope
 from memd.storage.engine import StorageEngine
-from memd.storage.objectstore import LocalObjectStore
+from memd.storage.objectstore import LocalObjectStore, ObjectStore
 
 BOTH = pytest.mark.parametrize("enc", [False, True], ids=["plain", "encrypted"])
 
@@ -1182,7 +1182,7 @@ def recover(path: str, message: str) -> None:
     with open(path, "rb") as f:
         data = f.read()
     at = int(re.search(r"at byte (\d+)", message)[1])
-    if m := re.search(r"(\d+) (?:zero )?byte\(s\) \(at byte", message):
+    if m := re.search(r"(\d+) (?:zero )?byte\(s\) \(?at byte", message):
         end = at + int(m[1])
     else:
         end = at + 4 + int.from_bytes(data[at:at + 4], "big")
@@ -1542,3 +1542,279 @@ def test_any_bit_of_a_length_in_the_ops_log_costs_at_most_its_own_delete(enc, cl
         set_length(f"{work}/store/ns/n/ops", spans[k][0], 1 << bit)
         got, steps = recovered(work, enc, f"{work}/store/ns/n/ops")
         assert steps and set(got) <= {"r006", "r007", f"r{k:03d}"}, (k, bit, got, steps)
+
+
+# ------------------------------------------------------------------ what a read replica makes of a torn end
+
+def torn_store(tmp_path, enc: bool, log: str, acked: int, how: str) -> str:
+    """A killed store: `acked` acknowledged writes (or deletes, behind 6
+    records), and then what a power cut or the kill left of others."""
+    root, e, ns = written(tmp_path, enc, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(30)]
+    if log == "wal":
+        for i in range(acked):
+            ns.append([rec(f"a{i:03d}" + " text" * 200)])
+        synced = ns._log_synced()
+        ns._log_synced = lambda: synced   # (the writes behind wait for one fsync)
+    else:
+        ns.append(recs)
+        for r in recs[:acked]:
+            delete(ns, [r])
+    path = f"{root}/store/ns/n/{log}"
+    good = os.path.getsize(path) if acked else 0
+    if log == "wal":
+        for t in ("x000", "x001")[:2 if how == "group" else 1]:
+            ns.append([rec(t + " text" * 400)])
+    else:
+        delete(ns, recs[10:11] if how != "group" else recs[10:25])
+    d = cut(e, root, tmp_path)
+    path = f"{d}/store/ns/n/{log}"
+    size, sector = os.path.getsize(path), (good // 512 + 1) * 512
+    if how == "group":
+        zero(path, good, sector)   # (frames that read are behind the hole)
+    elif how == "zeros":
+        zero(path, good, size)
+    elif how == "middle":
+        zero(path, sector, min(size, sector + 512))
+    else:
+        os.truncate(path, good + 3 if how == "3 bytes" else size - 20)
+    return d
+
+
+@BOTH
+@pytest.mark.parametrize("acked", [0, 3])
+@pytest.mark.parametrize("log,how", [
+    *(("wal", h) for h in ("group", "zeros", "middle", "short", "3 bytes")),
+    *(("ops", h) for h in ("group", "zeros", "short", "3 bytes"))])
+def test_a_replica_serves_and_exports_what_the_writer_does_from_a_torn_log(enc, acked, log, how, tmp_path):
+    """Nobody acknowledged the torn write, so nothing is missing. Each
+    refresh after the first reads the log only from the torn part on."""
+    d = torn_store(tmp_path, enc, log, acked, how)
+    env = LocalKeyEnvelope(f"{d}/keys") if enc else NullKeyEnvelope()
+    reader = StorageEngine(f"{d}/store", envelope=env, read_only=True)
+    try:
+        r = reader.replica("n")
+        for _ in range(3):
+            r.refresh()
+            recs, skipped = r.export_records()
+            assert skipped == []
+            assert len(recs) == (acked if log == "wal" else 30 - acked)
+    finally:
+        reader.close()
+    assert len(served(d, enc)) == len(recs)
+
+
+@BOTH
+def test_a_replica_does_not_search_the_same_torn_end_again(enc, tmp_path, monkeypatch):
+    """At each poll it took 3 s for a batch of 32 MB."""
+    d = torn_store(tmp_path, enc, "wal", 3, "short")
+    env = LocalKeyEnvelope(f"{d}/keys") if enc else NullKeyEnvelope()
+    reader = StorageEngine(f"{d}/store", envelope=env, read_only=True)
+    try:
+        r = reader.replica("n")
+        looked, real = [], engine_mod.find_frame
+        monkeypatch.setattr(engine_mod, "find_frame", lambda *a, **k: looked.append(1) or real(*a, **k))
+        r.refresh()
+        r.export_records()
+        assert not looked
+        with open(f"{d}/store/ns/n/wal", "ab") as f:
+            f.write(b"more")
+        r.refresh()
+        assert looked
+    finally:
+        reader.close()
+
+
+@BOTH
+def test_a_replica_export_starts_again_when_a_fold_replaces_the_log_under_it(enc, tmp_path, monkeypatch, caplog):
+    root, e, ns = written(tmp_path, enc)
+    reader = StorageEngine(f"{root}/store", envelope=e.envelope, read_only=True)
+    try:
+        r = reader.replica("n")
+        real, folded = r._visible_records, []
+
+        def visible():
+            if not folded:
+                folded.append(1)
+                ns.rotate()
+                ns.append([rec("dddd" + " long" * 3000)])   # (the old end is inside of it)
+            return real()
+        monkeypatch.setattr(r, "_visible_records", visible)
+        recs, skipped = r.export_records()
+        assert sorted(x.content[:4] for x in recs) == ["aaaa", "bbbb", "cccc", "dddd"]
+        assert skipped == []
+        assert "export skipped" not in caplog.text
+    finally:
+        reader.close()
+        e.close()
+
+
+def test_a_replica_knows_a_store_without_a_log_writer(tmp_path):
+    class Whole(LocalObjectStore):
+        open_log = ObjectStore.open_log
+    e = StorageEngine(str(tmp_path / "s"), store=Whole(str(tmp_path / "s")), envelope=NullKeyEnvelope(),
+                      cache_dir=str(tmp_path / "c"))
+    e.namespace("n").append([rec("aaaa")])
+    reader = StorageEngine(str(tmp_path / "s"), store=Whole(str(tmp_path / "s")), envelope=NullKeyEnvelope(),
+                           cache_dir=str(tmp_path / "c2"), read_only=True)
+    try:
+        assert not e.namespace("n")._has_log_writer()
+        assert not reader.replica("n")._has_log_writer()
+    finally:
+        reader.close()
+        e.close()
+
+
+# ------------------------------------------------------------------ a torn write keeps its first bytes
+
+def overwrite(path: str, at: int, what: str) -> None:
+    """Other contents in the sector at `at`."""
+    size = min(512, os.path.getsize(path) - at)
+    junk = random.Random(7).randbytes(size) if what == "random" else (b"lorem ipsum dolor sit amet, " * 20)[:size]
+    with open(path, "r+b") as f:
+        f.seek(at)
+        f.write(junk)
+
+
+@BOTH
+@pytest.mark.parametrize("what", ["random", "text"])
+@pytest.mark.parametrize("log,count", [("wal", 1), ("ops", 1), ("ops", 3), ("ops", 5)])
+def test_an_overwritten_first_sector_is_no_torn_write(enc, what, log, count, tmp_path):
+    """Nothing that reads is behind it, and the garbage leads past the end
+    as the length of a torn frame does: the open emptied the log."""
+    root, e, ns = written(tmp_path, enc, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(12)]
+    ns.append(recs)
+    ns.rotate()
+    for i in range(count):
+        if log == "wal":
+            ns.append([rec("aaaa" + " text" * 100)])
+        else:
+            delete(ns, [recs[i]])
+    d = cut(e, root, tmp_path)
+    path = f"{d}/store/ns/n/{log}"
+    if log == "ops" and count == 5:
+        os.truncate(path, frames(path)[3][1])   # (no whole op is behind the sector)
+    overwrite(path, 0, what)
+    refused(d, enc, path)
+
+
+@BOTH
+@pytest.mark.parametrize("what", ["random", "text"])
+def test_an_overwritten_sector_in_an_ops_log_of_an_older_build_is_reported(enc, what, tmp_path, monkeypatch,
+                                                                           no_fsync):
+    """It was taken for an op that the older build left torn: the deletes in
+    it were undone with only a warning."""
+    root, e, ns = written(tmp_path, enc, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(30)]
+    ns.append(recs)
+    with monkeypatch.context() as mp:
+        by_an_older_build(mp)
+        for r in recs[:24]:
+            delete(ns, [r])
+    d = cut(e, root, tmp_path)
+    ops, work = f"{d}/store/ns/n/ops", str(tmp_path / "work")
+    spans = frames(ops)
+    for at in range(0, spans[-2][0] - 512, 512):
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.copytree(d, work)
+        path = f"{work}/store/ns/n/ops"
+        overwrite(path, at, what)
+        got, steps = recovered(work, enc, path)
+        hit = {f"r{k:03d}" for k, (a, b) in enumerate(spans) if a < at + 512 and b > at}
+        assert steps and set(got) <= hit | {f"r{k:03d}" for k in range(24, 30)}, (at, got)
+
+
+@BOTH
+def test_an_op_that_an_older_build_left_torn_at_any_byte_does_not_block_the_open(enc, tmp_path, monkeypatch,
+                                                                               no_fsync):
+    root, e, ns = written(tmp_path, enc, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(8)]
+    ns.append(recs)
+    with monkeypatch.context() as mp:
+        by_an_older_build(mp)
+        for r in recs[:5]:
+            delete(ns, [r])
+    d = cut(e, root, tmp_path)
+    ops = f"{d}/store/ns/n/ops"
+    a, b = frames(ops)[2]
+    with open(ops, "rb") as f:
+        data = f.read()
+    for n in [*range(1, 24), *range(24, b - a, 9), b - a - 1]:
+        shutil.rmtree(f"{d}/store/_cache", ignore_errors=True)
+        with open(ops, "wb") as f:
+            f.write(data[:a + n] + data[b:])
+        assert served(d, enc) == ["r002", "r005", "r006", "r007"], n
+
+
+@BOTH
+@pytest.mark.parametrize("log", ["wal", "ops"])
+def test_a_write_cut_short_at_any_byte_is_dropped(enc, log, tmp_path, no_fsync):
+    """Also where the start of the frame is in two sectors, and one of them
+    is lost."""
+    root, e, ns = written(tmp_path, enc, texts=())
+    recs = [rec("r000"), rec("r001")]
+    ns.append(recs)
+    ns.rotate()
+    path = f"{root}/store/ns/n/{log}"
+
+    def write(pad: int) -> int:
+        if log == "wal":
+            ns.append([rec("a" * pad)])
+        else:
+            ns.append_ops([{"op": "tombstone", "id": "x" * pad, "at": now_ms()}])
+        return os.path.getsize(path)
+    one, two = write(100), write(100)
+    start = write(100 + (502 - two - (two - one)) % 512)
+    # (the offsets that a frame names get longer: near enough is good)
+    assert 490 < start % 512 < 512, start % 512
+    end = write(101)
+    d = cut(e, root, tmp_path)
+    path = f"{d}/store/ns/n/{log}"
+    with open(path, "rb") as f:
+        data = f.read()
+    sector = (start // 512 + 1) * 512
+    states = [data[:n] for n in [*range(start + 1, start + 40), *range(start + 40, end, 37), end - 1]]
+    states += [data[:start] + bytes(sector - start) + data[sector:n] for n in (end, end - 9)]
+    states += [data[:sector] + bytes(n - sector) for n in (end, end - 9) if n > sector]
+    for state in states:
+        shutil.rmtree(f"{d}/store/_cache", ignore_errors=True)
+        with open(path, "wb") as f:
+            f.write(state)
+        served(d, enc)
+        assert os.path.getsize(path) == start, len(state) - start
+
+
+@pytest.mark.parametrize("pad", [0, 1])
+def test_a_plaintext_write_without_its_last_byte_is_torn(pad, tmp_path):
+    """What is left parses, and an odd length is then one bit off."""
+    root, e, ns = written(tmp_path, False, texts=("aaaa",))
+    ns.append([rec("bbbb" + "b" * pad)])
+    d = cut(e, root, tmp_path)
+    wal = f"{d}/store/ns/n/wal"
+    os.truncate(wal, os.path.getsize(wal) - 1)
+    assert served(d, False) == ["aaaa"]
+
+
+@pytest.mark.parametrize("nonce", [b"\n", b" \t"])
+def test_the_first_bytes_of_a_torn_ciphertext_can_be_white_space(nonce, tmp_path):
+    """They parse, as no record: that is not a whole write."""
+    root, e, _ = written(tmp_path, True, texts=("aaaa",))
+    d = cut(e, root, tmp_path)
+    with open(f"{d}/store/ns/n/wal", "ab") as f:
+        f.write((900).to_bytes(4, "big") + nonce)
+    assert served(d, True) == ["aaaa"]
+
+
+def test_a_store_without_a_log_writer_names_a_copy_of_a_torn_log(tmp_path):
+    """No append to an object store is cut short. A copy of a local log can be."""
+    class Whole(LocalObjectStore):
+        open_log = ObjectStore.open_log
+    d, wal = killed(tmp_path, False, ["aaaa", "bbbb"], cache=False)
+    os.truncate(wal, os.path.getsize(wal) - 30)
+    e = StorageEngine(f"{d}/store", store=Whole(f"{d}/store"), envelope=NullKeyEnvelope())
+    try:
+        with pytest.raises(KeyCustodyError, match="a copy of a local log"):
+            e.namespace("n")
+    finally:
+        e.close()

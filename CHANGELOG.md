@@ -295,7 +295,12 @@ upgrade.
   rotate and the compaction refuse, change nothing, and name exactly the bytes
   that are damaged. An export leaves out only these bytes and reports them. A
   read replica also refuses. memd still cuts off a write that a power cut or a
-  killed process tore.
+  killed process tore, and a read replica reads up to such a write.
+- **An overwritten first sector of the last write was taken for a torn write.**
+  After a killed session, memd then cut the write off, or all the deletes in a
+  short log of deletes, without an error. In a log of deletes from 0.5.2 or
+  earlier, an overwritten sector undid the deletes in it. A torn write keeps
+  its first bytes. Now memd looks at them, and refuses to open such a log.
 - **A damaged log that starts with the character `{` was not reported.** The
   oldest versions wrote a log as one block that starts with this character.
   The rest of a damaged delete can start with it too. memd then took the full

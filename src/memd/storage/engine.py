@@ -3290,6 +3290,10 @@ class NamespaceStore:
             raw = envelope.decrypt(namespace, raw)
         return json.loads(raw)
 
+    def _log_bytes(self, key: str) -> bytes:
+        """A log, without what a failed append left at its end (_cut_log_back)."""
+        return (self.store.get(key) or b"")[:self._log_cuts.get(key)]
+
     def _read_ops(self, repair: bool = False, data: bytes | None = None) -> list[dict]:
         """The ops log, parsed (see _scan_ops). repair=True - open, before
         this session appends anything - also cuts a damaged tail off,
@@ -3305,24 +3309,13 @@ class NamespaceStore:
         here, whether or not this read repairs (see _frame_fault). `data`:
         the log as the caller already read it."""
         if data is None:
-            # (without what a failed append left: _cut_log_back)
-            data = (self.store.get(self.ops_key) or b"")[:self._log_cuts.get(self.ops_key)]
-        damaged: list[tuple[int, int]] = []
-        spans: list[tuple[int, dict]] = []
-        ops, good_end = self._scan_ops(data, damaged, spans)
-        torn = self._torn_batch(data, spans, damaged, good_end) if repair or self._PREVIEW else None
-        kept = len(spans)
-        if torn is not None:
-            good_end, hole = torn
-            kept = sum(start < good_end for start, _ in spans)
-            if spans[kept:]:
-                self._ops_cut_seq = spans[kept][1]["seq"]
-            ops = ops[:kept]
-            damaged = [d for d in damaged if d[0] < hole]   # (no power cut did that)
-        self._vet_ops(data, damaged + ([(good_end, len(data))] if torn is None else []), spans)
+            data = self._log_bytes(self.ops_key)
+        ops, good_end, kept, torn = self._sound_ops(data, repair or self._PREVIEW)
+        if torn:
+            self._ops_cut_seq = torn[0]["seq"]
         if repair and kept and self._has_log_writer():
-            first, last = _op_batch(spans[kept - 1][1])
-            if last != spans[kept - 1][1]["seq"]:
+            first, last = _op_batch(kept[-1])
+            if last != kept[-1]["seq"]:
                 self._ops_shortened = first, last
         if repair and good_end < len(data):
             self.store.truncate(self.ops_key, good_end)
@@ -3336,18 +3329,39 @@ class NamespaceStore:
             ops = [o for o in ops if int(o.get("seq", 0)) > base]
         return ops
 
-    def _vet_ops(self, data: bytes, unread: list[tuple[int, int]], spans: list[tuple[int, dict]],
-                 growing: bool = False) -> None:
+    def _sound_ops(self, data: bytes, cut: bool, start: int = 0, base: int = 0
+                   ) -> tuple[list[dict], int, list[dict], list[dict]]:
+        """The ops log from byte `start` of `data` on (which begins at byte
+        `base` of the log), vetted -> (ops, where they end, the same as they
+        were logged, those of a torn append). With `cut`, an append that is
+        torn, or that the writer is still at work on, ends the log before it."""
+        damaged: list[tuple[int, int]] = []
+        spans: list[tuple[int, dict]] = []
+        ops, good_end = self._scan_ops(data, damaged, spans, start)
+        torn = self._torn_batch(data, spans, damaged, good_end, base) if cut else None
+        kept = len(spans)
+        if torn is None:
+            damaged.append((good_end, len(data)))
+        else:
+            good_end, hole = torn
+            kept = sum(at < good_end for at, _ in spans)
+            ops = ops[:kept]
+            damaged = [d for d in damaged if d[0] < hole]   # (no power cut did that)
+        self._vet_ops(data, damaged, spans)
+        logged = [op for _at, op in spans]
+        return ops, good_end, logged[:kept], logged[kept:]
+
+    def _vet_ops(self, data: bytes, unread: list[tuple[int, int]], spans: list[tuple[int, dict]]) -> None:
         """Refuse a part of the ops log that did not read (`unread`) if it
-        can hold ops that were acknowledged (see _gap_refusal). `growing`: the
-        writer may be at work on the end of the log (a read replica).
+        can hold ops that were acknowledged (see _gap_refusal).
 
         An older build did not cut off an op that a power cut tore: it went
         on behind it. Such a part has an op of an older build (one without
-        "batch") behind it, and is cut short. If it starts with zeros up to
-        the end of a sector, only these and the end of the op that began in
-        them are there. A refusal protects nothing then. _scan_ops logs and
-        counts such a part, and it is not cut."""
+        "batch") behind it, starts as an op (_starts_a_frame) and is cut
+        short. If it starts with zeros up to the end of a sector, only these
+        and the end of the op that began in them are there. A refusal
+        protects nothing then. _scan_ops logs and counts such a part, and it
+        is not cut."""
         newest_old = -1
         if self._has_log_writer():   # (else no op has a "batch", and no append is torn)
             newest_old = max((s for s, op in spans if "batch" not in op), default=-1)
@@ -3356,13 +3370,12 @@ class NamespaceStore:
                 zeros = _zeros_end(data, a, b)
                 if zeros == b:
                     continue
-                if zeros - a >= 4:   # (fewer can be the start of a length)
-                    # the hole ends with a sector: what is behind that is vetted
+                hole = zeros - a >= 4   # (fewer can be the start of a length)
+                if hole:   # it ends with a sector: what is behind that is vetted
                     a = max(a, zeros // 512 * 512)
-                if _frame_end(data, a) > b and self._op_in(data[a + 4 : b]) is None:
+                if (_frame_end(data, a) > b and (hole or self._starts_a_frame(data, a, b))
+                        and self._op_in(data[a + 4 : b]) is None):
                     continue   # (one that reads as a whole has only a damaged length)
-            elif growing and a < b == len(data) and self._first_torn(data, a, b):
-                continue
             if a < b:
                 raise self._gap_refusal(data, a, b, "ops")
 
@@ -3386,10 +3399,11 @@ class NamespaceStore:
         return op if isinstance(op, dict) and isinstance(op.get("seq"), int) else None
 
     def _torn_batch(self, data: bytes, spans: list[tuple[int, dict]],
-                    damaged: list[tuple[int, int]], good_end: int) -> tuple[int, int] | None:
+                    damaged: list[tuple[int, int]], good_end: int, base: int = 0
+                    ) -> tuple[int, int] | None:
         """If a power cut (or a write cut short) tore the last append to the
         ops log: (where to cut the log, where the torn part starts). None if
-        none did.
+        none did. (`data` begins at byte `base` of the log.)
 
         One append is one fsync, and a delete of many records is one append
         of many ops: a part of them on the disk is a delete that was never
@@ -3413,7 +3427,7 @@ class NamespaceStore:
         def torn_from(op: dict, at: int) -> bool:
             """Can `at` be in the same append as `op`, which is behind it?"""
             b = op.get("batch")
-            return isinstance(b, list) and len(b) == 3 and int(b[2]) <= at
+            return isinstance(b, list) and len(b) == 3 and int(b[2]) <= base + at
 
         def begin(k: int, at: int) -> int:
             """`at`, or the start of the batch of spans[k] if ops of it are
@@ -3429,7 +3443,7 @@ class NamespaceStore:
                 continue
             cut = begin(sum(s < a for s, _ in spans) - 1, a), a
             break
-        return None if cut is None or cut[0] < self._proven.get(self.ops_key, 0) else cut
+        return None if cut is None or base + cut[0] < self._proven.get(self.ops_key, 0) else cut
 
     def _close_off_ops(self, first: int, last: int) -> None:
         """(open) The ops log ends with a part of the append of the ops
@@ -3460,7 +3474,8 @@ class NamespaceStore:
         if end > b or a + 4 > b:
             # (no length starts with a "{": what is left of a one-blob log. And
             # an op that is all there has a damaged length.)
-            return b == len(data) and data[a] != 0x7B and self._op_in(data[a + 4 : b]) is None
+            return (b == len(data) and data[a] != 0x7B and self._starts_a_frame(data, a, b)
+                    and self._op_in(data[a + 4 : b]) is None)
         if not size:   # (the hole took the length)
             return self._hole(data, a, min(b, ((a + 3) // 512 + 1) * 512))
         # A length that leads to another record is right, and an op can be
@@ -3468,8 +3483,25 @@ class NamespaceStore:
         leads = end == b or (data[end : end + 2] == b"\0\0" and any(data[end + 2 : end + 4]))
         return self._hole(data, a, end, 3 if leads else 2)
 
+    def _starts_a_frame(self, log: bytes, at: int, stop: int) -> bool:
+        """Whether log[at:stop], whose length leads past its end, starts as
+        every frame does: with `{"` behind the length, in plaintext or
+        decrypted. A torn write keeps its first bytes. Only those tell nothing
+        that are in a sector that it lost (zeros), or that the cut took - and
+        then what is left is shorter than any frame."""
+        head = log[at + 4 : min(at + 18, stop)]   # (a nonce, and two bytes)
+
+        def lost(i: int) -> bool:
+            sector = i // 512 * 512
+            return not any(log[max(at, sector) : min(stop, sector + 512)])
+        if all(got == want or lost(at + 4 + i) for i, (got, want) in enumerate(zip(head, b'{"'))):
+            return True
+        env, ns = self.envelope, self.namespace
+        return env.enabled and env.has_key(ns) and (
+            len(head) < 14 or lost(at + 4) or lost(at + 17) or env.open_as_objects(ns, [head])[0])
+
     def _scan_ops(self, data: bytes, damaged: list[tuple[int, int]] | None = None,
-                  spans: list[tuple[int, dict]] | None = None) -> tuple[list[dict], int]:
+                  spans: list[tuple[int, dict]] | None = None, start: int = 0) -> tuple[list[dict], int]:
         """Parse an ops log -> (ops, end of the last op that parsed).
 
         A record that does not parse - a torn append, garbage - is skipped by
@@ -3486,7 +3518,8 @@ class NamespaceStore:
             except (ValueError, KeyCustodyError):
                 pass   # what is left of a damaged op can start with a "{" too
         ops: list[dict] = []
-        i = good_end = last = 0
+        i = good_end = start
+        last = 0
         while i < len(data):
             got = self._parse_op(data, i)
             if got is None:
@@ -3751,7 +3784,8 @@ class NamespaceStore:
         """Whether wal[at:], which begins with a part that does not read, can
         be what a power cut or a kill left of writes that nobody acknowledged:
         the number of complete frames in it, else None - it is damage, and may
-        hold acknowledged writes. (`wal` begins at byte `base` of the log.)
+        hold acknowledged writes. (`wal` begins at byte `base` of the log, at
+        the start of a sector.)
 
         The kernel writes the pages of a file in any order, and its size
         before them. So a power cut can leave the frames that waited for
@@ -3779,14 +3813,15 @@ class NamespaceStore:
         if not short:
             if not self._torn_by_hole(wal, at):
                 return None
-        elif wal[at] == 0x7B:
-            return None   # no length: what is left of a one-blob log
-        elif at + 4 < n and self._read_frame(wal[at + 4 :]) is not None:
+        elif wal[at] == 0x7B or not self._starts_a_frame(wal, at, n):
+            return None   # no length: what is left of a one-blob log, or garbage
+        elif (self._read_frame(wal[at + 4 :]) or (b"", []))[1]:   # (some bytes of a nonce read as no record)
             # All of the frame is there, so its length is damaged. A
             # ciphertext proves that. The first lines of a torn batch in
-            # plaintext can read too: there, the length must be one bit off.
+            # plaintext can read too, and so can a frame without the newline
+            # that ends it: there, the length must be one bit off.
             says, is_ = end - at - 4, n - at - 4
-            if not _plaintext(wal[at + 4 :]) or (says ^ is_).bit_count() == 1:
+            if not _plaintext(wal[at + 4 :]) or (wal[-1:] == b"\n" and (says ^ is_).bit_count() == 1):
                 return None
         whole, past = 0, at + 1
         for a, b in frame_heads(wal, at + 1, env, ns, torn=True):
@@ -3867,8 +3902,7 @@ class NamespaceStore:
         the export would come out empty."""
         base = self.manifest.wal_base_seq
         out: list[tuple[int, list[MemoryRecord]]] = []
-        # (without what a failed append left: _cut_log_back)
-        data = (self.store.get(self.wal_key) or b"")[:self._log_cuts.get(self.wal_key)]
+        data = self._log_bytes(self.wal_key)
         for at, end, payload, recs in self._walk_wal(data):
             if payload is None:
                 fault = self._gap_fault(data, at, end, "WAL")
@@ -4125,8 +4159,9 @@ class NamespaceStore:
                    "the end of it is lost, with acknowledged writes. Refusing to cut the rest off as a "
                    f"torn tail. Nothing was truncated or deleted; {recovery}")
         elif fault == "framing":
-            behind = ("no power cut leaves the end of a log like that" if last else
-                      "a frame that reads is behind them")
+            behind = ("a frame that reads is behind them" if not last else
+                      "no power cut leaves the end of a log like that" if self._has_log_writer() else
+                      "no write to this store is ever cut short (but one in a copy of a local log can be)")
             msg = (f"namespace {ns!r}: {size} byte(s) (at byte {at} of {log}) are no {what} frame, and "
                    f"{behind}: the log is damaged. Refusing to cut them off - "
                    "they may stand for acknowledged writes. Nothing was truncated or deleted; "
