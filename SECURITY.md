@@ -553,6 +553,10 @@ it is. In all cases, memd changed nothing.
         The next open logs a warning, because the log is still shorter, and
         builds the local index again from the log.
 
+        If you restored `store/` from a copy that somebody made while memd
+        ran, the size that memd noted can belong to a later log. Then delete
+        `store/_cache` and open again. memd builds it again.
+
         On S3, the log is not one object. memd stores it as part objects
         (`ns/<namespace>/wal.__part-NNN`, plus `wal.__seq`), and byte N
         counts across the parts in order. Find the part that holds byte N.
