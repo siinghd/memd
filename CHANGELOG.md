@@ -776,10 +776,10 @@ upgrade.
   memd reads only the records of that key. With 10,000 records, `remember`
   with a key takes 1.7 ms (0.5.2: 14.8 ms). `close_session` with 5 turns
   takes 20 ms (0.5.2: 32 ms).
-- **`add_events` uses about 15% less CPU than 0.5.2** (100 events: 13.5 ->
-  11.4 ms, hash embedder, 10,000 records). A single `add` uses about 5% more
-  (0.76 -> 0.80 ms), and `remember` without an entity key about 6% more
-  (0.76 -> 0.81 ms). Most of this is the check that the data directory still
+- **`add_events` uses about 8% less CPU than 0.5.2** (100 events: 16.4 ->
+  15.0 ms, hash embedder, 10,000 records). A single `add` uses 3 to 8% more
+  (1.07 -> 1.10 ms), and `remember` without an entity key 6 to 10% more
+  (1.08 -> 1.14 ms). Most of this is the check that the data directory still
   exists. memd does this check two times for each write.
 - **A write or a hard delete no longer reads the full entity tables.** Thus
   they do not become slower when a namespace has more entity keys. With 20,000
