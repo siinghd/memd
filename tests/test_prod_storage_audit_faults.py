@@ -382,3 +382,87 @@ def test_an_entry_for_a_ledger_that_was_put_away_is_counted(tmp_path):
     before = _dropped()
     log.append("a", "add", "late")
     assert _dropped() == before + 1 and not log.waiting()
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_a_prune_whose_sidecar_is_lost_keeps_the_chain(tmp_path, monkeypatch, encrypted):
+    """The segment is gone and the ledger is empty, but the sidecar is the
+    one from before the prune."""
+    monkeypatch.setattr(AuditLog, "KEEP_SEGMENTS", 3)
+    store = LocalObjectStore(str(tmp_path / "s"))
+    env = LocalKeyEnvelope(str(tmp_path / "keys")) if encrypted else None
+    full = []
+
+    def opened():
+        log = AuditLog(store, "ns/n/audit", env, rotate_bytes=1200)
+        return log
+    delete, put = store.delete, store.put_hint
+
+    def put_hint(key, data):
+        if full:
+            raise OSError(28, "no space")
+        return put(key, data)
+    monkeypatch.setattr(store, "delete", lambda key: (delete(key), full.append(key)))
+    monkeypatch.setattr(store, "put_hint", put_hint)
+    log = opened()
+    while not full:
+        log.append("u", "add", "t")
+    assert log.verify()
+    full.clear()
+    n = len(log.read())
+    assert opened().verify()
+    opened().append("u", "add", "t")
+    assert opened().verify()
+    assert len(opened().read()) == n + 1
+
+
+class Parts(LocalObjectStore):
+    """An object store: a log is parts, and a delete of them can stop half way."""
+    open_log = ObjectStore.open_log
+
+    def __init__(self, root, left):
+        super().__init__(root)
+        self.left, self.parts = left, {}
+
+    def append(self, key, data):
+        parts = self.parts.setdefault(key, [])
+        parts.append((parts[-1][0] + 1 if parts else 1, data))
+        self.put(key, b"".join(d for _, d in parts))
+        return self.size(key)
+
+    def log_bound(self, key):
+        parts = self.parts.get(key)
+        return parts[-1][0] + 1 if parts else None
+
+    def delete_log(self, key, upto):
+        old = [p for p in self.parts[key] if p[0] < upto]
+        new = [p for p in self.parts[key] if p[0] >= upto]
+        kept, self.left = self.left(old) if self.left else [], None
+        self.parts[key] = kept + new
+        self.put(key, b"".join(d for _, d in self.parts[key]))
+        if kept:
+            raise OSError(5, "a part was not deleted")
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+@pytest.mark.parametrize("left", ["oldest", "middle", "newest"])
+def test_a_rotation_on_an_object_store_that_stops_half_way_keeps_the_chain(tmp_path, left, encrypted):
+    env = LocalKeyEnvelope(str(tmp_path / "keys")) if encrypted else None
+    store = Parts(str(tmp_path / "s"), {"oldest": lambda p: p[:1], "middle": lambda p: p[1:2],
+                                        "newest": lambda p: p[-1:]}[left])
+
+    def opened():
+        return AuditLog(store, "ns/n/audit", env, rotate_bytes=1200)
+    log, n = opened(), 0
+    while store.left:
+        log.append("u", "add", f"t{n}")
+        n += 1
+    assert store.size("ns/n/audit")   # (the process ends here)
+    for _ in range(3):
+        assert opened().verify()
+        opened().append("u", "add", f"t{n}")
+        n += 1
+        assert _targets(opened()) == [f"t{i}" for i in range(n)]
+        assert opened().verify()
+    # (that delete is done: the next segment begins with no old entry)
+    assert b"t0" not in opened()._decode(store.get("ns/n/audit"))

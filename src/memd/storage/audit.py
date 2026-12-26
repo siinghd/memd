@@ -177,8 +177,11 @@ class AuditLog:
                 return
             self.store.copy(self.key, self._seg_key(self._segments))
             self._segments += 1
-            self._checkpoint(0)
-            if self._segments > self.KEEP_SEGMENTS:
+            # (-1: no open may trust it. A prune is still to come, and this
+            # one would match the emptied ledger with the anchor from before)
+            prunes = self._segments > self.KEEP_SEGMENTS
+            self._checkpoint(-1 if prunes else 0)
+            if prunes:
                 self._prune()
                 self._checkpoint(0)
             # Empty the live ledger - on a leasing store only of what the copy
@@ -284,8 +287,13 @@ class AuditLog:
                 yield data, False
             return
         ns = self._ns()
-        i = 0
-        bad = 0
+        i = bad = line = 0
+
+        def opens(blob: bytes) -> bytes | None:
+            try:
+                return self.envelope.decrypt(ns, blob)
+            except Exception:  # noqa: BLE001 - no entry, whatever it raises
+                return None
         while i < len(data):
             if data[i] == 0x7B:
                 end = data.find(b"\n", i) + 1 or len(data)
@@ -301,11 +309,22 @@ class AuditLog:
                 # A COMPLETE frame that does not decrypt is tampering or junk -
                 # skipping it silently let appended garbage leave verify() True
                 # (the chain has no gap at the end), so count it.
-                if len(chunk) == ln and i + 4 <= len(data):
+                # Its length can be part of the damage: go on at the next
+                # entry that reads, encrypted or plaintext.
+                if line <= i:
+                    line = data.find(b'{"ts":', i + 1)
+                    line = len(data) if line < 0 else line
+                try:
+                    got = find_frame(data, i + 1, self.envelope, ns, opens, stop=line)
+                except Exception:  # noqa: BLE001 - no key: no frame reads
+                    got = None
+                behind = got[0] if got else line
+                if behind < len(data) or (len(chunk) == ln and i + 4 <= len(data)):
                     bad += 1
+                i = behind
             else:
                 yield text, False
-            i += 4 + ln
+                i += 4 + ln
         self._undecryptable_frames = getattr(self, "_undecryptable_frames", 0) + bad
 
     def _is_file(self) -> bool:
@@ -402,7 +421,7 @@ class AuditLog:
                     self._tail_hash = str(st["h"])  # O(1): no ledger read at all
                     self._note_synced(size)
                     return self._tail_hash
-                durable = int(st.get("bytes", 0) or 0)
+                durable = max(0, int(st.get("bytes", 0) or 0))
             except Exception:
                 pass
         # cold path: sidecar absent (first open / upgrade) or stale (crash
@@ -419,7 +438,8 @@ class AuditLog:
             data = data[:torn]
         # (_repair fsyncs up to the cut before anything is written behind it)
         self._note_synced(len(data) if torn is not None or self._sync(data) else durable)
-        self._tail_hash = (last or {}).get("h") or self._last_hash(self._decode(data))
+        live = b"" if last else self._decode(data)
+        self._tail_hash = (last or {}).get("h") or self._last_hash(live)
         if len(data) < durable and isinstance(st.get("h"), str) and st["h"] not in ("", self._tail_hash):
             # Entries that the sidecar speaks of are gone, and no crash does
             # that. The next entry chains to the last of them, so that
@@ -429,10 +449,17 @@ class AuditLog:
             self._tail_hash = st["h"]
             _log.warning("memd: the audit ledger %s has %d byte(s), and its sidecar says that %d were "
                          "written: entries are missing at its end", self.key, len(data), durable)
-        elif self._segments and self._tail_hash == "0" * 64:
-            # sealed just before: the chain goes on from the last segment
-            self._tail_hash = self._last_hash(self._decode(
-                self.store.get(self._seg_key(self._segments - 1)) or b""))
+        elif self._segments and (self._tail_hash == "0" * 64 or not (durable or self._is_file())):
+            # sealed just before: the chain goes on from the last segment.
+            # Also if the delete of the parts that it holds stopped half way:
+            # what it left can be the oldest entries
+            seg = self._decode(self.store.get(self._seg_key(self._segments - 1)) or b"")
+            if self._tail_hash == "0" * 64:
+                self._tail_hash = self._last_hash(seg)
+            elif set(live.splitlines()) <= set(seg.splitlines()):
+                self._tail_hash = self._last_hash(seg)
+                bound_of = getattr(self.store, "log_bound", None)
+                self._sealed = bound_of(self.key) if callable(bound_of) else None
         if data and not self._short and self._cut is None and self._synced in (None, len(data)):
             self._checkpoint(size)  # heal: the next open is O(1)
         return self._tail_hash

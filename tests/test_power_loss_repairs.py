@@ -1025,3 +1025,30 @@ def test_a_log_that_lost_its_end_after_a_clean_close_is_reported(enc, log, tmp_p
     ns = e.namespace("n")
     assert in_index(ns) == len(ns.export_records()[0]) == len(want)
     e.close()
+
+
+@pytest.mark.parametrize("zeros", [4, 5, 7])
+def test_damage_in_a_plaintext_entry_hides_no_encrypted_one(zeros, tmp_path):
+    store, _env, encrypted = ledger(tmp_path, True)
+    plain = AuditLog(store, "ns/n/audit", None)
+    for i in range(20):
+        plain.append("u", "add", f"p{i}")
+    path = store._path("ns/n/audit")
+    with open(path, "rb") as f:
+        at = f.read().index(b"\n", 1200) + 1
+    zero(path, at, at + zeros)
+    for i in range(5):
+        encrypted().append("u", "add", f"e{i}")
+    got = [x["target"] for x in encrypted().read()]
+    assert len(got) == 24 and got[-5:] == [f"e{i}" for i in range(5)]
+    assert not encrypted().verify()
+
+
+def test_a_damaged_length_in_an_encrypted_ledger_costs_one_entry(tmp_path):
+    store, _env, log = ledger(tmp_path, True)
+    for i in range(6):
+        log().append("u", "add", f"t{i}")
+    path = store._path("ns/n/audit")
+    zero(path, *(lambda a: (a, a + 4))(frames(path)[2][0]))
+    assert [x["target"] for x in log().read()] == ["t0", "t1", "t3", "t4", "t5"]
+    assert not log().verify()
