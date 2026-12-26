@@ -42,38 +42,29 @@ def _seed(m, n=3000):
 
 
 def test_reads_are_not_serialized_on_the_writer_lock(tmp_path):
-    """Throughput must rise with readers. This asserts a floor well below the
-    measured 2.5x so it cannot flake on a loaded box - the defect it guards
-    against was throughput going DOWN with concurrency."""
+    """Searches finish while another thread is in the middle of a write.
+
+    A comparison of the throughput at 1 and at 4 threads cannot show this:
+    most of a search on this corpus is Python work under the GIL, so four
+    threads give about 1.1x, near the noise of a shared runner."""
     m = Memory(str(tmp_path / "d"))
+    done = []
+
+    def reader(tid):
+        for k in range(3):   # (texts of their own: never a cached answer)
+            res = m.search(f"{TOPICS[k]} session discussed follow ups number {tid * 10 + k}",
+                           user_id="u", budget_tokens=2000, packing="flat")
+            assert res.items
+        done.append(tid)
+
     try:
-        _seed(m, 3000)
-
-        def run(threads, per_thread=12):
-            barrier = threading.Barrier(threads)
-
-            def worker(tid):
-                barrier.wait()
-                for k in range(per_thread):
-                    # the retrieval path (2K flat): this guards the writer
-                    # lock. The default session pack is Python work under
-                    # the GIL, so its throughput scales with processes, not
-                    # threads - not what this test is about
-                    m.search(f"{TOPICS[k % 6]} session discussed follow ups number "
-                             f"{(tid * 997 + k * 13) % 3000}", user_id="u",
-                             budget_tokens=2000, packing="flat")
-
-            ts = [threading.Thread(target=worker, args=(i,)) for i in range(threads)]
-            t0 = time.monotonic()
+        _seed(m, 500)
+        m.flush()
+        ts = [threading.Thread(target=reader, args=(i,), daemon=True) for i in range(4)]
+        with m.ns._lock, m.ns.index._lock:
             [t.start() for t in ts]
-            [t.join() for t in ts]
-            return (threads * per_thread) / (time.monotonic() - t0)
-
-        one = run(1)
-        four = run(4)
-        assert four > one * 1.15, (
-            f"concurrent reads did not scale: {one:.1f} q/s at 1 thread, "
-            f"{four:.1f} q/s at 4 - reads are serialized")
+            [t.join(20) for t in ts]
+            assert sorted(done) == [0, 1, 2, 3], "a search waits for the writer lock"
     finally:
         m.close()
 

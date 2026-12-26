@@ -156,7 +156,7 @@ def test_a_scheduled_fact_appears_when_its_time_comes(tmp_path):
 # ------------------------------------------------------------ after close()
 
 def _locks(root) -> list[str]:
-    return [k for k in _OWNER_FDS if str(root) in k]
+    return [p for p in _OWNER_FDS.values() if str(root) in p]
 
 
 def _other_process(root) -> str:

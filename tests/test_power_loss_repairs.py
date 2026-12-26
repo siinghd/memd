@@ -88,6 +88,11 @@ def written(tmp_path, enc: bool, texts=("aaaa", "bbbb", "cccc")):
     return root, e, ns
 
 
+def in_order(ns):
+    """The records by content: ids of one millisecond have no fixed order."""
+    return sorted(ns.export_records()[0], key=lambda r: r.content)
+
+
 # ------------------------------------------------------------------ the WAL
 
 @BOTH
@@ -1085,7 +1090,7 @@ def frames_behind(data: bytes, at: int):
 @pytest.mark.parametrize("log", ["wal", "ops"])
 def test_a_log_that_lost_its_end_after_a_clean_close_is_reported(enc, log, tmp_path, caplog):
     root, e, ns = written(tmp_path, enc)
-    recs = ns.export_records()[0]
+    recs = in_order(ns)
     for r in recs[:2]:
         delete(ns, [r])
     e.close()
@@ -1108,7 +1113,7 @@ def test_a_log_that_lost_its_end_after_a_clean_close_is_reported(enc, log, tmp_p
 @pytest.mark.parametrize("log,lands", [("ops", False), ("ops", True), ("wal", True)])
 def test_a_fold_that_cannot_delete_a_log_reports_no_loss(fold, log, lands, tmp_path, caplog, monkeypatch):
     root, e, ns = written(tmp_path, False)
-    delete(ns, ns.export_records()[0][:1])
+    delete(ns, in_order(ns)[:1])
     real = ns.store.delete
 
     def refuse(key):

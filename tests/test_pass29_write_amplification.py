@@ -129,15 +129,18 @@ def test_recall_survives_the_byte_reductions(tmp_path):
         m.close()
 
 
-@pytest.mark.parametrize("size,ceiling", [(800, 7.0), (4000, 4.0)])
+@pytest.mark.parametrize("size,ceiling", [(800, 5.1), (4000, 2.9)])
 def test_write_amplification_meets_the_amended_bar(tmp_path, size, ceiling):
     """Guards the byte reductions, not the SLO itself.
 
     The SLO's bar is stated at >=10K records, where this engine reads 5.02x at 800B
     and 2.80x at 4KB. This test runs a 3K corpus (fixed costs have not
     amortized yet, so the ratio reads higher) and asserts ceilings calibrated
-    there: 6.05x/3.39x measured now against 7.95x/4.60x before pass 21, so the
-    thresholds discriminate rather than merely pass.
+    there, about 10% over the measured 4.62x/2.62x (the byte reductions of
+    pass 21 were 1.9x/1.2x, so the thresholds discriminate).
+
+    The size is taken after a checkpoint: SQLite's -wal file is temporary, and
+    its size (1.3x to 3x at 800B) depends only on when the last one ran.
     """
     n = 3000
     m = Memory(str(tmp_path / f"d{size}"), encrypt=False,
@@ -155,6 +158,7 @@ def test_write_amplification_meets_the_amended_bar(tmp_path, size, ceiling):
                 break
             m.reembed()
             m.flush()
+        assert m.ns.index._con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
         total = sum(os.path.getsize(os.path.join(dp, f))
                     for dp, _d, fs in os.walk(str(tmp_path / f"d{size}")) for f in fs)
         ratio = total / raw
