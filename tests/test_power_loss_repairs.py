@@ -10,6 +10,7 @@ import glob
 import os
 import shutil
 import sqlite3
+import sys
 
 import pytest
 
@@ -135,7 +136,7 @@ def test_a_hole_before_a_frame_of_an_older_build_is_damage(enc, tmp_path, monkey
 # ------------------------------------------------------------------ the ops log
 
 @BOTH
-@pytest.mark.parametrize("how", ["short", "hole"])
+@pytest.mark.parametrize("how", ["short", "hole", "behind"])
 def test_a_torn_delete_of_many_records_is_not_half_applied(enc, how, tmp_path):
     root, e, ns = written(tmp_path, enc, texts=())
     recs = [rec(f"r{i:03d}") for i in range(20)]
@@ -146,10 +147,86 @@ def test_a_torn_delete_of_many_records_is_not_half_applied(enc, how, tmp_path):
     fr = frames(ops)
     assert len(fr) == 15
     if how == "short":
-        os.truncate(ops, fr[9][1])   # ends exactly behind the tenth op
+        os.truncate(ops, fr[9][1] + 30)   # ends inside the eleventh op
+    elif how == "behind":
+        os.truncate(ops, fr[9][1] + 2)   # ends inside its length
     else:
         zero(ops, 512, 1024)
     assert len(served(d, enc)) == 20
+
+
+@BOTH
+@pytest.mark.parametrize("hard", [False, True], ids=["soft", "hard"])
+@pytest.mark.parametrize("cache", [False, True], ids=["no-cache", "cache"])
+@pytest.mark.parametrize("clean", [False, True], ids=["killed", "closed"])
+def test_the_recovery_from_a_damaged_last_op_costs_only_that_op(enc, hard, cache, clean, tmp_path, caplog):
+    """SECURITY.md: remove exactly the frame that the message names. What is
+    left of the batch looks like one that a cut between two ops ended, and
+    its deletes were acknowledged: they stay, also after later cuts."""
+    root, e, ns = written(tmp_path, enc, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(12)]
+    ns.append(recs)
+    if hard:   # (as the facade logs them, the purge not due)
+        ns.append_ops([op for r in recs[:6] for op in (
+            {"op": "tombstone", "id": r.id, "at": now_ms()},
+            {"op": "hard_delete", "id": r.id, "deadline": now_ms() + 10**9})])
+    else:
+        delete(ns, recs[:6])
+    if clean:
+        e.close()
+        d = root
+        if not cache:
+            shutil.rmtree(f"{d}/store/_cache")
+    else:
+        d = cut(e, root, tmp_path, cache=cache)
+    ops = f"{d}/store/ns/n/ops"
+    a, b = frames(ops)[-1]
+    flip(ops, (a + 4 + b) // 2)
+    refused(d, enc, ops)
+    with open(ops, "rb") as f:
+        data = f.read()
+    with open(ops, "wb") as f:
+        f.write(data[:a] + data[b:])
+    want = [f"r{i:03d}" for i in range(6 if hard else 5, 12)]
+    e = opened(d, enc)
+    ns = e.namespace("n")
+    assert "is not complete" in caplog.text
+    assert sorted(r.content for r in ns.export_records()[0]) == want
+    again = str(tmp_path / "again")
+    os.mkdir(again)
+    d = cut(e, d, tmp_path / "again", cache=cache)   # killed: no clean close speaks for the log
+    caplog.clear()
+    assert served(d, enc) == want
+    assert "is not complete" not in caplog.text   # (said once)
+    e = opened(d, enc)
+    ns = e.namespace("n")
+    start = os.path.getsize(f"{d}/store/ns/n/ops")
+    delete(ns, recs[8:11])
+    os.mkdir(tmp_path / "torn")
+    d = cut(e, d, tmp_path / "torn", cache=cache)
+    os.truncate(f"{d}/store/ns/n/ops", start + 40)   # a torn delete behind it goes alone
+    assert served(d, enc) == want
+    assert served(d, enc) == want
+
+
+def test_a_power_cut_while_a_shortened_batch_is_closed_off_costs_nothing(tmp_path, monkeypatch):
+    root, e, ns = written(tmp_path, False, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(12)]
+    ns.append(recs)
+    delete(ns, recs[:6])
+    d = cut(e, root, tmp_path)
+    ops = f"{d}/store/ns/n/ops"
+    os.truncate(ops, frames(ops)[4][1])
+    size, seen = os.path.getsize(ops), []
+    real = objectstore.os.replace
+
+    def replace(src, dst):
+        if dst.endswith("/ops"):
+            seen.append(os.path.getsize(ops))
+        return real(src, dst)
+    monkeypatch.setattr(objectstore.os, "replace", replace)
+    assert len(served(d, False)) == 7
+    assert seen == [size]   # (replaced as a whole: no torn append behind the batch)
 
 
 # ------------------------------------------------------------------ the index
@@ -855,7 +932,7 @@ def test_an_index_that_applied_a_part_of_a_batch_is_rebuilt(enc, tmp_path):
     e.close()   # (the older build: all that is there is applied)
     path = f"{root}/store/ns/n/ops"
     with open(path, "rb") as f:
-        kept = f.read()[:frames(path)[2][1]]
+        kept = f.read()[:frames(path)[2][1] + 30]
     with open(path, "wb") as f:
         f.write(kept)
     con = sqlite3.connect(glob.glob(root + "/store/_cache/*.sqlite")[0])
@@ -1025,6 +1102,40 @@ def test_a_log_that_lost_its_end_after_a_clean_close_is_reported(enc, log, tmp_p
     ns = e.namespace("n")
     assert in_index(ns) == len(ns.export_records()[0]) == len(want)
     e.close()
+
+
+@pytest.mark.parametrize("fold", ["rotate", "compact"])
+@pytest.mark.parametrize("log,lands", [("ops", False), ("ops", True), ("wal", True)])
+def test_a_fold_that_cannot_delete_a_log_reports_no_loss(fold, log, lands, tmp_path, caplog, monkeypatch):
+    root, e, ns = written(tmp_path, False)
+    delete(ns, ns.export_records()[0][:1])
+    real = ns.store.delete
+
+    def refuse(key):
+        if key == f"ns/n/{log}":
+            if lands:
+                real(key)
+            raise OSError(5, "I/O error")
+        return real(key)
+    monkeypatch.setattr(ns.store, "delete", refuse)
+    with pytest.raises(OSError):
+        getattr(ns, fold)()
+    monkeypatch.undo()
+    e.close()
+    assert served(root, False) == ["bbbb", "cccc"]
+    assert "acknowledged writes are missing" not in caplog.text
+
+
+@BOTH
+def test_a_warm_open_does_not_walk_a_wal_that_the_last_close_saw_durable(enc, tmp_path, monkeypatch):
+    root, e, ns = written(tmp_path, enc)
+    e.close()
+    looked = []
+    real = engine_mod.NamespaceStore._hole
+    monkeypatch.setattr(engine_mod.NamespaceStore, "_hole", lambda self, *a, **k: looked.append(
+        sys._getframe(1).f_code.co_name) or real(self, *a, **k))
+    assert len(served(root, enc)) == 3
+    assert "_never_durable" not in looked
 
 
 @pytest.mark.parametrize("zeros", [4, 5, 7])

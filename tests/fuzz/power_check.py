@@ -9,6 +9,7 @@ import sqlite3
 
 from memd.engine.memory import Memory
 from memd.index.sqlite_index import IndexFilter
+from memd.storage.engine import _op_batch
 
 
 class Expect:
@@ -68,9 +69,10 @@ class Expect:
             self.side_dead.update(self.side)
             self.side, self.side_gone, self.side_known = {}, True, True
 
-    def problems(self, got: dict[str, tuple[str, str | None]], what: str) -> list[str]:
+    def problems(self, got: dict[str, tuple[str, str | None]], what: str, short: bool = False) -> list[str]:
         """What is wrong with `got`, the {id: (content, superseded_by)} that
-        `what` serves."""
+        `what` serves. `short`: a cut between two ops ended the ops log, so
+        an unacknowledged delete can be there in part."""
         out = []
         for rid, text in self.live.items():
             if rid not in got:
@@ -93,7 +95,7 @@ class Expect:
             texts -= mine
             if f["op"] in ("delete", "hard"):
                 left = [i for i in f["ids"] if i in got]
-                if left and len(left) != len(f["ids"]):
+                if left and len(left) != len(f["ids"]) and not short:
                     out.append(f"{what}: HALF-APPLIED {f['op']}: {len(left)} of {len(f['ids'])} not deleted")
         if texts and not any(f["op"] == "close_session" for f in self.flight):
             out.append(f"{what}: UNKNOWN records {[t[:24] for t in sorted(texts)][:3]}")
@@ -106,6 +108,16 @@ def _exported(m: Memory, ns: str | None = None) -> dict[str, tuple[str, str | No
         d = json.loads(line)
         out[d["id"]] = (d["content"], (d.get("time") or {}).get("superseded_by"))
     return out
+
+
+def _short_append(m: Memory) -> bool:
+    """Whether the ops log holds an append whose last ops are missing. (The
+    open leaves one only if the log ended exactly between two of its ops.)"""
+    spans: list = []
+    m.ns._scan_ops(m.ns.store.get(m.ns.ops_key) or b"", None, spans)
+    ends = [(_op_batch(op), op["seq"]) for _at, op in spans]
+    return any(batch[1] != seq and (i + 1 == len(ends) or ends[i + 1][0] != batch)
+               for i, (batch, seq) in enumerate(ends))
 
 
 def _indexed(m: Memory) -> dict[str, tuple[str, str | None]]:
@@ -190,7 +202,7 @@ def check(root: str, marks: list[str], P: dict, cold: bool) -> list[str]:
         side_there = os.path.exists(os.path.join(root, "store", "ns", "side", "manifest.json"))
         m = opened()
         exp, bad = _agree(m, "after the cut")
-        out += bad + want.problems(exp, "after the cut")
+        out += bad + want.problems(exp, "after the cut", _short_append(m))
         if not m.audit.verify():
             out.append("AUDIT CHAIN broken after the cut")
         elif P["audit"] == 1 and not P.get("audit_rotate"):   # (each entry is flushed; none is pruned)

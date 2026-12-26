@@ -561,6 +561,10 @@ it is. In all cases, memd changed nothing.
         Do not upload an edited single `wal` object again: memd does not
         read one.
 
+        If the frame held the last op of a delete of many records, the other
+        ops of that delete stay. The next open logs one warning that this
+        delete is not complete, and marks the place in the log.
+
         After you recover, do again each delete that memd acknowledged at
         about the time of the damage.
 
@@ -688,13 +692,22 @@ with the number of bytes that it removes. It counts the event
 the warning also gives the number of complete frames behind the zeros.
 If that number is not 0, look for damage of the disk.
 
+A delete of many records is one write of many ops. If a power cut tears that
+write inside an op, memd removes all of it. A file can also end exactly between
+two of its ops. Then nothing shows if a power cut did that, or if an operator
+removed a damaged op after an acknowledgment (refer to "Recovering from an
+unreadable log frame"). memd keeps the ops that are there, thus the delete can
+be there in part. memd logs a warning and counts the event
+(`memd_ops_log_short_appends_total`). Do that delete again.
+
 *What the tests prove.* `tests/test_power_loss.py` records each file system
 call of a workload, with and without encryption. This includes the calls of
 SQLite and, if you installed it, of tantivy. The test builds the disk states
 that a power cut permits at many moments of the workload. memd must open on
 each state and serve each acknowledged write, and search must find it. No
-acknowledged delete or supersede can come back, and no unacknowledged delete
-of many records can be there in part. The audit chain must verify, and new
+acknowledged delete or supersede can come back. No unacknowledged delete
+of many records can be there in part, unless the file ends exactly between two
+of its ops. The audit chain must verify, and new
 writes must survive a second open. The test also removes single fsyncs from
 memd and makes sure that it finds the loss.
 
