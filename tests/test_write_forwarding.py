@@ -27,6 +27,7 @@ import sys
 import time
 import uuid
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -420,12 +421,25 @@ def _uvicorn_workers(tmp_path, forwarding: str) -> tuple:
             with httpx.Client(base_url=base, headers=hdr, timeout=60) as c:
                 r = c.post("/v1/ns/acme/search", json={"query": f"tag{i}x", "user_id": "u1"})
                 found += r.status_code == 200 and any(f"tag{i}x" in it["content"] for it in r.json()["items"])
-        forwarded = 0.0
-        for _ in range(30):     # each worker's own counters, whichever answers
+
+        def calls_forwarded(i: int) -> float:
+            """One more write, then the count of whichever worker answers."""
             with httpx.Client(base_url=base, headers=hdr, timeout=60) as c:
-                for ln in c.get("/metrics").text.splitlines():
-                    if ln.startswith("memd_forward_calls_total{") and 'outcome="ok"' in ln:
-                        forwarded = max(forwarded, float(ln.rsplit(" ", 1)[1]))
+                c.post("/v1/ns/acme/memories",
+                       json={"content": f"later record {i}", "user_id": "u1"}).raise_for_status()
+            with httpx.Client(base_url=base, headers=hdr, timeout=60) as c:
+                return max((float(ln.rsplit(" ", 1)[1]) for ln in c.get("/metrics").text.splitlines()
+                            if ln.startswith("memd_forward_calls_total{") and 'outcome="ok"' in ln),
+                           default=0.0)
+
+        # The kernel chooses the worker for a connection. With one request at
+        # a time, one worker can get them all: send many at the same time.
+        forwarded, deadline = 0.0, time.monotonic() + (30 if forwarding != "off" else 0)
+        with ThreadPoolExecutor(12) as pool:
+            while not forwarded and time.monotonic() < deadline:
+                forwarded = max(pool.map(calls_forwarded, range(16)))
+                if not forwarded:
+                    time.sleep(3)   # (below the rate limit of a key)
         return codes, found, forwarded, (tmp_path / f"uvicorn-{forwarding}.err").read_text()
     finally:
         p.terminate()
