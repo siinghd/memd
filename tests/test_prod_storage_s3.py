@@ -289,3 +289,96 @@ def test_a_forked_child_does_not_touch_the_parents_lease(bucket, tmp_path):
     e.namespace("n1").append([rec("two")])
     assert len(e.namespace("n1").export_records()[0]) == 2
     e.close()
+
+
+# ------------------------------------------------------------- the audit ledger
+
+
+@pytest.fixture
+def ledgers():
+    import uuid
+    s = S3ObjectStore(os.environ.get("MEMD_TEST_S3_BUCKET", "memd-engine"), prefix=f"audit-{uuid.uuid4().hex[:10]}",
+                      endpoint_url=ENDPOINT, access_key=KEY, secret_key=SECRET, region="us-east-1")
+    try:
+        s._client.create_bucket(Bucket=s.bucket)
+    except Exception:   # it is there
+        pass
+    yield s
+    s.remove_prefix("ns/")
+
+
+def _audit(store):
+    from memd.storage.audit import BufferedAuditLog
+    log = BufferedAuditLog(store, "ns/n/audit", None, flush_every=1)
+    log.rotate_bytes = 1500
+    return log
+
+
+@needs_s3
+@pytest.mark.parametrize("sidecar", ["not written", "lost"])
+def test_a_sealed_audit_segment_without_a_sidecar_is_found_on_s3(ledgers, sidecar):
+    class Killed(BaseException):
+        pass
+    log = _audit(ledgers)
+    real, n = log._checkpoint, 0
+
+    def checkpoint(size=None):
+        if sidecar == "not written" and size == 0 and log._segments == 2:
+            raise Killed
+        real(size)
+    log._checkpoint = checkpoint
+    try:
+        while log._segments < 2:
+            n += 1
+            log.append("a", "add", f"t{n}")
+    except Killed:
+        pass
+    if sidecar == "lost":
+        ledgers.delete("ns/n/audit.state")
+    log = _audit(ledgers)
+    for _ in range(12):
+        n += 1
+        log.append("a", "add", f"t{n}")
+    assert [e["target"] for e in log.read()] == [f"t{i}" for i in range(1, n + 1)]
+    assert log.verify()
+
+
+@needs_s3
+@pytest.mark.parametrize("times", [1, 3])
+@pytest.mark.parametrize("fault", ["first parts", "base object", "hint"])
+def test_a_rotation_whose_delete_fails_half_way_loses_nothing_on_s3(ledgers, fault, times, monkeypatch):
+    left = [times]
+
+    def fail(when, then):
+        if when and left[0]:
+            left[0] -= 1
+            then()
+            raise ConnectionError("503")
+    batch, delete, put = ledgers._delete_batch, ledgers._raw_delete, ledgers._raw_put
+
+    def delete_batch(objects):
+        live = [o for o in objects if "/audit.__part-" in o["Key"]]
+        fail(fault == "first parts" and len(live) > 1, lambda: batch(live[:len(live) // 2]))
+        return batch(objects)
+
+    def raw_delete(key):
+        fail(fault == "base object" and key.endswith("/audit"), lambda: None)
+        return delete(key)
+
+    def raw_put(key, data, *a, **kw):
+        fail(fault == "hint" and key.endswith("/audit.__seq") and log._segments > 0, lambda: None)
+        return put(key, data, *a, **kw)
+    monkeypatch.setattr(ledgers, "_delete_batch", delete_batch)
+    monkeypatch.setattr(ledgers, "_raw_delete", raw_delete)
+    monkeypatch.setattr(ledgers, "_raw_put", raw_put)
+    log = _audit(ledgers)
+    want = [f"t{i}" for i in range(40)]
+    for i, t in enumerate(want):
+        log.append("a", "add", t)
+        if log._sealed is not None:   # (a crash here)
+            assert [e["target"] for e in _audit(ledgers).read()] == want[:i + 1]
+    assert left == [0] or fault == "hint"
+    assert [e["target"] for e in log.read()] == want and log.verify()
+    log = _audit(ledgers)
+    log.append("a", "add", "after")
+    assert [e["target"] for e in log.read()] == [*want, "after"] and log.verify()

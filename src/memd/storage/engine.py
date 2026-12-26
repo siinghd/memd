@@ -391,6 +391,11 @@ def _frame_start(end: int, payload: bytes) -> int:
     return end - len(payload) - 4
 
 
+def _zeros_end(data: bytes, start: int, stop: int) -> int:
+    """Where the run of zero bytes at `start` ends."""
+    return stop - len(data[start:stop].lstrip(b"\0"))
+
+
 def _frame_start_end(data: bytes, start: int) -> int:
     """Where the frame at `start` ends."""
     return start + 4 + int.from_bytes(data[start : start + 4], "big")
@@ -615,6 +620,12 @@ def _legacy_events(frames: list[tuple[int | None, list[MemoryRecord]]], ops: lis
             out.append((s, held[pos]))
         out.append((s, ev))
     return out, "guarded", top
+
+
+def _op_batch(op: dict) -> tuple[int, int]:
+    """The first and the last seq of the append that wrote a logged op."""
+    b = op.get("batch")
+    return (int(b[0]), int(b[1])) if isinstance(b, list) and len(b) >= 2 else (op["seq"], op["seq"])
 
 
 def _op_target(op: dict) -> str | None:
@@ -1870,6 +1881,12 @@ class NamespaceStore:
         # before anything is read, repaired or rewritten: the key in hand
         # must be the one the data was written with
         self._verify_key()
+        # up to where the last clean close saw each log fsynced: a hole before
+        # that is damage, whatever is behind it
+        self._proven = self._proven_durable(prior_lineage)
+        shorter = self._lost_their_end()
+        self._ops_cut_seq: int | None = None
+        self._ops_shortened: tuple[int, int] | None = None
         # repaired before this session can append an op behind a torn record
         ops = self._read_ops(repair=True, data=self._open_blobs.get(self.ops_key))
         if self.manifest.format < STORE_FORMAT:
@@ -1884,14 +1901,16 @@ class NamespaceStore:
             self._reset_index()
         elif not self.index.created and (why := self._stale_cache(prior_lineage)):
             self._discard_index(why)
+        elif self._ops_cut_seq is not None and self._applied_seq() >= self._ops_cut_seq:
+            # (an older build applied the part of a delete that a power cut left)
+            self._discard_index("it holds ops of an interrupted delete")
+        elif shorter and not self.index.created:
+            self._discard_index("a log lost bytes that it holds")
         # Index-applied watermark: the index records the highest manifest.seq it
         # has folded in. Replay covers segments + wal frames + ops with
         # seq > applied - so a fresh/restored cache rebuilds everything, while
         # a surviving cache only catches up on the tail. All idempotent.
-        try:
-            applied = int(self.index.get_meta("applied_seq") or 0)
-        except ValueError:
-            applied = 0
+        applied = self._applied_seq()
         if applied == 0 and self.manifest.snapshot_name:
             # Fresh local cache (node restore, wiped volume, first open on this
             # machine) and a folded image exists: install it - if it covers
@@ -1956,12 +1975,13 @@ class NamespaceStore:
                       self.namespace, wal_size - good_end)
         if events:
             self._sync_logs()
+        if ops and self._ops_shortened is not None:
+            self._close_off_ops(*self._ops_shortened)
         self.manifest.ops_size = self.store.size(self.ops_key)
         if not ops and self.manifest.ops_size:
             # (every byte of it was vetted by _read_ops above: the ops that
             # parsed, and each complete frame it skipped or cut)
             self._drop_log(self.ops_key, self._log_bounds()[1])  # the same cleanup, ops side
-            self.manifest.ops_size = 0
         # Seed the frame counter from what is actually in the WAL. Starting it
         # at zero on every open meant the frame bound did not survive a
         # RESTART: six cycles of 400 writes left 2,400 WAL parts in the bucket
@@ -1989,12 +2009,67 @@ class NamespaceStore:
         # to date in it (a crash before the pending stamp above discards the
         # cache next time)
         self.index.set_meta("lineage", self.manifest.lineage)
+        self.index.set_meta("segments_lineage", self.manifest.lineage)   # (see _older_build_wrote)
         self._scrub_caches()
         self._collect_garbage()
         if self._migrated_t0 is not None:
             _log.info("namespace %s: migration done, local index rebuilt (%d records) in "
                       "%d ms", self.namespace, len(versions),
                       int((time.monotonic() - self._migrated_t0) * 1000))
+
+    def _applied_seq(self) -> int:
+        try:
+            return int(self.index.get_meta("applied_seq") or 0)
+        except ValueError:
+            return 0
+
+    def _proven_durable(self, lineage: str) -> dict[str, int]:
+        """The sizes of the logs at the clean close of the tenure `lineage`,
+        by key: the index of this node has them (see _note_durable). Nothing
+        if another tenure, or an older build, wrote the namespace since."""
+        try:
+            said = json.loads(self.index.get_meta("logs_durable") or "{}")
+            if lineage and said["lineage"] == lineage and said["base"] == self.manifest.wal_base_seq:
+                return {self.wal_key: int(said["wal"]), self.ops_key: int(said["ops"])}
+        except (ValueError, KeyError, TypeError):
+            pass
+        return {}
+
+    def _lost_their_end(self) -> bool:
+        """(open, before a log is repaired) Whether a log is shorter than the
+        last clean close saw it fsynced (_proven). No power cut does that:
+        acknowledged writes are gone from its end. If a part of a frame is
+        left there, it is no torn write, and this refuses to cut it off. If
+        whole frames are gone, nothing is left to keep, and the index is
+        rebuilt so that it serves what the log holds."""
+        lost = False
+        for key, what in ((self.wal_key, "WAL"), (self.ops_key, "ops")):
+            was = self._proven.get(key, 0)
+            if not was or (size := self.store.size(key)) >= was:
+                continue
+            data = self.store.get(key) or b""
+            if what == "ops":   # (_read_ops vets what is before its last op)
+                good = self._scan_ops(data)[1]
+                self._refuse_unreadable(data, good, what)
+            else:
+                good = max((end for end, _ in _frames_with_offsets(data)), default=0)
+                self._refuse_unreadable(data, 0, what)
+            if good < len(data):
+                raise self._frame_refusal(what, "short", at=good)
+            lost = True
+            METRICS.inc("memd_log_lost_bytes_total", help="opens that found a log shorter than its last "
+                        "clean close left it", ns=self.namespace)
+            _log.warning("namespace %s: %s has %d byte(s), and it had %d at the last clean close: "
+                         "acknowledged writes are missing at its end. Restore it from a backup if you "
+                         "have one", self.namespace, key, size, was)
+        return lost
+
+    def _note_durable(self) -> None:
+        """(close: the log is sealed) Note how much of the logs is fsynced."""
+        if self._has_log_writer() and not self._wal_suspect:
+            m = self.manifest
+            self.index.set_meta("logs_durable", json.dumps(
+                {"lineage": m.lineage, "base": m.wal_base_seq, "wal": m.wal_size, "ops": m.ops_size}))
 
     def _index_lacks(self) -> set[str]:
         """The segments this index was built without: missing or damaged at
@@ -2078,10 +2153,27 @@ class NamespaceStore:
     def _drop_log(self, key: str, bound: int | None) -> None:
         self._refuse_if_read_only("deleting a log")
         dl = getattr(self.store, "delete_log", None)
-        if callable(dl):
-            dl(key, bound)
+        try:
+            if callable(dl):
+                dl(key, bound)
+            else:
+                self.store.delete(key)
+        except Exception:
+            # (it can raise after the file is gone)
+            with contextlib.suppress(Exception):
+                if not self.store.size(key):
+                    self._log_is_empty(key)
+            raise
+        self._log_is_empty(key)
+
+    def _log_is_empty(self, key: str) -> None:
+        """The manifest must not name the old size: a clean close notes it
+        (_note_durable), and the next open then misses acknowledged writes
+        that a fold put into a segment."""
+        if key == self.wal_key:
+            self.manifest.wal_size = 0
         else:
-            self.store.delete(key)
+            self.manifest.ops_size = 0
 
     def _verify_key(self) -> None:
         """Key custody, settled before this open reads, repairs or rewrites
@@ -3135,13 +3227,19 @@ class NamespaceStore:
         spans: list[tuple[int, dict]] = []
         ops, good_end = self._scan_ops(data, damaged, spans)
         torn = self._torn_batch(data, spans, damaged, good_end) if repair else None
+        kept = len(spans)
         if torn is not None:
-            ops = [op for start, op in spans if start < torn]
-            damaged = [d for d in damaged if d[0] < torn]
-            good_end = torn
-        for a, b in damaged + ([(good_end, len(data))] if torn is None else []):
-            if a < b:
-                self._refuse_unreadable(data, a, "ops", stop=b)
+            good_end, hole = torn
+            kept = sum(start < good_end for start, _ in spans)
+            if spans[kept:]:
+                self._ops_cut_seq = spans[kept][1]["seq"]
+            ops = ops[:kept]
+            damaged = [d for d in damaged if d[0] < hole]   # (no power cut did that)
+        self._vet_ops(data, damaged + ([(good_end, len(data))] if torn is None else []), spans)
+        if repair and kept and self._has_log_writer():
+            first, last = _op_batch(spans[kept - 1][1])
+            if last != spans[kept - 1][1]["seq"]:
+                self._ops_shortened = first, last
         if repair and good_end < len(data):
             self.store.truncate(self.ops_key, good_end)
             METRICS.inc("memd_ops_log_repairs_total",
@@ -3153,6 +3251,30 @@ class NamespaceStore:
             base = self.manifest.wal_base_seq
             ops = [o for o in ops if int(o.get("seq", 0)) > base]
         return ops
+
+    def _vet_ops(self, data: bytes, unread: list[tuple[int, int]], spans: list[tuple[int, dict]]) -> None:
+        """Refuse a part of the ops log that did not read (`unread`) if it
+        can hold ops that were acknowledged (see _refuse_unreadable).
+
+        Not a part that starts with zeros up to the end of a sector, with an
+        op of an older build behind it (one without "batch"). A power cut
+        tore a delete of many records, and that build kept the zeros, went
+        on behind them and served the rest. Only the zeros and the end of
+        the op that began in them are there, so a refusal protects nothing.
+        _scan_ops logs and counts such a part, and it is not cut."""
+        newest_old = -1
+        if self._has_log_writer():   # (else no op has a "batch", and no append is torn)
+            newest_old = max((s for s, op in spans if "batch" not in op), default=-1)
+        for a, b in unread:
+            if a < b <= newest_old:
+                zeros = _zeros_end(data, a, b)
+                if zeros == b:
+                    continue
+                if zeros - a >= 4:   # (fewer can be the start of a length)
+                    # the hole ends with a sector: what is behind that is vetted
+                    a = max(a, zeros // 512 * 512)
+            if a < b:
+                self._refuse_unreadable(data, a, "ops", stop=b)
 
     def _parse_op(self, data: bytes, i: int) -> tuple[dict, int] | None:
         """The op framed at offset i -> (op, end offset), or None."""
@@ -3174,45 +3296,85 @@ class NamespaceStore:
         return op if isinstance(op, dict) and isinstance(op.get("seq"), int) else None
 
     def _torn_batch(self, data: bytes, spans: list[tuple[int, dict]],
-                    damaged: list[tuple[int, int]], good_end: int) -> int | None:
-        """Where the last append to the ops log starts, if a power cut (or a
-        write cut short) tore it; None if none did.
+                    damaged: list[tuple[int, int]], good_end: int) -> tuple[int, int] | None:
+        """If a power cut (or a write cut short) tore the last append to the
+        ops log: (where to cut the log, where the torn part starts). None if
+        none did.
 
         One append is one fsync, and a delete of many records is one append
         of many ops: a part of them on the disk is a delete that was never
         acknowledged, half applied. Each op of such a batch names its first
-        and last seq ("batch"), so an incomplete one goes as a whole. A
-        damaged record behind which a LATER append reads was durable: that
-        is damage, for _refuse_unreadable."""
+        and last seq and the offset where it starts ("batch"), so an
+        incomplete one goes as a whole.
+
+        But only if something is torn. A batch without its last ops at the
+        end of a log that reads to its last byte can also be one of which an
+        operator removed the damaged last op, as SECURITY.md says, and its
+        deletes were acknowledged. Nothing tells the two apart, so its ops
+        stay, and the open closes it off (_close_off_ops).
+
+        An op that reads behind the hole proves that all before its own
+        append was durable. If the hole starts there, it is damage, for
+        _refuse_unreadable. So is a complete record without a hole."""
         if not self._has_log_writer() or data[:1] == b"{":
             return None
+        n = len(data)
 
-        def batch(op: dict) -> tuple[int, int]:
+        def torn_from(op: dict, at: int) -> bool:
+            """Can `at` be in the same append as `op`, which is behind it?"""
             b = op.get("batch")
-            return (int(b[0]), int(b[1])) if isinstance(b, list) and len(b) == 2 else (op["seq"], op["seq"])
+            return isinstance(b, list) and len(b) == 3 and int(b[2]) <= at
 
-        def begin(k: int) -> int:
-            """The start of the batch of spans[k], if ops of it are missing
-            behind it; else where the next record starts."""
-            if k < 0 or batch(spans[k][1])[1] == spans[k][1]["seq"]:
-                return ends[k] if k >= 0 else 0
-            return min(s for s, op in spans if batch(op) == batch(spans[k][1]))
+        def begin(k: int, at: int) -> int:
+            """`at`, or the start of the batch of spans[k] if ops of it are
+            missing behind it."""
+            if k < 0 or _op_batch(spans[k][1])[1] == spans[k][1]["seq"]:
+                return at
+            return min(s for s, op in spans if _op_batch(op) == _op_batch(spans[k][1]))
 
-        ends = [_frame_start_end(data, s) for s, _ in spans]
-        for a, b in damaged + [(good_end, len(data))]:
-            # (a length that leads to the next record is right, and an op
-            # can be shorter than 256 bytes)
-            prefix = 3 if _frame_start_end(data, a) == b else 2
-            if a >= b or not (self._hole(data, a, b, prefix) or (
-                    b == len(data) and next(_frames_with_offsets(data[a:b]), None) is None)):
+        cut = None
+        for a, b in damaged + [(good_end, n)]:
+            if a >= b or not (self._first_torn(data, a, b)
+                              and all(torn_from(op, a) for s, op in spans if s >= b)):
                 continue
-            later = [op for s, op in spans if s >= b]
-            if later and (batch(later[0])[0] == later[0]["seq"] or len({batch(o) for o in later}) > 1):
-                continue
-            return min(a, begin(sum(s < a for s, _ in spans) - 1))
-        if spans and good_end == len(data) and begin(len(spans) - 1) < good_end:
-            return begin(len(spans) - 1)
-        return None
+            cut = begin(sum(s < a for s, _ in spans) - 1, a), a
+            break
+        return None if cut is None or cut[0] < self._proven.get(self.ops_key, 0) else cut
+
+    def _close_off_ops(self, first: int, last: int) -> None:
+        """(open) The ops log ends with a part of the append of the ops
+        `first` to `last`, and it stays (see _torn_batch). Put an op that
+        does nothing behind it. Then a later append that a power cut tears
+        does not make this one look torn, and cut it off with its deletes.
+        The file is replaced as a whole: an append here could itself be the
+        one that is torn."""
+        data = self.store.get(self.ops_key) or b""
+        self.manifest.seq += 1
+        seq = self.manifest.seq
+        op = {"op": "ignored", "seq": seq, "batch": [seq, seq, len(data)]}
+        payload = json.dumps(op, separators=(",", ":")).encode()
+        self.store.put(self.ops_key, data + _frame_encode(self.envelope.encrypt(self.namespace, payload)))
+        METRICS.inc("memd_ops_log_short_appends_total",
+                    help="opens that found an append to the ops log without its last ops, and kept it",
+                    ns=self.namespace)
+        _log.warning("namespace %s: the last append to the ops log (%d op(s), from seq %d) is not complete: "
+                     "its last op(s) are missing, and nothing is damaged. A power cut interrupted a delete, or "
+                     "a damaged frame was removed. The ops that are there stay in effect; do the last delete "
+                     "again", self.namespace, last - first + 1, first)
+
+    def _first_torn(self, data: bytes, a: int, b: int) -> bool:
+        """Whether the record at `a`, the first of data[a:b], which do not
+        read, is torn: cut short by the end of the log, or with a hole."""
+        size = int.from_bytes(data[a : a + 4], "big")
+        end = a + 4 + size
+        if end > b or a + 4 > b:
+            return b == len(data)
+        if not size:   # (the hole took the length)
+            return self._hole(data, a, min(b, ((a + 3) // 512 + 1) * 512))
+        # A length that leads to another record is right, and an op can be
+        # shorter than 256 bytes: three zero bytes are then no hole
+        leads = end == b or (data[end : end + 2] == b"\0\0" and any(data[end + 2 : end + 4]))
+        return self._hole(data, a, end, 3 if leads else 2)
 
     def _scan_ops(self, data: bytes, damaged: list[tuple[int, int]] | None = None,
                   spans: list[tuple[int, dict]] | None = None) -> tuple[list[dict], int]:
@@ -3357,7 +3519,11 @@ class NamespaceStore:
         A frame past it that fails to parse ends the log (torn tail); one
         that does not decrypt raises KeyCustodyError (see _decrypt_frame)."""
         # (an empty frame is none that memd wrote: what follows does not read)
-        frames = list(itertools.takewhile(lambda f: f[1], _frames_with_offsets(wal)))
+        frames = []
+        for frame in _frames_with_offsets(wal):
+            if not frame[1]:
+                break
+            frames.append(frame)
         probed: dict[int, int] = {}
         lo, hi = 0, len(frames)
         while lo < hi:
@@ -3406,11 +3572,14 @@ class NamespaceStore:
         that names none (an older build's). Then the hole is damage, and
         the open refuses to cut it (_refuse_unreadable). In the last group
         commit of the log - the frames that one fsync covered, which all
-        name the offset of the fsync before it - nothing tells them apart,
-        and all of it from the hole on counts as torn."""
+        name the offset of the fsync before it - nothing in the log tells
+        them apart, and all of it from the hole on counts as torn, unless
+        the last clean close noted that it was durable (_note_durable)."""
         n = len(wal)
         if not n or wal[:1] == b"{" or not self._has_log_writer():
             return None
+        if n <= self._proven.get(self.wal_key, 0):
+            return None   # (the last clean close saw all of it durable)
 
         def reads(frame: bytes) -> bytes | None:
             try:
@@ -3438,6 +3607,8 @@ class NamespaceStore:
             return None
         # does a frame behind it prove that it was durable? (its length may
         # be lost with the hole: look at every offset that can start one)
+        if i < self._proven.get(self.wal_key, 0):
+            return None   # (the last clean close saw it durable)
         whole = 0
         at = max(end, i + 4)
         while (got := find_frame(wal, at, self.envelope, self.namespace, reads)) is not None:
@@ -3748,10 +3919,21 @@ class NamespaceStore:
         for end, fr in _frames_with_offsets(data[start:stop]):
             fault = self._frame_fault(fr, what)
             if fault:
-                raise self._frame_refusal(what, fault, at=start + _frame_start(end, fr))
+                at = start + _frame_start(end, fr)
+                raise self._frame_refusal(what, fault, at=at,
+                                          zeros=0 if fr else self._zeros(data, at, what, stop))
+
+    def _zeros(self, data: bytes, at: int, what: str, stop: int | None) -> int:
+        """How many zero bytes from `at` on belong to no frame: the next one
+        that reads can begin with zeros of its own (its length)."""
+        def reads(frame: bytes) -> bool | None:
+            return True if self._frame_fault(frame, what) is None else None
+        end = _zeros_end(data, at, len(data) if stop is None else stop)
+        got = find_frame(data, max(at, end - 3), self.envelope, self.namespace, reads, stop=end + 1)
+        return (got[0] if got else end) - at
 
     def _frame_refusal(self, what: str, fault: str | None = None,
-                       at: int | None = None) -> KeyCustodyError:
+                       at: int | None = None, zeros: int = 0) -> KeyCustodyError:
         ns = self.namespace
         fault = fault or ("damaged" if self._key_proven else "key")
         log = self.wal_key if what == "WAL" else self.ops_key
@@ -3763,6 +3945,15 @@ class NamespaceStore:
                    "opened it with encryption off. Open it with encryption on and the keys it was "
                    "written with (if it was never encrypted, the frame is damaged: "
                    f"{recovery}). Refusing; nothing was truncated or deleted")
+        elif fault == "short":
+            msg = (f"namespace {ns!r}: the last {what} frame (at byte {at} of {log}) is cut short, and "
+                   f"the log is shorter than at the last clean close ({self._proven.get(log, 0)} bytes): "
+                   "the end of it is lost, with acknowledged writes. Refusing to cut the rest off as a "
+                   f"torn tail. Nothing was truncated or deleted; {recovery}")
+        elif zeros:
+            msg = (f"namespace {ns!r}: {zeros} zero byte(s) (at byte {at} of {log}) are where {what} "
+                   "frames must be: the log is damaged. Refusing to cut them off - they may stand for "
+                   f"acknowledged writes. Nothing was truncated or deleted; {recovery}")
         elif fault == "damaged":
             why = ("although the data key in hand is the right one (the manifest's key check "
                    "matches, or other data of the namespace decrypts with it)"
@@ -4228,12 +4419,16 @@ class NamespaceStore:
             self._cut_log_back(self.ops_key)
             frames = []
             first = self.manifest.seq + 1
+            batched = self._has_log_writer()
+            start = self.store.size(self.ops_key) if batched else 0
             for op in ops:
                 self.manifest.seq += 1
                 op["seq"] = self.manifest.seq
-                if len(ops) > 1 and self._has_log_writer():
-                    # all or none of them after a power cut (see _torn_batch)
-                    op["batch"] = [first, first + len(ops) - 1]
+                if batched:
+                    # all or none of them after a power cut (see _torn_batch).
+                    # Also in a single op: one without it is an older build's
+                    # (see _vet_ops)
+                    op["batch"] = [first, first + len(ops) - 1, start]
                 payload = json.dumps(op, separators=(",", ":")).encode()
                 frames.append(_frame_encode(self.envelope.encrypt(self.namespace, payload)))
             try:
@@ -4512,8 +4707,6 @@ class NamespaceStore:
         # truncate logs (object-store friendly: rewrite empty)
         self._drop_log(self.wal_key, bounds[0])
         self._drop_log(self.ops_key, bounds[1])
-        self.manifest.wal_size = 0
-        self.manifest.ops_size = 0
         self._reset_wal_frames()
         self._persist_manifest()
         # every hard delete stays scheduled - due ones included: their older
@@ -4712,8 +4905,6 @@ class NamespaceStore:
                         raise
                     continue   # an index snapshot, unreferenced now: collected later
                 self._unswept.discard(key)
-            self.manifest.wal_size = 0
-            self.manifest.ops_size = 0
             self._reset_wal_frames()
             # rebuild pending-purge tracking with only still-pending (not-due)
             # ops - and those held for a damaged segment, never due again here
@@ -5082,6 +5273,7 @@ class NamespaceStore:
                     try:
                         self.index.flush()
                         self.index.mark_applied(self._index_mark())
+                        self._note_durable()
                     except Exception:  # noqa: BLE001 - closed/deleted index; replay covers it
                         pass
                 self._close_index(quiet=self._lost or failed is not None)

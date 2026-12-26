@@ -519,7 +519,10 @@ it is. In all cases, memd changed nothing.
   (or an `ops` frame; with encryption off, *"(it does not parse)"*): the log
   on disk has damage (bit rot, a bad copy, a manual edit). memd does not cut
   off the frame, because it can hold acknowledged writes, and everything
-  logged after it is behind it. To recover:
+  logged after it is behind it. Two other messages tell of the same type of
+  damage: *"M zero byte(s) (at byte N of ...) are where WAL frames must
+  be"*, and *"the last WAL frame (at byte N of ...) is cut short, and the log
+  is shorter than at the last clean close"*. To recover:
     1. Stop memd. Then make a backup of the data root (`store/` and `keys/`;
         on S3, the `ns/<namespace>/` prefix and the local keys directory).
 
@@ -544,6 +547,12 @@ it is. In all cases, memd changed nothing.
         open(p, "wb").write(b[:n] + b[n + 4 + ln:])
         ```
 
+        If the message names M zero bytes, remove exactly those bytes: use
+        `b[:n] + b[n + M:]` in the last line. If the message tells that the
+        last frame is cut short, the lines above remove what is left of it.
+        The next open logs a warning, because the log is still shorter, and
+        builds the local index again from the log.
+
         On S3, the log is not one object. memd stores it as part objects
         (`ns/<namespace>/wal.__part-NNN`, plus `wal.__seq`), and byte N
         counts across the parts in order. Find the part that holds byte N.
@@ -551,6 +560,10 @@ it is. In all cases, memd changed nothing.
         backup from step 1 still holds them). Delete that one part object.
         Do not upload an edited single `wal` object again: memd does not
         read one.
+
+        If the frame held the last op of a delete of many records, the other
+        ops of that delete stay. The next open logs one warning that this
+        delete is not complete, and marks the place in the log.
 
         After you recover, do again each delete that memd acknowledged at
         about the time of the damage.
@@ -657,10 +670,16 @@ same for the audit ledger before the next entry. It rebuilds a local index
 
 If a later frame shows that an fsync covered the zeros, they are damage and
 not an unacknowledged write. Then memd refuses the open (refer to "Recovering
-from an unreadable log frame"). In the audit ledger, such damage stays and
-`verify()` reports it.
+from an unreadable log frame"). At a clean close, memd notes the size of each
+log in the local index. If zeros start before that size, they are damage too.
+A complete frame that does not read and has no such zeros is always damage.
 
-At the end of a log, memd cannot know the difference. If the disk loses a
+In the audit ledger, such damage stays and `verify()` reports it. `verify()`
+also reports entries that are gone from the end of the ledger, if its
+`.state` file is still there. Without that file, or if somebody changed it
+too, memd cannot see this.
+
+After a crash, memd cannot know the difference at the end of a log. If the disk loses a
 sector there after the fsync, memd removes the frame with the zeros and all
 the frames behind it. Some or all of them can be acknowledged writes. In the
 WAL, these are the frames of the last group commit, or the frames that end in
@@ -673,13 +692,22 @@ with the number of bytes that it removes. It counts the event
 the warning also gives the number of complete frames behind the zeros.
 If that number is not 0, look for damage of the disk.
 
+A delete of many records is one write of many ops. If a power cut tears that
+write inside an op, memd removes all of it. A file can also end exactly between
+two of its ops. Then nothing shows if a power cut did that, or if an operator
+removed a damaged op after an acknowledgment (refer to "Recovering from an
+unreadable log frame"). memd keeps the ops that are there, thus the delete can
+be there in part. memd logs a warning and counts the event
+(`memd_ops_log_short_appends_total`). Do that delete again.
+
 *What the tests prove.* `tests/test_power_loss.py` records each file system
 call of a workload, with and without encryption. This includes the calls of
 SQLite and, if you installed it, of tantivy. The test builds the disk states
 that a power cut permits at many moments of the workload. memd must open on
 each state and serve each acknowledged write, and search must find it. No
-acknowledged delete or supersede can come back, and no unacknowledged delete
-of many records can be there in part. The audit chain must verify, and new
+acknowledged delete or supersede can come back. No unacknowledged delete
+of many records can be there in part, unless the file ends exactly between two
+of its ops. The audit chain must verify, and new
 writes must survive a second open. The test also removes single fsyncs from
 memd and makes sure that it finds the loss.
 

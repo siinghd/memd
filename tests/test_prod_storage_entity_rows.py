@@ -5,6 +5,7 @@ takes out of them, what it reads for that, and what an upgrade repairs.
 entity key), shared by every record with that key. The entity lane of a
 search joins the two, so a record whose key has no segments is not found.
 """
+import glob
 import json
 import os
 import sqlite3
@@ -17,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from memd import Memory  # noqa: E402
 from memd.core.schema import MemoryRecord  # noqa: E402
+from memd.index import sqlite_index  # noqa: E402
 from memd.index.sqlite_index import IndexFilter, NamespaceIndex  # noqa: E402
 
 CFG = {"embedder": "hash", "hard_delete_deadline_ms": 10 ** 9}
@@ -176,9 +178,34 @@ def test_the_upgrade_repairs_lost_segments(tmp_path, version):
         m.close()
 
 
+def test_an_open_after_an_older_version_wrote_repairs_lost_segments(tmp_path):
+    """0.5.2 leaves the schema version as it is, and stamps its lineage alone
+    at its open. It moves applied_seq only if it ends cleanly."""
+    m = _open(tmp_path / "d")
+    rid = m.remember("Alice was hired by Globex", entity_keys=[KEY])
+    path = m.ns.index.path
+    m.close()
+    _damage(path, str(sqlite_index.SCHEMA_VERSION), stale=True)
+    con = sqlite3.connect(path)
+    con.execute("UPDATE meta SET v='of-0.5.2' WHERE k='lineage'")
+    con.commit()
+    con.close()
+    manifest = glob.glob(str(tmp_path / "d/**/manifest*"), recursive=True)[0]
+    with open(manifest) as f:
+        said = json.load(f)
+    with open(manifest, "w") as f:
+        json.dump({**said, "lineage": "of-0.5.2"}, f)
+    m = _open(tmp_path / "d")
+    try:
+        assert _lane(m) == {rid}
+        assert _tables(m) == _expected(m)
+    finally:
+        m.close()
+
+
 def test_rebuild_index_repairs_lost_segments(tmp_path):
     """A 0.5.2 that ran again after the upgrade (a rollback) leaves the
-    schema version as it is, so the next open does not repair."""
+    schema version as it is. If no open saw that, this repairs it."""
     m = _open(tmp_path / "d")
     rid = m.remember("Alice was hired by Globex", entity_keys=[KEY])
     path = m.ns.index.path

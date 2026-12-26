@@ -364,10 +364,16 @@ def parse_strace(path: str, trace: Trace) -> Trace:
                 start = trace.tick()
                 if body.endswith("<unfinished ...>"):
                     open_calls[pid] = (start, body[:-len("<unfinished ...>")])
+                    if name == "close":
+                        # its number is free from now on: a file that another
+                        # thread opens before the end of this call can have it
+                        trace.close(int(open_calls[pid][1]))
                     continue
             else:
                 start, head = open_calls.pop(pid)
                 name, body = resumed, head + tail
+                if name == "close":
+                    continue   # (done at its start)
             args, _, ret = body.rpartition(" = ")
             if not ret or ret[0] in "-?" or not args.rstrip().endswith(")"):
                 continue   # it failed, or the process ended in it

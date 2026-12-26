@@ -416,7 +416,26 @@ class NamespaceIndex:
             c.commit()
         elif int(v[0]) < SCHEMA_VERSION:
             self._rebuild_fts()
+        elif self._older_build_wrote():
+            # its hard delete drops entity_segments rows that other records need
+            with self._write_lock():
+                if self._older_build_wrote():
+                    self._write_segments_again(c)
+                    c.execute("INSERT OR REPLACE INTO meta(k,v) SELECT 'segments_lineage', v FROM meta "
+                              "WHERE k='lineage'")
         self._fill_folded()
+
+    def _older_build_wrote(self) -> bool:
+        """Each open of a namespace stamps its lineage in the index, and this
+        build stamps segments_lineage with it. An older build does not, so
+        they differ once it opened the index, however it ended."""
+        marks = dict(self._con.execute("SELECT k, v FROM meta WHERE k IN ('lineage', 'segments_lineage')"))
+        return marks.get("lineage") != marks.get("segments_lineage")
+
+    def _write_segments_again(self, c: sqlite3.Connection) -> None:
+        keys = [k for (k,) in c.execute("SELECT DISTINCT entity_key FROM entities")]
+        c.execute("DELETE FROM entity_segments")
+        self._add_segments(c, keys)
 
     # how long an open waits for another process's migration or fill (ms)
     MIGRATE_BUSY_MS = 600_000
@@ -464,9 +483,7 @@ class NamespaceIndex:
             for stmt in _FTS_DDL:
                 c.execute(stmt)
             c.execute("INSERT INTO fts(rowid, content, folded) SELECT rowid, content, folded FROM records")
-            keys = [k for (k,) in c.execute("SELECT DISTINCT entity_key FROM entities")]
-            c.execute("DELETE FROM entity_segments")
-            self._add_segments(c, keys)
+            self._write_segments_again(c)
             if int(v[0]) < 2:
                 # v1 -> v2 also halves stored vectors. Convert in place rather
                 # than dropping them: a rebuild would be correct (they are

@@ -517,10 +517,11 @@ class KeyEnvelope:
 
 
 def find_frame(data: bytes, start: int, envelope: "KeyEnvelope | None", namespace: str,
-               read: Callable[[bytes], Any]) -> tuple[int, int, Any] | None:
-    """The first `[4-byte length][blob]` frame at or behind `start` of a log
-    whose framing is lost -> (its offset, its end, what `read` made of the
-    blob); None when `read` accepts none.
+               read: Callable[[bytes], Any], stop: int | None = None) -> tuple[int, int, Any] | None:
+    """The first `[4-byte length][blob]` frame that starts at or behind
+    `start` (and before `stop`) of a log whose framing is lost -> (its
+    offset, its end, what `read` made of the blob); None when `read` accepts
+    none.
 
     Every offset can start one. In a ciphertext many look like a length that
     fits, and to authenticate each such candidate costs its whole length:
@@ -531,7 +532,7 @@ def find_frame(data: bytes, start: int, envelope: "KeyEnvelope | None", namespac
     sealed = envelope is not None and envelope.enabled
     # (the first byte of a length that fits; four zeros are no length)
     first = re.compile(b"(?!\\0\\0\\0\\0)[\\x00-\\x%02x]" % min(max(n - start, 0) >> 24, 255), re.S)
-    for m in first.finditer(data, start):
+    for m in first.finditer(data, start, n if stop is None else stop):
         at = m.start() + 4
         end = at + int.from_bytes(data[at - 4 : at], "big")
         if at >= n or end > n:

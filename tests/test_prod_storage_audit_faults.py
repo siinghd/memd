@@ -307,3 +307,236 @@ def test_a_disk_that_was_full_for_a_moment_does_not_break_the_ledger(tmp_path, m
         assert [e["target"] for e in m.audit.read() if e["action"] == "add"] == ids
     finally:
         m.close()
+
+
+# ------------------------------------------------------------------ rotation
+
+
+class FailingDelete(LocalObjectStore):
+    """Emptying the live ledger raises `left` times: after it did it, or not."""
+    left = 0
+    done = True
+
+    def truncate(self, key, size):
+        if self.left and key == KEY:
+            self.left -= 1
+            if self.done:
+                super().truncate(key, size)
+            raise OSError(errno.EIO, "I/O error")
+        return super().truncate(key, size)
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+@pytest.mark.parametrize("done", [False, True])
+def test_a_rotation_that_fails_to_empty_the_ledger_loses_nothing(tmp_path, encrypted, done):
+    store = FailingDelete(str(tmp_path / "s"))
+    env = LocalKeyEnvelope(str(tmp_path / "k")) if encrypted else None
+    log = BufferedAuditLog(store, KEY, env, flush_every=1)
+    log.rotate_bytes = 1500
+    store.left, store.done = 3, done
+    want = [f"t{i}" for i in range(40)]
+    for t in want:
+        log.append("a", "add", t)
+    assert store.left == 0
+    assert _targets(log) == want and log.verify()
+    again = BufferedAuditLog(store, KEY, env, flush_every=1)
+    assert _targets(again) == want and again.verify()
+
+
+def test_a_ledger_that_cannot_be_emptied_for_long_still_prunes_in_order(tmp_path, monkeypatch):
+    monkeypatch.setattr(AuditLog, "KEEP_SEGMENTS", 3)
+    store = FailingDelete(str(tmp_path / "s"))
+    log = BufferedAuditLog(store, KEY, None, flush_every=1)
+    log.rotate_bytes = 1500
+    for i in range(200):
+        if i == 60:
+            assert log._pruned
+            store.left, store.done = 5, False
+        log.append("a", "add", f"t{i}")
+        got = _targets(log)
+        assert got == [f"t{k}" for k in range(i + 1 - len(got), i + 1)] and log.verify()
+        assert len(got) == i + 1 or log._segments - log._pruned >= 2
+    assert store.left == 0 and log._pruned == log._segments - 3
+    assert sorted(k for k in store.list("ns/n") if k[-1].isdigit()) == [
+        log._seg_key(n) for n in range(log._pruned, log._segments)]
+
+
+def test_a_ledger_that_cannot_be_emptied_keeps_its_older_segments(tmp_path, monkeypatch):
+    monkeypatch.setattr(AuditLog, "KEEP_SEGMENTS", 3)
+    store = FailingDelete(str(tmp_path / "s"))
+    log = BufferedAuditLog(store, KEY, None, flush_every=1)
+    log.rotate_bytes = 1500
+    n = 0
+    while log._segments < 1:
+        log.append("a", "add", f"t{n}")
+        n += 1
+    store.left, store.done = 10 ** 9, False
+    for i in range(n, n + 30):
+        log.append("a", "add", f"t{i}")
+    assert _targets(log) == [f"t{i}" for i in range(n + 30)] and log.verify()
+
+
+def test_an_entry_for_a_ledger_that_was_put_away_is_counted(tmp_path):
+    log = BufferedAuditLog(LocalObjectStore(str(tmp_path / "s")), KEY, None)
+    log.discard()
+    before = _dropped()
+    log.append("a", "add", "late")
+    assert _dropped() == before + 1 and not log.waiting()
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_a_prune_whose_sidecar_is_lost_keeps_the_chain(tmp_path, monkeypatch, encrypted):
+    """The segment is gone and the ledger is empty, but the sidecar is the
+    one from before the prune."""
+    monkeypatch.setattr(AuditLog, "KEEP_SEGMENTS", 3)
+    store = LocalObjectStore(str(tmp_path / "s"))
+    env = LocalKeyEnvelope(str(tmp_path / "keys")) if encrypted else None
+    full = []
+
+    def opened():
+        log = AuditLog(store, "ns/n/audit", env, rotate_bytes=1200)
+        return log
+    delete, put = store.delete, store.put_hint
+
+    def put_hint(key, data):
+        if full:
+            raise OSError(28, "no space")
+        return put(key, data)
+    monkeypatch.setattr(store, "delete", lambda key: (delete(key), full.append(key)))
+    monkeypatch.setattr(store, "put_hint", put_hint)
+    log = opened()
+    while not full:
+        log.append("u", "add", "t")
+    assert log.verify()
+    full.clear()
+    n = len(log.read())
+    assert opened().verify()
+    opened().append("u", "add", "t")
+    assert opened().verify()
+    assert len(opened().read()) == n + 1
+
+
+class Killed(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+@pytest.mark.parametrize("times", [1, 2, 3])
+@pytest.mark.parametrize("how", ["killed", "refused", "killed after"])
+def test_prunes_that_did_not_finish_are_done_in_order(tmp_path, monkeypatch, how, times, encrypted):
+    monkeypatch.setattr(AuditLog, "KEEP_SEGMENTS", 3)
+    store = LocalObjectStore(str(tmp_path / "s"))
+    env = LocalKeyEnvelope(str(tmp_path / "keys")) if encrypted else None
+    real, n = store.delete, 0
+
+    def opened():
+        return AuditLog(store, KEY, env, rotate_bytes=900)
+
+    def whole(log):
+        got = _targets(log)
+        assert log.verify() and got == [f"t{i}" for i in range(n - len(got), n)]
+        assert log._segments - log._pruned >= min(3, log._segments)
+
+    def rotate(log):
+        nonlocal n
+        segs = log._segments
+        while log._segments == segs:
+            n += 1
+            log.append("u", "add", f"t{n - 1}")
+
+    def fails(key):
+        if how == "refused":
+            raise OSError(errno.EIO, "I/O error")
+        if how == "killed after":
+            real(key)
+        raise Killed
+    log = opened()
+    while log._segments < 4:
+        rotate(log)
+    for _ in range(times):
+        store.delete = fails
+        try:
+            rotate(log)
+        except Killed:
+            log = opened()
+        store.delete = real
+        whole(log)
+        whole(opened())
+    for _ in range(times + 1):
+        rotate(log)
+        whole(log)
+        whole(opened())
+    # nothing is left behind, and no more than the bound
+    assert sorted(k for k in store.list("ns/n") if k[-1].isdigit()) == [
+        log._seg_key(i) for i in range(log._segments - 3, log._segments)]
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_a_prune_whose_answer_is_lost_moves_the_anchor(tmp_path, monkeypatch, encrypted):
+    monkeypatch.setattr(AuditLog, "KEEP_SEGMENTS", 3)
+    store = LocalObjectStore(str(tmp_path / "s"))
+    env = LocalKeyEnvelope(str(tmp_path / "keys")) if encrypted else None
+    real, lost = store.delete, []
+
+    def delete(key):
+        real(key)
+        lost.append(key)
+        raise OSError(errno.ETIMEDOUT, "read timed out")
+    store.delete = delete
+    log = AuditLog(store, KEY, env, rotate_bytes=900)
+    while not lost:
+        log.append("u", "add", "t")
+    assert log.verify()
+    assert AuditLog(store, KEY, env, rotate_bytes=900).verify()
+
+
+class Parts(LocalObjectStore):
+    """An object store: a log is parts, and a delete of them can stop half way."""
+    open_log = ObjectStore.open_log
+
+    def __init__(self, root, left):
+        super().__init__(root)
+        self.left, self.parts = left, {}
+
+    def append(self, key, data):
+        parts = self.parts.setdefault(key, [])
+        parts.append((parts[-1][0] + 1 if parts else 1, data))
+        self.put(key, b"".join(d for _, d in parts))
+        return self.size(key)
+
+    def log_bound(self, key):
+        parts = self.parts.get(key)
+        return parts[-1][0] + 1 if parts else None
+
+    def delete_log(self, key, upto):
+        old = [p for p in self.parts[key] if p[0] < upto]
+        new = [p for p in self.parts[key] if p[0] >= upto]
+        kept, self.left = self.left(old) if self.left else [], None
+        self.parts[key] = kept + new
+        self.put(key, b"".join(d for _, d in self.parts[key]))
+        if kept:
+            raise OSError(5, "a part was not deleted")
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+@pytest.mark.parametrize("left", ["oldest", "middle", "newest"])
+def test_a_rotation_on_an_object_store_that_stops_half_way_keeps_the_chain(tmp_path, left, encrypted):
+    env = LocalKeyEnvelope(str(tmp_path / "keys")) if encrypted else None
+    store = Parts(str(tmp_path / "s"), {"oldest": lambda p: p[:1], "middle": lambda p: p[1:2],
+                                        "newest": lambda p: p[-1:]}[left])
+
+    def opened():
+        return AuditLog(store, "ns/n/audit", env, rotate_bytes=1200)
+    log, n = opened(), 0
+    while store.left:
+        log.append("u", "add", f"t{n}")
+        n += 1
+    assert store.size("ns/n/audit")   # (the process ends here)
+    for _ in range(3):
+        assert opened().verify()
+        opened().append("u", "add", f"t{n}")
+        n += 1
+        assert _targets(opened()) == [f"t{i}" for i in range(n)]
+        assert opened().verify()
+    # (that delete is done: the next segment begins with no old entry)
+    assert b"t0" not in opened()._decode(store.get("ns/n/audit"))

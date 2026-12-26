@@ -23,6 +23,7 @@ import os
 import pytest
 
 from .fuzz.power_sweep import params, record, second_cut, strace_works, sweep
+from .fuzz.powerloss import Trace, parse_strace
 
 STRACE = strace_works()
 
@@ -54,6 +55,24 @@ def test_the_hooks_and_strace_record_the_same_calls(tmp_path):
     assert len(real) > 15
     assert {k: v for k, v in real.items() if seen.get(k) != v} == {}
     assert set(seen) == set(real)
+
+
+def test_a_close_that_strace_splits_does_not_take_the_next_file_of_its_number(tmp_path):
+    """The kernel frees the number at once: another thread can get it before
+    strace prints the end of the close."""
+    def x(b: bytes) -> str:
+        return '"' + "".join(f"\\x{c:02x}" for c in b) + '"'
+    base = tmp_path / "run"
+    name = x(os.fsencode(base / "data"))
+    log = tmp_path / "strace"
+    log.write_text("\n".join([
+        f'1 openat(AT_FDCWD, {name}, O_WRONLY|O_CREAT, 0600) = 5',
+        "1 close(5 <unfinished ...>",
+        f'2 openat(AT_FDCWD, {name}, O_WRONLY|O_APPEND) = 5',
+        "1 <... close resumed>) = 0",
+        f'2 write(5, {x(b"entry")}, 5) = 5']) + "\n")
+    trace = parse_strace(str(log), Trace(str(base), str(tmp_path / "journal"), cwd=str(tmp_path)))
+    assert [op[5] for op in trace.ops if op[2] == "write"] == [b"entry"]
 
 
 QUICK_BREAKS = {"wal-fsync": "LOST", "wal-dir-fsync": "LOST", "ops-fsync": "UNDONE"}

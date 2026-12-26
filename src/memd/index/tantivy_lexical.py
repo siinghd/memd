@@ -81,6 +81,7 @@ such rows send the query to FTS5.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import importlib.util
 import json
@@ -184,6 +185,7 @@ def _build_schema() -> Any:
     return sb.build()
 
 
+@functools.lru_cache(maxsize=1)
 def _analyzer() -> Any:
     """Tokens of letters, digits and the combining marks of words
     (textnorm.MARKS): tantivy's `simple` tokenizer - the same tokens for text

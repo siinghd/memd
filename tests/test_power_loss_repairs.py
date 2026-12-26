@@ -10,6 +10,7 @@ import glob
 import os
 import shutil
 import sqlite3
+import sys
 
 import pytest
 
@@ -135,7 +136,7 @@ def test_a_hole_before_a_frame_of_an_older_build_is_damage(enc, tmp_path, monkey
 # ------------------------------------------------------------------ the ops log
 
 @BOTH
-@pytest.mark.parametrize("how", ["short", "hole"])
+@pytest.mark.parametrize("how", ["short", "hole", "behind"])
 def test_a_torn_delete_of_many_records_is_not_half_applied(enc, how, tmp_path):
     root, e, ns = written(tmp_path, enc, texts=())
     recs = [rec(f"r{i:03d}") for i in range(20)]
@@ -146,10 +147,86 @@ def test_a_torn_delete_of_many_records_is_not_half_applied(enc, how, tmp_path):
     fr = frames(ops)
     assert len(fr) == 15
     if how == "short":
-        os.truncate(ops, fr[9][1])   # ends exactly behind the tenth op
+        os.truncate(ops, fr[9][1] + 30)   # ends inside the eleventh op
+    elif how == "behind":
+        os.truncate(ops, fr[9][1] + 2)   # ends inside its length
     else:
         zero(ops, 512, 1024)
     assert len(served(d, enc)) == 20
+
+
+@BOTH
+@pytest.mark.parametrize("hard", [False, True], ids=["soft", "hard"])
+@pytest.mark.parametrize("cache", [False, True], ids=["no-cache", "cache"])
+@pytest.mark.parametrize("clean", [False, True], ids=["killed", "closed"])
+def test_the_recovery_from_a_damaged_last_op_costs_only_that_op(enc, hard, cache, clean, tmp_path, caplog):
+    """SECURITY.md: remove exactly the frame that the message names. What is
+    left of the batch looks like one that a cut between two ops ended, and
+    its deletes were acknowledged: they stay, also after later cuts."""
+    root, e, ns = written(tmp_path, enc, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(12)]
+    ns.append(recs)
+    if hard:   # (as the facade logs them, the purge not due)
+        ns.append_ops([op for r in recs[:6] for op in (
+            {"op": "tombstone", "id": r.id, "at": now_ms()},
+            {"op": "hard_delete", "id": r.id, "deadline": now_ms() + 10**9})])
+    else:
+        delete(ns, recs[:6])
+    if clean:
+        e.close()
+        d = root
+        if not cache:
+            shutil.rmtree(f"{d}/store/_cache")
+    else:
+        d = cut(e, root, tmp_path, cache=cache)
+    ops = f"{d}/store/ns/n/ops"
+    a, b = frames(ops)[-1]
+    flip(ops, (a + 4 + b) // 2)
+    refused(d, enc, ops)
+    with open(ops, "rb") as f:
+        data = f.read()
+    with open(ops, "wb") as f:
+        f.write(data[:a] + data[b:])
+    want = [f"r{i:03d}" for i in range(6 if hard else 5, 12)]
+    e = opened(d, enc)
+    ns = e.namespace("n")
+    assert "is not complete" in caplog.text
+    assert sorted(r.content for r in ns.export_records()[0]) == want
+    again = str(tmp_path / "again")
+    os.mkdir(again)
+    d = cut(e, d, tmp_path / "again", cache=cache)   # killed: no clean close speaks for the log
+    caplog.clear()
+    assert served(d, enc) == want
+    assert "is not complete" not in caplog.text   # (said once)
+    e = opened(d, enc)
+    ns = e.namespace("n")
+    start = os.path.getsize(f"{d}/store/ns/n/ops")
+    delete(ns, recs[8:11])
+    os.mkdir(tmp_path / "torn")
+    d = cut(e, d, tmp_path / "torn", cache=cache)
+    os.truncate(f"{d}/store/ns/n/ops", start + 40)   # a torn delete behind it goes alone
+    assert served(d, enc) == want
+    assert served(d, enc) == want
+
+
+def test_a_power_cut_while_a_shortened_batch_is_closed_off_costs_nothing(tmp_path, monkeypatch):
+    root, e, ns = written(tmp_path, False, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(12)]
+    ns.append(recs)
+    delete(ns, recs[:6])
+    d = cut(e, root, tmp_path)
+    ops = f"{d}/store/ns/n/ops"
+    os.truncate(ops, frames(ops)[4][1])
+    size, seen = os.path.getsize(ops), []
+    real = objectstore.os.replace
+
+    def replace(src, dst):
+        if dst.endswith("/ops"):
+            seen.append(os.path.getsize(ops))
+        return real(src, dst)
+    monkeypatch.setattr(objectstore.os, "replace", replace)
+    assert len(served(d, False)) == 7
+    assert seen == [size]   # (replaced as a whole: no torn append behind the batch)
 
 
 # ------------------------------------------------------------------ the index
@@ -626,9 +703,10 @@ def test_a_damaged_short_op_is_not_taken_for_a_torn_one(enc, tmp_path):
     def op(n: int) -> int:
         ns.append_ops([{"op": "tombstone", "id": "x" * n, "at": now_ms()}])
         return os.path.getsize(path)
+    op(1)   # (then the offsets in the ops have three digits)
     one = op(1)
     size = op(1)
-    pad = (509 - size - one) % 512 + 1
+    pad = (509 - size - (size - one)) % 512 + 1
     size = op(pad)
     assert size % 512 == 509
     end = op(26)
@@ -733,3 +811,355 @@ def test_an_entry_behind_one_that_an_older_build_cut_short_is_kept(enc, tmp_path
     log().append("u", "add", "after")
     with open(path, "rb") as f:
         assert f.read().startswith(before)
+
+
+# ------------------------------------------------------------------ what the logs prove
+
+def flip(path: str, at: int) -> None:
+    with open(path, "r+b") as f:
+        f.seek(at)
+        b = f.read(1)[0]
+        f.seek(at)
+        f.write(bytes([b ^ 0x81]))
+
+
+def refused(d: str, enc: bool, log: str) -> None:
+    with open(log, "rb") as f:
+        before = f.read()
+    for _ in range(2):
+        with pytest.raises(KeyCustodyError):
+            served(d, enc)
+    with open(log, "rb") as f:
+        assert f.read() == before
+
+
+@BOTH
+def test_a_hole_over_acknowledged_deletes_and_the_head_of_a_batch_is_damage(enc, tmp_path):
+    """The rest of the batch says where its append began: behind the hole's
+    start. What is before that had an fsync of its own."""
+    root, e, ns = written(tmp_path, enc, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(40)]
+    ns.append(recs)
+    path = f"{root}/store/ns/n/ops"
+    n = 0
+    while n < 3:
+        delete(ns, [recs[n]])
+        n += 1
+    assert os.path.getsize(path) < 512
+    delete(ns, recs[n:n + 20])
+    d = cut(e, root, tmp_path)
+    ops = f"{d}/store/ns/n/ops"
+    zero(ops, 0, 512)
+    refused(d, enc, ops)
+
+
+@BOTH
+def test_a_batch_that_lost_its_head_goes_and_the_deletes_before_it_stay(enc, tmp_path):
+    root, e, ns = written(tmp_path, enc, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(40)]
+    ns.append(recs)
+    delete(ns, recs[:1])
+    good = os.path.getsize(f"{root}/store/ns/n/ops")
+    delete(ns, recs[1:21])
+    d = cut(e, root, tmp_path)
+    ops = f"{d}/store/ns/n/ops"
+    zero(ops, good, 512)
+    assert len(served(d, enc)) == 39
+    assert len(served(d, enc)) == 39
+
+
+@BOTH
+@pytest.mark.parametrize("k", [1, 3])
+def test_damaged_ops_before_a_torn_one_are_not_cut_off_with_it(enc, k, tmp_path):
+    root, e, ns = written(tmp_path, enc, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(60)]
+    ns.append(recs)
+    path = f"{root}/store/ns/n/ops"
+    for r in recs:
+        start = os.path.getsize(path) if os.path.exists(path) else 0
+        delete(ns, [r])
+        if start > 700 and os.path.getsize(path) // 512 > start // 512 and start % 512 < 480:
+            break
+    d = cut(e, root, tmp_path)
+    ops = f"{d}/store/ns/n/ops"
+    fr = frames(ops)
+    a, b = fr[-1]
+    zero(ops, (a // 512 + 1) * 512, b)
+    n = len(served(shutil.copytree(d, str(tmp_path / "torn")), enc))
+    assert n == 60 - (len(fr) - 1)   # (the torn one alone goes)
+    for i in range(k):
+        x, y = fr[-2 - i]
+        flip(ops, (x + 4 + y) // 2)
+    refused(d, enc, ops)
+
+
+@BOTH
+@pytest.mark.parametrize("log", ["wal", "ops"])
+def test_a_hole_that_the_last_clean_close_saw_durable_is_damage(enc, log, tmp_path):
+    root, e, ns = written(tmp_path, enc)
+    recs = ns.export_records()[0]
+    if log == "ops":
+        for r in recs:
+            delete(ns, [r])
+    e.close()
+    path = f"{root}/store/ns/n/{log}"
+    a, b = frames(path)[-1]
+    start = (a // 512 + 1) * 512
+    zero(path, start if start < b else a, b)
+    if log == "wal" and not enc:
+        # (the watermark is past the frame, and this open does not parse it)
+        size = os.path.getsize(path)
+        e = opened(root, enc)
+        ns = e.namespace("n")
+        assert len(ns.index.get_many([r.id for r in recs])) == 3
+        assert len(ns.export_records()[0]) == 2
+        with pytest.raises(KeyCustodyError):
+            ns.compact()   # (it would delete the log)
+        e.close()
+        assert os.path.getsize(path) == size
+        return
+    refused(root, enc, path)
+
+
+@BOTH
+def test_an_index_that_applied_a_part_of_a_batch_is_rebuilt(enc, tmp_path):
+    """An older build keeps and applies the ops of a torn delete of many
+    records. When they are cut, the index must not keep them."""
+    root, e, ns = written(tmp_path, enc, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(10)]
+    ns.append(recs)
+    delete(ns, recs[:5])
+    e.close()   # (the older build: all that is there is applied)
+    path = f"{root}/store/ns/n/ops"
+    with open(path, "rb") as f:
+        kept = f.read()[:frames(path)[2][1] + 30]
+    with open(path, "wb") as f:
+        f.write(kept)
+    con = sqlite3.connect(glob.glob(root + "/store/_cache/*.sqlite")[0])
+    con.execute("DELETE FROM meta WHERE k='logs_durable'")
+    con.commit()
+    con.close()
+    for _ in range(2):
+        assert len(served(root, enc)) == 10
+
+
+@BOTH
+@pytest.mark.parametrize("left", [7, 1, 0])
+def test_audit_entries_that_are_gone_from_the_end_are_reported(enc, left, tmp_path):
+    store, _env, log = ledger(tmp_path, enc)
+    one, ends = log(), [0]
+    for i in range(10):
+        one.append("u", "add", f"t{i}")
+        ends.append(store.size("ns/n/audit"))
+    os.truncate(store._path("ns/n/audit"), ends[left])
+    assert not log().verify()
+    assert not log().verify()   # (the open did not write over the evidence)
+    log().append("u", "add", "after")
+    assert not log().verify()
+    assert [x["target"] for x in log().read()] == [*(f"t{i}" for i in range(left)), "after"]
+
+
+def test_the_entries_of_a_ledger_that_was_plaintext_first_are_all_read(tmp_path):
+    store, _env, encrypted = ledger(tmp_path, True)
+    plain = AuditLog(store, "ns/n/audit", None)
+    want = [f"p{i}" for i in range(3)]
+    for t in want:
+        plain.append("u", "add", t)
+    for i in range(3):
+        encrypted().append("u", "add", f"e{i}")
+        want.append(f"e{i}")
+    assert [x["target"] for x in encrypted().read()] == want
+    assert not encrypted().verify()   # (a plaintext entry has no key behind it)
+
+
+def test_a_plaintext_entry_in_an_encrypted_ledger_does_not_verify(tmp_path, monkeypatch):
+    from memd.storage import audit
+    monkeypatch.setattr(audit, "chain_key", lambda *_a: None)   # (a ledger from before the keyed chain)
+    store, _env, log = ledger(tmp_path, True)
+    log().append("u", "add", "t0")
+    forged = AuditLog.__new__(AuditLog)
+    forged.store, forged.key, forged.envelope, forged._tail_hash = store, "ns/n/audit", None, log()._tail_hash
+    assert log().verify()
+    with open(store._path("ns/n/audit"), "ab") as f:
+        f.write(forged._seal("u", "add", "forged", None))
+    assert not log().verify()
+
+
+def test_an_open_without_a_sidecar_decrypts_the_ledger_once(tmp_path, monkeypatch):
+    store, env, log = ledger(tmp_path, True)
+    one = log()
+    for i in range(50):
+        one.append("u", "add", f"t{i}")
+    os.unlink(store._path("ns/n/audit.state"))
+    calls, real = [], type(env).decrypt
+    monkeypatch.setattr(type(env), "decrypt", lambda self, ns, b: calls.append(1) or real(self, ns, b))
+    log()
+    assert len(calls) == 50
+
+
+# ------------------------------------------------------------------ what an older build left
+
+def by_an_older_build(monkeypatch) -> None:
+    """Ops as 0.5.2 writes them: without "batch"."""
+    real = engine_mod.json.dumps
+
+    def dumps(obj, **kw):
+        if isinstance(obj, dict) and "op" in obj and "seq" in obj:
+            obj = {k: v for k, v in obj.items() if k != "batch"}
+        return real(obj, **kw)
+    monkeypatch.setattr(engine_mod.json, "dumps", dumps)
+
+
+@BOTH
+@pytest.mark.parametrize("prior", [0, 1, 2])
+@pytest.mark.parametrize("torn_by", ["older", "this"])
+def test_zeros_that_an_older_build_wrote_behind_do_not_block_the_open(enc, prior, torn_by, tmp_path, monkeypatch):
+    root, e, ns = written(tmp_path, enc, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(24)]
+    ns.append(recs)
+    path = f"{root}/store/ns/n/ops"
+    with monkeypatch.context() as mp:
+        if torn_by == "older":
+            by_an_older_build(mp)
+        for r in recs[:prior]:
+            delete(ns, [r])
+        start = os.path.getsize(path) if prior else 0
+        delete(ns, recs[4:16])
+        by_an_older_build(mp)
+        for r in recs[20:23]:
+            delete(ns, [r])
+    d = cut(e, root, tmp_path)
+    ops = f"{d}/store/ns/n/ops"
+    zero(ops, start, 512)
+    with open(ops, "rb") as f:
+        before = f.read()
+    n = len(served(d, enc))
+    assert 24 - prior - 3 - 12 < n <= 24 - prior - 3   # (a part of the delete is lost)
+    with open(ops, "rb") as f:
+        assert f.read() == before
+    e = opened(d, enc)
+    e.namespace("n")
+    reader = StorageEngine(f"{d}/store", envelope=e.envelope, read_only=True)
+    assert len(reader.replica("n").export_records()[0]) == n   # (a read replica too)
+    reader.close()
+    e.close()
+    e = opened(d, enc)
+    delete(e.namespace("n"), [recs[23]])   # (and it goes on, with an op of this build behind it)
+    e.close()
+    assert len(served(d, enc)) == n - 1
+    e = opened(d, enc)
+    e.namespace("n").compact()
+    e.close()
+    assert len(served(d, enc)) == n - 1
+
+
+@BOTH
+def test_zeros_with_only_ops_of_this_build_behind_are_refused_and_removed_at_once(enc, tmp_path):
+    root, e, ns = written(tmp_path, enc, texts=())
+    recs = [rec(f"r{i:03d}") for i in range(12)]
+    ns.append(recs)
+    for r in recs[:8]:
+        delete(ns, [r])
+    d = cut(e, root, tmp_path)
+    ops = f"{d}/store/ns/n/ops"
+    size = next(b for _a, b in frames(ops) if b > 512) - 512   # what is left of an op
+    zero(ops, 0, 512)
+    refused(d, enc, ops)
+    with pytest.raises(KeyCustodyError, match=r"512 zero byte\(s\) \(at byte 0 of ns/n/ops\)"):
+        served(d, enc)
+    with open(ops, "rb") as f:
+        data = f.read()
+    left = list(frames_behind(data, 512 + size))
+    with open(ops, "wb") as f:
+        f.write(data[512:])
+    assert len(served(d, enc)) == 12 - len(left)
+
+
+def frames_behind(data: bytes, at: int):
+    while at < len(data):
+        yield at
+        at += 4 + int.from_bytes(data[at:at + 4], "big")
+
+
+@BOTH
+@pytest.mark.parametrize("log", ["wal", "ops"])
+def test_a_log_that_lost_its_end_after_a_clean_close_is_reported(enc, log, tmp_path, caplog):
+    root, e, ns = written(tmp_path, enc)
+    recs = ns.export_records()[0]
+    for r in recs[:2]:
+        delete(ns, [r])
+    e.close()
+    path = f"{root}/store/ns/n/{log}"
+    at = frames(path)[-1][0]
+    os.truncate(path, os.path.getsize(path) - 10)
+    refused(root, enc, path)
+    os.truncate(path, at)   # (as the message says: the rest of that frame goes)
+    want = ["cccc"] if log == "ops" else []
+    want = sorted(want + ([recs[1].content[:4]] if log == "ops" else []))
+    assert served(root, enc) == want
+    assert "missing at its end" in caplog.text
+    e = opened(root, enc)
+    ns = e.namespace("n")
+    assert in_index(ns) == len(ns.export_records()[0]) == len(want)
+    e.close()
+
+
+@pytest.mark.parametrize("fold", ["rotate", "compact"])
+@pytest.mark.parametrize("log,lands", [("ops", False), ("ops", True), ("wal", True)])
+def test_a_fold_that_cannot_delete_a_log_reports_no_loss(fold, log, lands, tmp_path, caplog, monkeypatch):
+    root, e, ns = written(tmp_path, False)
+    delete(ns, ns.export_records()[0][:1])
+    real = ns.store.delete
+
+    def refuse(key):
+        if key == f"ns/n/{log}":
+            if lands:
+                real(key)
+            raise OSError(5, "I/O error")
+        return real(key)
+    monkeypatch.setattr(ns.store, "delete", refuse)
+    with pytest.raises(OSError):
+        getattr(ns, fold)()
+    monkeypatch.undo()
+    e.close()
+    assert served(root, False) == ["bbbb", "cccc"]
+    assert "acknowledged writes are missing" not in caplog.text
+
+
+@BOTH
+def test_a_warm_open_does_not_walk_a_wal_that_the_last_close_saw_durable(enc, tmp_path, monkeypatch):
+    root, e, ns = written(tmp_path, enc)
+    e.close()
+    looked = []
+    real = engine_mod.NamespaceStore._hole
+    monkeypatch.setattr(engine_mod.NamespaceStore, "_hole", lambda self, *a, **k: looked.append(
+        sys._getframe(1).f_code.co_name) or real(self, *a, **k))
+    assert len(served(root, enc)) == 3
+    assert "_never_durable" not in looked
+
+
+@pytest.mark.parametrize("zeros", [4, 5, 7])
+def test_damage_in_a_plaintext_entry_hides_no_encrypted_one(zeros, tmp_path):
+    store, _env, encrypted = ledger(tmp_path, True)
+    plain = AuditLog(store, "ns/n/audit", None)
+    for i in range(20):
+        plain.append("u", "add", f"p{i}")
+    path = store._path("ns/n/audit")
+    with open(path, "rb") as f:
+        at = f.read().index(b"\n", 1200) + 1
+    zero(path, at, at + zeros)
+    for i in range(5):
+        encrypted().append("u", "add", f"e{i}")
+    got = [x["target"] for x in encrypted().read()]
+    assert len(got) == 24 and got[-5:] == [f"e{i}" for i in range(5)]
+    assert not encrypted().verify()
+
+
+def test_a_damaged_length_in_an_encrypted_ledger_costs_one_entry(tmp_path):
+    store, _env, log = ledger(tmp_path, True)
+    for i in range(6):
+        log().append("u", "add", f"t{i}")
+    path = store._path("ns/n/audit")
+    zero(path, *(lambda a: (a, a + 4))(frames(path)[2][0]))
+    assert [x["target"] for x in log().read()] == ["t0", "t1", "t3", "t4", "t5"]
+    assert not log().verify()
