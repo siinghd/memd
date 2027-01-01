@@ -6,7 +6,7 @@ wrong and how it showed. It also gives the numbers before and after, when they e
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-12-25
+## [0.6.0] - 2027-01-01
 
 The TypeScript SDK is 0.3.0.
 
